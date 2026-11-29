@@ -108,7 +108,7 @@ def _line_parts(line, edges, size, source_text):
     return fill_line_parts(line['chars'], fixed, rules, align_text=True) or (line['x0'], [source_text.strip()])
 
 
-def fill_line_parts(glyphs, source_text, rules, *, align_text=False):
+def fill_line_parts(glyphs, source_text, rules, *, align_text=False, gap_tolerance=None):
     """Interleave verified fixed text and blank rule endpoints in source order."""
     chars = sorted((c for c in glyphs if c['text'].strip()), key=lambda c: c['x0'])
     rules = sorted({(left, right) for left, right in rules
@@ -122,7 +122,7 @@ def fill_line_parts(glyphs, source_text, rules, *, align_text=False):
 
     first = min(chars[0]['x0'], rules[0][0])
     parts, start, cursor = [], 0, first
-    tolerance = 0.5 if align_text else 2
+    tolerance = gap_tolerance if gap_tolerance is not None else (0.5 if align_text else 2)
 
     def add_text(begin, end):
         nonlocal cursor
