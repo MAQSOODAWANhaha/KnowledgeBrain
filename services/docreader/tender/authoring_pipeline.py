@@ -1864,18 +1864,19 @@ async def generate_document(artifacts, snapshot, budget, execute, *, materials=(
             directory_plans = [selected] if selected else []
         if directory_contract == 'bid_format_source_outline_v1' and len(directory_plans) == 1:
             from docreader.tender.bid_format_outline import compile_bid_format_plan
-            compiled = compile_bid_format_plan(directory_plans[0], directory_documents)
+            compiled = await asyncio.to_thread(compile_bid_format_plan, directory_plans[0], directory_documents)
         else:
             compiled = compile_plans(directory_plans, directory_documents)
         compiled['issues'].extend({'code': 'outline_directory_plan_failed', 'detail': detail} for detail in plan_failures)
-        outline = await asyncio.to_thread(outline_from_compiled, snapshot, compiled, artifacts=artifacts)
+        outline = await asyncio.to_thread(outline_from_compiled, snapshot, compiled, artifacts=artifacts,
+                                          evaluation_documents=directory_documents if chain_items is not None else None)
         if chain_items is not None:
             from docreader.tender.item_placement import place_items
             from docreader.tender.opening_project_name import attach_opening_project_name
             from docreader.tender.proposal_outline import expand_proposal_outlines
             outline, _placement = await place_items(
                 outline, chain_items, budget, execute, _ask,
-                lambda payload: _fits(budget, AuthoringTask.ITEM_PLACEMENT, payload), outside_format=chain_added or ())
+                lambda payload: _fits(budget, AuthoringTask.ITEM_PLACEMENT, payload), outside_format=chain_added)
             attach_w2_proposal_answers(outline)
             outline = await expand_proposal_outlines(
                 outline, artifacts, budget, execute, _ask,

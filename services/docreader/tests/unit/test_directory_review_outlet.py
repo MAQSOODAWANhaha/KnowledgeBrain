@@ -51,6 +51,12 @@ def test_real_word_keeps_source_decision_and_manual_resolution_without_duplicate
         volume = Document(BytesIO(package.read(manifest["volumes"][0]["package_path"])))
         assert "适用性与来源待核" not in [paragraph.text for paragraph in volume.paragraphs]
         notes = package.read(manifest["submission_notes"]["package_path"]).decode()
+        gaps = json.loads(package.read("待补事项.json"))
+        for decision in outline()["issues"][:2]:
+            assert notes.count(decision["detail"]) == 1
+            assert sum(gap["code"] == decision["code"] and gap["detail"] == decision["detail"]
+                       for gap in gaps) == 1
+        assert "采用原式名称，保留组成名称映射。" in notes
         assert "适用性与来源待核" in notes
         assert "处理结果：________（人工核定）" in notes
 

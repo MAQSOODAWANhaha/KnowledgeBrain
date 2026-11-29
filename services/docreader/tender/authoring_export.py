@@ -367,7 +367,7 @@ def _is_duplicate_heading_line(heading_text, first_line):
     return False
 
 
-def _write_carried_source(document, target, *, keep_with_next=False, heading_text=None):
+def _write_carried_source(document, target, *, keep_with_next=False, heading_text=None, keep_blank_lines=False):
     text = _carried_source(target)
     if not text.strip():
         return False
@@ -386,7 +386,7 @@ def _write_carried_source(document, target, *, keep_with_next=False, heading_tex
     wrote = False
     for paragraph in lines:
         if not exact:
-            if not paragraph.strip():
+            if not paragraph.strip() and not keep_blank_lines:
                 continue
             paragraph = re.sub(r' {2,}', lambda match: '\u00a0' * len(match.group()), paragraph)
         added = document.add_paragraph(paragraph)
@@ -401,7 +401,7 @@ def _pdf_row_heights(artifacts, source, locator, row_count):
     import pypdfium2 as pdfium
     import pypdfium2.raw as raw
     from docreader.parser.pdf_parser import _PDFIUM_LOCK
-    from docreader.parser.pdf_tables import _cluster_positions, collect_rule_lines
+    from docreader.parser.pdf_tables import _cluster_positions, collect_rule_lines, table_row_rules
 
     try:
         top, bottom = locator['top'], locator['bottom']
@@ -411,12 +411,14 @@ def _pdf_row_heights(artifacts, source, locator, row_count):
         if not data.startswith(b'%PDF'):
             return None
         with _PDFIUM_LOCK, pdfium.PdfDocument(data) as pdf:
-            horizontal, _vertical = collect_rule_lines(pdf[locator['page_ordinal']], raw)
+            horizontal, vertical = collect_rule_lines(pdf[locator['page_ordinal']], raw)
         left, right = locator['left'], locator['right']
         candidates = [line for line in horizontal if bottom - 3.5 <= line[1] <= top + 3.5
                       and line[0] <= right and line[2] >= left]
-        levels = sorted(_cluster_positions([line[1] for line in candidates], 3.5), reverse=True)
-        if len(levels) != row_count + 1:
+        borders = [line for line in vertical if left - 3.5 <= line[0] <= right + 3.5]
+        ruled = table_row_rules(candidates, borders)
+        levels = sorted(_cluster_positions([line[1] for line in ruled or candidates], 3.5), reverse=True)
+        if not ruled and len(levels) != row_count + 1:
             full = [line for line in candidates if line[2] - line[0] > (right - left) * 0.5]
             levels = sorted(_cluster_positions([line[1] for line in full], 3.5), reverse=True)
         if (len(levels) != row_count + 1 or abs(levels[0] - top) > 3.5
@@ -458,11 +460,13 @@ def _single_cell_centering(artifacts, source, locator):
         return False, False
 
 
-def _pdf_table_typography(artifacts, source, locator, grid, heights):
+def _pdf_table_typography(artifacts, source, locator, grid, heights, available_width):
     """Recover a uniform source font and measured cell spacing, without changing source text."""
     import pypdfium2 as pdfium
     import pypdfium2.raw as raw
     from docreader.parser.pdf_parser import _PDFIUM_LOCK
+    from docreader.parser.pdf_tables import collect_rule_lines
+    from docreader.tender.signed_cover_layout import fill_line_parts
 
     try:
         data = artifacts.read_bytes(source['original_ref'])
@@ -472,6 +476,7 @@ def _pdf_table_typography(artifacts, source, locator, grid, heights):
         chars = []
         with _PDFIUM_LOCK, pdfium.PdfDocument(data) as pdf:
             page = pdf[locator['page_ordinal']]
+            horizontal, _ = collect_rule_lines(page, raw)
             text = page.get_textpage()
             try:
                 matrix = raw.FS_MATRIX()
@@ -489,7 +494,7 @@ def _pdf_table_typography(artifacts, source, locator, grid, heights):
                         size = round(raw.FPDFText_GetFontSize(text, index) * hypot(matrix.c, matrix.d), 2)
                         if not isfinite(size) or size <= 0:
                             return None
-                        chars.append({'ch': ch, 'x0': x0, 'x1': x1, 'y0': y0, 'y1': y1,
+                        chars.append({'text': ch, 'x0': x0, 'x1': x1, 'y0': y0, 'y1': y1,
                                       'baseline': round(origin_y.value, 2), 'font': size})
             finally:
                 text.close()
@@ -497,12 +502,13 @@ def _pdf_table_typography(artifacts, source, locator, grid, heights):
         if len(sizes) != 1:
             return None
         size = next(iter(sizes))
+        gap_tolerance = size if right - left > available_width else None
         xs, ys = [left], [top]
         for width in grid['widths_mm']:
             xs.append(xs[-1] + width / sum(grid['widths_mm']) * (right - left))
         for height in heights:
             ys.append(ys[-1] - height)
-        gaps, insets = [], []
+        gaps, insets, fill_lines = [], [], {}
         for cell in grid['cells']:
             row, column = cell['row'], cell['column']
             x0, x1 = xs[column], xs[column + cell.get('col_span', 1)]
@@ -515,8 +521,19 @@ def _pdf_table_typography(artifacts, source, locator, grid, heights):
                 baselines = sorted({char['baseline'] for char in selected}, reverse=True)
                 gaps.extend(upper - lower for upper, lower in zip(baselines, baselines[1:])
                             if upper - lower >= size * 0.5)
+                fixed = cell.get('text') or ''
+                if len(baselines) == 1 and fixed and '\n' not in fixed and x1 > x0:
+                    rules = [(a, b) for a, y, b in horizontal if b - a >= size / 2
+                             and x0 - 1 <= a and b <= x1 + 1 and y0 + 1 < y < y1 - 1
+                             and abs(y - baselines[0]) <= size / 4]
+                    field = fill_line_parts(selected, fixed, rules, gap_tolerance=gap_tolerance)
+                    if field:
+                        start, parts = field
+                        relative = [part if isinstance(part, str) else ((part[0] - x0) / (x1 - x0), part[1])
+                                    for part in parts]
+                        fill_lines[row, column] = (fixed, (start - x0) / (x1 - x0), relative)
         return {'font_size': size, 'line_spacing': median(gaps) if gaps else None,
-                'padding': min([5.4, *insets])}
+                'padding': min([5.4, *insets]), 'fill_lines': fill_lines}
     except (OSError, ValueError, KeyError, IndexError, TypeError, pdfium.PdfiumError):
         return None
 
@@ -1136,6 +1153,7 @@ def _submission_notes(outline, requirements, gaps, artifacts, ledger):
                 lines.extend(["排除理由：" + issue["detail"], ""])
     append_rules("尚未安排的要求", [row["rule_ref"] for key, row in rules.items() if key not in assigned])
     decisions = pending_outline_issues(outline)
+    displayed_decisions = {(issue["code"], issue["detail"]) for issue in decisions}
     if decisions:
         lines.extend(["## 适用性与来源待核", "", "由投标编制人员结合原件、企业身份及招标澄清核定，未核定前不视为已满足。", ""])
         for issue in decisions:
@@ -1160,7 +1178,8 @@ def _submission_notes(outline, requirements, gaps, artifacts, ledger):
                 lines.extend([('- [ ] ' if checkbox else '') + detail, ''])
     directory_issues = [issue for issue in outline.get("issues", [])
                         if str(issue.get("code", "")).startswith("outline_directory_")
-                        and issue.get('code') not in separate]
+                        and issue.get('code') not in separate
+                        and (issue.get('code'), issue.get('detail')) not in displayed_decisions]
     if directory_issues:
         lines.extend(["## 目录待确认", ""])
         for issue in directory_issues:
@@ -1173,6 +1192,8 @@ def _submission_notes(outline, requirements, gaps, artifacts, ledger):
                 lines.extend([f"- {chapter['title']}：{target['purpose']}", ""])
     lines.extend(["## 当前核对意见与待办", "", "各项保持原核对含义；不统一视为资料缺失，也不阻止草稿导出。", ""])
     for issue in gaps:
+        if (issue.get("code"), issue["detail"]) in displayed_decisions:
+            continue
         lines.extend(["- " + issue["detail"].replace("\n", "\n  "), ""])
     return "\n".join(lines)
 
@@ -1426,7 +1447,7 @@ class _Assembler:
             self.template_parts[key] = load_template_part(self.artifacts, part, repository=self.repository)
         return self.template_parts[key]
 
-    def template(self, document, part, fills, chapter_id, target_id):
+    def template(self, document, part, fills, chapter_id, target_id, *, heading=None):
         try:
             loaded = self.load_template(part)
             unit = loaded["unit"]
@@ -1454,8 +1475,16 @@ class _Assembler:
                 centered = (False, False)
                 if heights is not None and grid['row_count'] == 1 and grid['column_count'] == 1:
                     centered = _single_cell_centering(self.artifacts, loaded['document'], locator)
-                typography = (_pdf_table_typography(self.artifacts, loaded['document'], locator, grid, heights)
+                available_width = _page_width(document) / 12700
+                typography = (_pdf_table_typography(self.artifacts, loaded['document'], locator, grid, heights,
+                                                    available_width)
                               if locator.get('locator_kind') == 'page_table' else None)
+                if (heading is not None and heights and typography and typography.get('fill_lines')
+                        and locator['right'] - locator['left'] > available_width):
+                    section = document.sections[-1]
+                    available_height = (section.page_height - section.top_margin - section.bottom_margin) / 12700
+                    if sum(heights) < available_height:
+                        heading.get_or_add_pPr().get_or_add_pageBreakBefore().val = True
                 borders = (_pdf_table_borders(self.artifacts, loaded['document'], locator)
                            if locator.get('locator_kind') == 'page_table' else None)
                 self.table(document, grid, fills, chapter_id, target_id, header_count=count,
@@ -1487,19 +1516,23 @@ class _Assembler:
             self.gap("export_source_unavailable", f"原格式暂不可用：{type(exc).__name__}。", chapter_id, target_id)
 
     def table(self, document, grid, fills, chapter_id, target_id, *, header_count=0, row_heights=None,
-              centered=(False, False), typography=None, borders=None):
+              centered=(False, False), typography=None, borders=None, source_rows=None):
         table = document.add_table(rows=grid["row_count"], cols=grid["column_count"])
         table.style = "Table Grid"
         _apply_table_borders(table, borders)
+        keep_rows = max(1, header_count)
         if row_heights is not None and len(row_heights) == grid['row_count']:
             section = document.sections[-1]
             available = (section.page_height - section.top_margin - section.bottom_margin) / 12700
             for row, height in zip(table.rows, row_heights):
                 row.height = Pt(min(height, available))
                 row.height_rule = WD_ROW_HEIGHT_RULE.AT_LEAST
-        supplied = grid.get("widths_mm")
-        widths = _table_layout(document, table,
-            [Mm(width) for width in supplied] if supplied else None, header_count)
+            if source_rows is None and typography and typography.get('fill_lines') and sum(row_heights) < available:
+                keep_rows = max(keep_rows, grid['row_count'] - 1)
+        supplied = [Mm(width) for width in grid.get("widths_mm") or []]
+        widths = _table_layout(document, table, supplied or None, header_count)
+        source_width = sum(supplied)
+        width_scale = min(1, _page_width(document) / source_width) if source_width else 1
         choices = defaultdict(set)
         for fill in fills:
             if _unsupported_enterprise_slot(grid, fill):
@@ -1532,11 +1565,31 @@ class _Assembler:
                 text = next(iter(values))
             target.text = xml_text(text)
             if typography:
+                source_row = source_rows[row] if source_rows is not None else row
+                field = typography.get('fill_lines', {}).get((source_row, column))
+                font_size = typography['font_size']
+                left_padding = typography['padding']
+                if field and widths and field[0] == text:
+                    paragraph = target.paragraphs[0]
+                    paragraph.clear()
+                    fmt = paragraph.paragraph_format
+                    width = sum(widths[column:column + col_span]) / 12700
+                    if width_scale < 1:
+                        font_size = max(1, font_size * width_scale)
+                        left_padding = min(left_padding, field[1] * width)
+                    fmt.left_indent = Pt(max(0, field[1] * width - left_padding))
+                    for part in field[2]:
+                        if isinstance(part, str):
+                            paragraph.add_run(xml_text(part))
+                        else:
+                            position, underline = part
+                            fmt.tab_stops.add_tab_stop(Pt(max(0, position * width - left_padding)))
+                            paragraph.add_run('\t').underline = underline
                 margins = OxmlElement('w:tcMar')
-                for side in ('left', 'right'):
+                for side, padding in (('left', left_padding), ('right', typography['padding'])):
                     margin = OxmlElement('w:' + side)
                     margin.set(qn('w:type'), 'dxa')
-                    margin.set(qn('w:w'), str(Pt(typography['padding']).twips))
+                    margin.set(qn('w:w'), str(Pt(padding).twips))
                     margins.append(margin)
                 target._tc.get_or_add_tcPr().append(margins)
                 measured_spacing = typography['line_spacing']
@@ -1552,13 +1605,13 @@ class _Assembler:
                     snap.set(qn('w:val'), '0')
                     paragraph._p.get_or_add_pPr().append(snap)
                     for run in paragraph.runs:
-                        run.font.size = Pt(typography['font_size'])
+                        run.font.size = Pt(font_size)
             if centered[0]:
                 target.paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.CENTER
             if centered[1]:
                 target.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.CENTER
         if len(table.rows) > 1:
-            for row in table.rows[:max(1, header_count)]:
+            for row in table.rows[:keep_rows]:
                 for cell in row.cells:
                     for paragraph in cell.paragraphs:
                         paragraph.paragraph_format.keep_with_next = True
@@ -1642,7 +1695,8 @@ class _Assembler:
         locator = loaded['unit'].get('locator') or {}
         heights = (_pdf_row_heights(self.artifacts, loaded['document'], locator, original['row_count'])
                    if locator.get('locator_kind') == 'page_table' else None)
-        typography = (_pdf_table_typography(self.artifacts, loaded['document'], locator, original, heights)
+        typography = (_pdf_table_typography(self.artifacts, loaded['document'], locator, original, heights,
+                                            _page_width(document) / 12700)
                       if locator.get('locator_kind') == 'page_table' else None)
         borders = (_pdf_table_borders(self.artifacts, loaded['document'], locator)
                    if locator.get('locator_kind') == 'page_table' else None)
@@ -1658,7 +1712,7 @@ class _Assembler:
                   'text': self._row_answer(choices, row_id, chapter_id, target['target_id'])}
                  for row_id, row in plan['row_positions'].items()]
         self.table(document, plan['grid'], fills, chapter_id, target['target_id'], header_count=count,
-                   row_heights=expanded_heights, typography=typography, borders=borders)
+                   row_heights=expanded_heights, typography=typography, borders=borders, source_rows=plan['row_origins'])
         self.gap("export_template_layout_unverified", "已保留原表列、固定文字及来源条款；新增行的分页仍需核对。",
                  chapter_id, target['target_id'])
 
@@ -1946,10 +2000,19 @@ class _Assembler:
                                and target_index + 1 < len(targets)
                                and targets[target_index + 1]["target_id"] in grid_forms & form_ids)
                 carried_before = bool(_carried_source(target).strip())
-                wrote = (_write_carried_source(
-                             document, target, keep_with_next=keep_source,
-                             heading_text=rendered_heading if target_index == 0 else None)
-                         if not forms[target_id] or _carried_source(target) != chapter['title'] else False)
+                text_cover = chapter.get('presentation_role') == 'cover' and not forms[target_id]
+                wrote = False
+                if text_cover and len(target.get('source_refs', [])) == 1:
+                    from docreader.tender.signed_cover_layout import write_pdf_cover
+                    wrote = write_pdf_cover(document, self.artifacts, self.repository, self.authoring_input,
+                                            target['source_refs'][0], _carried_source(target))
+                    if not wrote:
+                        self.gap('export_cover_layout_unverified', '封面文字及空位已保留，请核对签署栏版式。',
+                                 chapter_id, target_id)
+                if not wrote and (not forms[target_id] or _carried_source(target) != chapter['title']):
+                    wrote = _write_carried_source(document, target, keep_with_next=keep_source,
+                                                  heading_text=rendered_heading if target_index == 0 else None,
+                                                  keep_blank_lines=text_cover)
                 heading_only = carried_before and not wrote and bool(rendered_heading and target_index == 0)
                 for part in forms[target_id].values():
                     key = _source_key(part['source_ref'])
@@ -1974,7 +2037,9 @@ class _Assembler:
                                      chapter_id, target_id)
                         self.native_response_table(document, target, [unit for _, unit in linked], chapter_id, native_plan)
                         continue
-                    self.template(document, part, fills, chapter_id, target_id)
+                    single_grid = len(grid_forms) == 1 and len(forms[target_id]) == 1
+                    self.template(document, part, fills, chapter_id, target_id,
+                                  heading=heading_paragraph if single_grid else None)
                 if target.get('response_form_pending'):
                     document.add_paragraph('本原式的逐条条款尚未完整展开，须按编制指南核定来源后填写。')
                 if wrote or heading_only or forms[target_id]:
@@ -2163,6 +2228,9 @@ def export_authoring_document(artifacts, outline: dict, writing_units: list[dict
     assembler = _Assembler(artifacts, writing_units, review_issues, entries, render_pdf=render_pdf,
                            authoring_input=outline.get('authoring_input'))
     assembler.pending_reviews = pending_outline_issues(outline)
+    assembler.gaps.extend({'code': issue['code'], 'detail': issue['detail'],
+                           **({'target_id': issue['target_id']} if issue.get('target_id') else {})}
+                          for issue in assembler.pending_reviews)
     assembler.unplaced_targets = outline.get("unplaced_targets", [])
     for target in assembler.unplaced_targets:
         assembler.gap("export_target_unassigned", "原响应“" + target["purpose"]

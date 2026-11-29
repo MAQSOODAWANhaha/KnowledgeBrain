@@ -25,7 +25,7 @@ def _required(value: _T | None) -> _T:
 
 
 
-def source_ref(artifacts, *, grid=None, text="", document_id="template", locator=None):
+def source_ref(artifacts, *, grid=None, text="", document_id="template", locator=None, original=b"synthetic original"):
     unit = {"unit_id": "unit:0", "kind": "table_region" if grid else "section",
             "ordinal": 0, "text": text, "grid": grid,
             "locator": locator or {"locator_kind": "document", "section_ordinal": 0}}
@@ -34,7 +34,7 @@ def source_ref(artifacts, *, grid=None, text="", document_id="template", locator
                "unit_id": "unit:0", "section_id": "section:0", "parent_section_id": None,
                "heading_path": "投标格式", "physical_locator": unit["locator"]}]}}
     document = {"document_id": document_id, "document_version": "1",
-                "original_ref": artifacts.put_bytes(b"synthetic original")}
+                "original_ref": artifacts.put_bytes(original)}
     index = SourceIndex(document, raw)
     ref = artifacts.put_json(index.descriptor(artifacts.put_json(index.raw)))
     return {"source_index_ref": ref, "unit_id": "unit:0"}
@@ -236,6 +236,29 @@ def test_pdf_table_keeps_each_source_row_height(tmp_path, monkeypatch):
     rows = document(artifacts, result).tables[0].rows
     assert [_required(row.height).pt for row in rows] == [30, 50, 70]
     assert all(row.height_rule == WD_ROW_HEIGHT_RULE.AT_LEAST for row in rows)
+
+
+def test_pdf_heights_measure_partial_cell_borders_and_ignore_fill_lines(tmp_path):
+    from pypdf import PdfWriter
+    from pypdf.generic import DecodedStreamObject, NameObject
+    from docreader.tender.authoring_export import _pdf_row_heights
+
+    writer = PdfWriter()
+    page = writer.add_blank_page(width=150, height=150)
+    stream = DecodedStreamObject()
+    stream.set_data(b'10 10 m 130 10 l S 10 70 m 130 70 l S 10 110 m 130 110 l S '
+                    b'10 40 m 40 40 l S 40 90 m 95 90 l S '
+                    b'10 10 m 10 110 l S 40 10 m 40 110 l S 130 10 m 130 110 l S '
+                    b'95 10 m 95 70 l S')
+    page[NameObject('/Contents')] = writer._add_object(stream)
+    buffer = BytesIO()
+    writer.write(buffer)
+    artifacts = ArtifactStore(tmp_path)
+    source = {'original_ref': artifacts.put_bytes(buffer.getvalue(), 'application/pdf')}
+    locator = {'page_ordinal': 0, 'left': 10, 'right': 130, 'top': 110, 'bottom': 10}
+
+    assert _pdf_row_heights(artifacts, source, locator, 3) == [40, 30, 30]
+    assert _pdf_row_heights(artifacts, source, locator, 4) is None
 
 
 def test_single_row_pdf_form_keeps_the_source_box_height(tmp_path, monkeypatch):
@@ -606,3 +629,49 @@ def test_pdf_table_export_preserves_measured_border_widths(tmp_path):
     non_pdf_pos = target("plain", "form", [non_pdf_ref], templates=[non_pdf_ref])
     non_pdf_result = export_authoring_document(artifacts, {"chapters": [chapter("b", "普通表", [non_pdf_pos])]}, [])
     assert document(artifacts, non_pdf_result).tables[0]._tbl.tblPr.find(qn("w:tblBorders")) is None
+
+
+def test_wide_pdf_form_retains_editable_price_lines_and_keeps_fitting_rows_together(tmp_path):
+    from pypdf import PdfWriter
+    from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+
+    writer = PdfWriter()
+    page = writer.add_blank_page(width=760, height=470)
+    font = DictionaryObject({NameObject('/Type'): NameObject('/Font'), NameObject('/Subtype'): NameObject('/Type1'),
+                             NameObject('/BaseFont'): NameObject('/Courier')})
+    page[NameObject('/Resources')] = DictionaryObject({NameObject('/Font'): DictionaryObject({
+        NameObject('/F1'): writer._add_object(font)})})
+    content = DecodedStreamObject()
+    content.set_data(
+        b'20 220 m 740 220 l S 20 280 m 740 280 l S 20 340 m 740 340 l S 20 390 m 740 390 l S '
+        b'20 220 m 20 390 l S 200 220 m 200 390 l S 740 220 m 740 390 l S '
+        b'BT /F1 12 Tf 26 365 Td (Price) Tj ET '
+        b'BT /F1 12 Tf 26 313 Td (Label:) Tj ET 74 313 m 150 313 l S '
+        b'BT /F1 12 Tf 26 253 Td (Total:) Tj ET 74 253 m 150 253 l S'
+    )
+    page[NameObject('/Contents')] = writer._add_object(content)
+    binary = BytesIO()
+    writer.write(binary)
+    artifacts = ArtifactStore(tmp_path)
+    form = {'row_count': 3, 'column_count': 2, 'widths_mm': [63.5, 190.5], 'cells': [
+        {'row': r, 'column': c, 'row_span': 1, 'col_span': 1, 'text': word}
+        for r, row in enumerate((('Price', ''), ('Label:', ''), ('Total:', '')))
+        for c, word in enumerate(row)]}
+    locator = {'locator_kind': 'page_table', 'page_ordinal': 0, 'table_ordinal': 0,
+               'left': 20, 'right': 740, 'top': 390, 'bottom': 220}
+    ref = source_ref(artifacts, grid=form, locator=locator, original=binary.getvalue())
+    result = export_authoring_document(artifacts, {'chapters': [
+        chapter('letter', '投标函'),
+        chapter('a', '开标一览表', [target('price', 'form', [ref], templates=[ref])])]}, [])
+    exported = document(artifacts, result)
+    table, = exported.tables
+    heading = next(p for p in exported.paragraphs if "开标一览表" in p.text and _required(p.style).name == "Heading 1")
+    assert heading.paragraph_format.page_break_before is True
+    for row, word in ((1, 'Label:'), (2, 'Total:')):
+        field = table.cell(row, 0).paragraphs[0]
+        assert [run.text for run in field.runs if run.text] == [word, '\t']
+        assert [run.underline for run in field.runs if run.text == '\t'] == [True]
+        assert _required(field.runs[0].font.size).pt < 9
+    assert table.cell(1, 0).paragraphs[0].paragraph_format.keep_with_next is True
+    assert not table.cell(2, 0).paragraphs[0].paragraph_format.keep_with_next
+    assert table.cell(1, 1).text == table.cell(2, 1).text == ''
