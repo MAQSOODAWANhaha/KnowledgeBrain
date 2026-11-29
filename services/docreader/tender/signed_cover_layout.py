@@ -59,10 +59,13 @@ def _line_parts(line, edges, size, source_text):
     rules = [(e['x0'], e['x1']) for e in edges if e['orientation'] == 'h' and e['width'] >= size / 2
              and abs(e['top'] - line['bottom']) <= size / 4
              and e['x1'] >= line['x0'] - 3 * size and e['x0'] <= line['x1'] + 3 * size]
-    return fill_line_parts(line['chars'], source_text, rules) or (line['x0'], [source_text.strip()])
+    measured = line['text']
+    # Match the actual printed characters before using their observed word boundaries.
+    fixed = measured if ''.join(measured.split()) == ''.join(source_text.split()) else source_text
+    return fill_line_parts(line['chars'], fixed, rules, align_text=True) or (line['x0'], [source_text.strip()])
 
 
-def fill_line_parts(glyphs, source_text, rules):
+def fill_line_parts(glyphs, source_text, rules, *, align_text=False):
     """Interleave verified fixed text and blank rule endpoints in source order."""
     chars = sorted((c for c in glyphs if c['text'].strip()), key=lambda c: c['x0'])
     rules = sorted({(left, right) for left, right in rules
@@ -74,24 +77,29 @@ def fill_line_parts(glyphs, source_text, rules):
             or _key(source_text) != _key(''.join(c['text'] for c in chars))):
         return None
 
-    def text_between(first, end):
-        return source_text[positions[first]:positions[end - 1] + 1] if end > first else ''
-
     first = min(chars[0]['x0'], rules[0][0])
     parts, start, cursor = [], 0, first
+    tolerance = 0.5 if align_text else 2
+
+    def add_text(begin, end):
+        nonlocal cursor
+        if begin < end:
+            if align_text and chars[begin]['x0'] > cursor + tolerance:
+                parts.append((chars[begin]['x0'], False))
+            parts.append(source_text[positions[begin]:positions[end - 1] + 1])
+            cursor = chars[end - 1]['x1']
+
     for left, right in rules:
         end = start
         while end < len(chars) and chars[end]['x1'] <= left + 1:
             end += 1
-        parts.append(text_between(start, end))
-        if end > start:
-            cursor = chars[end - 1]['x1']
-        if left > cursor + 2:
+        add_text(start, end)
+        if left > cursor + tolerance:
             parts.append((left, False))
         parts.append((right, True))
         start = end
         cursor = right
-    parts.append(text_between(start, len(chars)))
+    add_text(start, len(chars))
     return first, parts
 
 
