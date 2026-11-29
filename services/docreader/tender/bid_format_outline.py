@@ -26,6 +26,9 @@ _BIDDER_CLAUSE = re.compile(r'(?:^|[。；;：:])(?:投标人|供应商|响应�
 _ROLE_NAMES = {'main': '主件', 'attachment': '附件', **_ROLE_LABEL}
 _SUBFORM_NUMBER = re.compile(r'^(?P<number>[0-9０-９]+(?:\s*[-－]\s*[0-9０-９]+)+)\s*(?P<name>[^0-9０-９\s－-].*)$')
 _NOT_APPLICABLE = re.compile(r'[（(]\s*(?:本次|本项目)?\s*不适用\s*[）)]\s*[；;]?$')
+_JOINT_FORM = re.compile(r'联合体(?:投标)?协议书(?:[（(]如有[）)])?[；;]?$')
+_JOINT_POLICY = re.compile(r'(?:^|[。；;\n])[①-⑳]?(?:本次招标(?:项目)?|本(?:招标)?项目)'
+                          r'(?P<ban>不)?接受联合体投标(?=[。；;\n]|$)')
 
 
 class BidFormatChapter(Contract):
@@ -66,6 +69,7 @@ class _Prepared:
         self.order, self.sections = [], []
         self.omitted_contents, self.catalog_issues = set(), []
         self.catalog_refs = set()
+        self.excluded_form_spans = {}
         if not found:
             return
         self.grid_rows = _grid_owners(documents, self.refs)
@@ -78,6 +82,10 @@ class _Prepared:
             omitted, issues = _catalog_applicability(doc, anchor, section, self.refs, catalog_refs)
             self.omitted_contents.update(omitted)
             self.catalog_issues.extend(issues)
+            if role == 'main':
+                blocked, issues = _joint_form_applicability(documents, doc, anchor, section, self.refs)
+                self.excluded_form_spans.update(blocked)
+                self.catalog_issues.extend(issues)
             points = [(anchor[0], anchor[1], anchor[2])]
             points.extend((row[0], row[1], row[2]) for row in section)
             order = [self.refs.by_point[point] for point in points]
@@ -173,6 +181,42 @@ def _catalog_applicability(document, anchor, section, refs, catalog_refs):
             issues.append({'code': 'outline_directory_excluded' if body is None
                            else 'outline_directory_applicability_unconfirmed', 'detail': detail})
     return omitted, issues
+
+
+def _joint_form_applicability(documents, main, anchor, section, refs):
+    """Apply an unqualified project ban only to the independent conditional form."""
+    headings = []
+    for row in section:
+        text = row[4].strip()
+        match = _FORMAT_ITEM.match(text)
+        if match and len(text) <= 64 and not _FORMAT_TOC.search(text) and '。' not in text:
+            headings.append((refs.by_point[row[:3]], row[1], _compact(text[match.end():])))
+    forms = [i for i, (_, _, name) in enumerate(headings) if _JOINT_FORM.fullmatch(name)]
+    if not forms:
+        return {}, []
+    pages = [*main['pages'][:anchor[1]], '\n'.join(main['pages'][anchor[1]].splitlines()[:anchor[2]])]
+    pages = ['\n'.join(_compact(line) for line in page.splitlines()) for page in pages]
+    decisions = [(i, bool(m['ban'])) for i, page in enumerate(pages) for m in _JOINT_POLICY.finditer(page)]
+    lot_policy = any(re.search(r'(?:标包|标段|包件)[^。；;，,\n]{0,18}接受联合体投标', page) for page in pages)
+    other_policy = any(d is not main and any('联合体' in _compact(page) for page in d['pages'])
+                       for d in documents if d.get('role') in {'main', *_ROLE_LABEL})
+    if lot_policy or (any(ban for _, ban in decisions) and (other_policy or any(not ban for _, ban in decisions))):
+        return {}, [{'code': 'outline_directory_applicability_unconfirmed',
+                        'detail': '联合体协议书的适用条件涉及不同标包、来源或相反声明，请按本标包核定。'}]
+    ban_page = next((page for page, banned in decisions if banned), None)
+    if ban_page is None:
+        return {}, []
+    condition_page = next((headings[i][1] for i in forms if '如有' in headings[i][2]), None)
+    if condition_page is None:
+        condition_page = next((i for i, page in enumerate(pages) if re.search(
+            r'不接受联合体投标[^。；;]{0,100}投标文件不包括[^。；;]{0,80}联合体(?:投标)?协议书', _compact(page))), None)
+    if condition_page is None:
+        return {}, []
+    stop = refs.by_point[section[-1][:3]] + 1
+    excluded = {headings[i][0]: headings[i + 1][0] if i + 1 < len(headings) else stop for i in forms}
+    return excluded, [{'code': 'outline_directory_excluded',
+                       'detail': f'主件第{ban_page + 1}页明确不接受联合体投标，第{condition_page + 1}页限定'
+                                 '联合体协议书的适用条件，独立协议范本不列入投标正文。'}]
 
 
 def _heading_candidates(section, refs):
@@ -323,11 +367,11 @@ def _non_applicable_spans(prepared):
             for index, (reference, depth, excluded) in enumerate(headings) if excluded]
 
 
-def _copy_windows(prepared, start, end):
+def _copy_windows(prepared, start, end, excluded_lines):
     """Keep the form's source lines, skipping page decorations and format catalog entries."""
     windows = []
     for reference in range(start, end + 1):
-        if reference in prepared.page_edges or reference in prepared.catalog_refs:
+        if reference in prepared.page_edges or reference in prepared.catalog_refs or reference in excluded_lines:
             continue
         point = prepared.refs.point(reference)
         document_id, page, line = point['document_id'], point['page'], point['line']
@@ -471,6 +515,16 @@ def decode_bid_format_outline(raw, prepared, *, allowed_parent_refs=None):
         shared_spans[tuple(heads)] = (start, end)
         chapters.append((heads, name, label, parent_ref, start, end))
     chapters.sort(key=lambda item: item[0][0])
+    omitted_heads = set(prepared.excluded_form_spans)
+    for heads, _name, _label, parent_ref, _start, _end in chapters:
+        if parent_ref in omitted_heads:
+            omitted_heads.add(heads[0])
+    chapters = [ch for ch in chapters if ch[0][0] not in omitted_heads]
+    # A verified independent heading can end the form even without a printed number.
+    excluded_lines = set()
+    for start, end in prepared.excluded_form_spans.items():
+        boundary = next((ch[0][0] for ch in chapters if start < ch[0][0] < end), end)
+        excluded_lines.update(range(start, boundary))
     cover, cover_pending = _cover_window(prepared, [(h, n, s, e) for h, n, _l, _p, s, e in chapters])
     if cover:
         chapters = [chapter for chapter in chapters if not set(cover[0]).intersection(chapter[0])]
@@ -525,7 +579,7 @@ def decode_bid_format_outline(raw, prepared, *, allowed_parent_refs=None):
             catalog_pending.append({'code': 'outline_directory_format_pending',
                                     'detail': f'「{name}」在{_place(prepared, heads[0])}的格式目录列名，独立原式待核，请在该章补充。'})
         else:
-            windows = [] if tuple(heads) in copied else _copy_windows(prepared, start, end)
+            windows = [] if tuple(heads) in copied else _copy_windows(prepared, start, end, excluded_lines)
         copied.add(tuple(heads))
         is_cover = bool(cover and heads == cover[0])
         parent_id = None if is_cover or parent_ref is None else ref_to_id.get(parent_ref)
