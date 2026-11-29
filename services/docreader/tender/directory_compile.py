@@ -1461,7 +1461,7 @@ def _project_units(units, recognized=None):
     return pages, owners
 
 
-def outline_from_compiled(snapshot, compiled, *, artifacts=None):
+def outline_from_compiled(snapshot, compiled, *, artifacts=None, evaluation_documents=None):
     """Turn one compiled directory into an outline. Titles and template text stay verbatim."""
     from docreader.tender.schema import AuthoringOutline
 
@@ -1486,6 +1486,9 @@ def outline_from_compiled(snapshot, compiled, *, artifacts=None):
     from docreader.tender.authoring_coverage import attach_knowledge_answer_slots
     collect_source_renderings(chapters, compiled)
     attach_knowledge_answer_slots(outline)
+    if artifacts is not None and evaluation_documents is not None:
+        from docreader.tender.evaluation_response_table import bind_evaluation_forms
+        bind_evaluation_forms(artifacts, outline, compiled, node_map, evaluation_documents)
     return AuthoringOutline.model_validate(outline).model_dump()
 
 

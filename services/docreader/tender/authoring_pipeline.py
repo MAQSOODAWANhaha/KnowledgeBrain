@@ -1868,7 +1868,8 @@ async def generate_document(artifacts, snapshot, budget, execute, *, materials=(
         else:
             compiled = compile_plans(directory_plans, directory_documents)
         compiled['issues'].extend({'code': 'outline_directory_plan_failed', 'detail': detail} for detail in plan_failures)
-        outline = await asyncio.to_thread(outline_from_compiled, snapshot, compiled, artifacts=artifacts)
+        outline = await asyncio.to_thread(outline_from_compiled, snapshot, compiled, artifacts=artifacts,
+                                          evaluation_documents=directory_documents if chain_items is not None else None)
         if chain_items is not None:
             from docreader.tender.item_placement import place_items
             from docreader.tender.opening_project_name import attach_opening_project_name

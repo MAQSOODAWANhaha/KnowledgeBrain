@@ -1152,6 +1152,7 @@ def _submission_notes(outline, requirements, gaps, artifacts, ledger):
                 lines.extend(["排除理由：" + issue["detail"], ""])
     append_rules("尚未安排的要求", [row["rule_ref"] for key, row in rules.items() if key not in assigned])
     decisions = pending_outline_issues(outline)
+    displayed_decisions = {(issue["code"], issue["detail"]) for issue in decisions}
     if decisions:
         lines.extend(["## 适用性与来源待核", "", "由投标编制人员结合原件、企业身份及招标澄清核定，未核定前不视为已满足。", ""])
         for issue in decisions:
@@ -1176,7 +1177,8 @@ def _submission_notes(outline, requirements, gaps, artifacts, ledger):
                 lines.extend([('- [ ] ' if checkbox else '') + detail, ''])
     directory_issues = [issue for issue in outline.get("issues", [])
                         if str(issue.get("code", "")).startswith("outline_directory_")
-                        and issue.get('code') not in separate]
+                        and issue.get('code') not in separate
+                        and (issue.get('code'), issue.get('detail')) not in displayed_decisions]
     if directory_issues:
         lines.extend(["## 目录待确认", ""])
         for issue in directory_issues:
@@ -1189,6 +1191,8 @@ def _submission_notes(outline, requirements, gaps, artifacts, ledger):
                 lines.extend([f"- {chapter['title']}：{target['purpose']}", ""])
     lines.extend(["## 当前核对意见与待办", "", "各项保持原核对含义；不统一视为资料缺失，也不阻止草稿导出。", ""])
     for issue in gaps:
+        if (issue.get("code"), issue["detail"]) in displayed_decisions:
+            continue
         lines.extend(["- " + issue["detail"].replace("\n", "\n  "), ""])
     return "\n".join(lines)
 
@@ -2204,6 +2208,9 @@ def export_authoring_document(artifacts, outline: dict, writing_units: list[dict
     assembler = _Assembler(artifacts, writing_units, review_issues, entries, render_pdf=render_pdf,
                            authoring_input=outline.get('authoring_input'))
     assembler.pending_reviews = pending_outline_issues(outline)
+    assembler.gaps.extend({'code': issue['code'], 'detail': issue['detail'],
+                           **({'target_id': issue['target_id']} if issue.get('target_id') else {})}
+                          for issue in assembler.pending_reviews)
     assembler.unplaced_targets = outline.get("unplaced_targets", [])
     for target in assembler.unplaced_targets:
         assembler.gap("export_target_unassigned", "原响应“" + target["purpose"]
