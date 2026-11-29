@@ -14,7 +14,9 @@ def _key(text):
 
 
 def bind_cover_source(artifacts, snapshot, compiled, nodes):
-    covers = [c for c in compiled['chapters'] if c['presentation'] == 'cover' and not c.get('template_parts')]
+    from pdfplumber.utils.exceptions import PdfminerException
+
+    covers = [c for c in compiled['chapters'] if c['presentation'] == 'cover']
     if not covers or not artifacts or not snapshot.get('frozen_ref'):
         return
     try:
@@ -27,8 +29,11 @@ def bind_cover_source(artifacts, snapshot, compiled, nodes):
     for cover in covers:
         record = records.get(cover['heading']['document_id'])
         targets = nodes[cover['id']]['targets']
-        if (not record or len(targets) != 1 or targets[0].get('template_refs') or targets[0]['kind'] != 'form'
+        if (not record or len(targets) not in (1, 2) or targets[0].get('template_refs') or targets[0]['kind'] != 'form'
                 or not record.get('source_index_ref') or not record.get('original_ref')):
+            continue
+        alignment_grid = len(targets) == 2
+        if alignment_grid != bool(cover.get('template_parts')):
             continue
         try:
             with artifacts.path(record['original_ref']).open('rb') as source:
@@ -48,11 +53,49 @@ def bind_cover_source(artifacts, snapshot, compiled, nodes):
                 if unit['text'].strip() == '投' and [
                         _key(u['text']) for u in page_units[i:i + len(title)]] == list(title):
                     matches.add(unit['unit_id'])
-        if len(matches) == 1:
-            targets[0]['source_refs'] = [{'source_index_ref': record['source_index_ref'], 'unit_id': matches.pop()}]
-        else:
+        if len(matches) != 1:
             compiled['issues'].append({'code': 'outline_directory_literal_pending',
                                        'detail': f'文档 {record["document_id"]} 第{cover["heading"]["page"] + 1}页封面标题定位待核。'})
+            continue
+        if alignment_grid:
+            try:
+                text = _aligned_cover_text(artifacts, index, record, cover, targets)
+            except (KeyError, OSError, ValueError, PdfminerException):
+                text = None
+            if text is None:
+                continue
+            targets[0]['purpose'] = text
+            targets.pop()
+        targets[0]['source_refs'] = [{'source_index_ref': record['source_index_ref'], 'unit_id': matches.pop()}]
+
+
+def _aligned_cover_text(artifacts, index, record, cover, targets):
+    intro, fields = targets
+    parts = fields.get('template_refs') or []
+    if (fields['kind'] != 'form' or _key(fields['purpose']) != _key(cover['title'])
+            or len(parts) != 1 or parts[0].get('selectors')):
+        return None
+    ref = parts[0]['source_ref']
+    if ref['source_index_ref'] != record['source_index_ref']:
+        return None
+    page = cover['heading']['page']
+    unit = next((unit for unit in index.raw['units'] if unit['unit_id'] == ref['unit_id']), None)
+    if not unit or unit['locator'].get('page_ordinal') != page or not unit.get('grid'):
+        return None
+    grid = unit['grid']
+    rows = [[] for _ in range(grid['row_count'])]
+    for cell in sorted(grid['cells'], key=lambda value: (value['row'], value['column'])):
+        text = cell['text'].strip()
+        if cell['row_span'] != 1 or cell['col_span'] != 1 or len(text.splitlines()) > 1:
+            return None
+        if text:
+            rows[cell['row']].append(text)
+    if not all(rows):
+        return None
+    text = '\n'.join([intro['purpose'].rstrip(), *(' '.join(row) for row in rows)])
+    if _page_layout(artifacts.read_bytes(record['original_ref']), page, text, aligned_rows=len(rows)):
+        return text
+    return None
 
 
 def _line_parts(line, edges, size, source_text):
@@ -103,7 +146,7 @@ def fill_line_parts(glyphs, source_text, rules, *, align_text=False):
     return first, parts
 
 
-def _page_layout(data, page_number, text):
+def _page_layout(data, page_number, text, *, aligned_rows=0):
     import pdfplumber
 
     if not data.startswith(b'%PDF'):
@@ -117,13 +160,19 @@ def _page_layout(data, page_number, text):
             lines.setdefault(_key(line['text']), []).append(line)
         rows = []
         for source in (s for s in text.splitlines() if s.strip()):
-            found = lines.get(_key(source), [])
-            if len(found) != 1 or (rows and found[0]['top'] < rows[-1][1]):
+            found = [line for line in lines.get(_key(source), []) if not rows or line['top'] >= rows[-1][1]]
+            if len(found) != 1:
                 return None
             line = found[0]
             size = median(c['size'] for c in line['chars'])
             left, parts = _line_parts(line, page.edges, size, source)
             rows.append((line['top'], line['bottom'], left, size, parts))
+        if aligned_rows:
+            tail = rows[-aligned_rows:]
+            if (any(edge['orientation'] == 'v' and edge['top'] < tail[-1][1] and edge['bottom'] > tail[0][0]
+                    for edge in page.edges)
+                    or not any(isinstance(part, tuple) and part[1] for row in tail for part in row[-1])):
+                return None
         return (page.width, page.height, rows) if rows else None
 
 

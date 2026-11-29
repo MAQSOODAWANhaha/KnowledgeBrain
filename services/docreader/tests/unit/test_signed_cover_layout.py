@@ -94,3 +94,70 @@ def test_bound_cover_keeps_the_original_signature_position_and_only_the_drawn_ru
     plain = Document(BytesIO(store.read_bytes(fallback['docx_ref'])))
     assert any(p.text.startswith('Bidder:') for p in plain.paragraphs)
     assert any(gap['code'] == 'export_cover_layout_unverified' for gap in fallback['gaps'])
+
+
+@pytest.mark.parametrize('ruled,mismatch', [(False, False), (True, False), (False, True)])
+def test_cover_alignment_grid_keeps_only_original_signature_rules(tmp_path, ruled, mismatch):
+    from docreader.tender.signed_cover_layout import bind_cover_source
+
+    writer = PdfWriter()
+    page = writer.add_blank_page(width=595, height=842)
+    font = DictionaryObject({NameObject('/Type'): NameObject('/Font'), NameObject('/Subtype'): NameObject('/Type1'),
+                             NameObject('/BaseFont'): NameObject('/Helvetica')})
+    page[NameObject('/Resources')] = DictionaryObject({NameObject('/Font'): DictionaryObject({
+        NameObject('/F1'): writer._add_object(font)})})
+    content = DecodedStreamObject()
+    operators = (
+        b'BT /F1 12 Tf 100 780 Td (Reference: R-17) Tj ET '
+        b'BT /F1 24 Tf 190 620 Td (Submission) Tj ET '
+        b'BT /F1 12 Tf 72 410 Td (Reference: R-17) Tj ET '
+        b'BT /F1 14 Tf 72 300 Td (Bidder:) Tj 270 0 Td (Seal) Tj ET '
+        b'128 297 m 338 297 l S BT /F1 12 Tf 72 230 Td (Date:) Tj ET '
+    )
+    if ruled:
+        operators += b'60 220 320 215 re S'
+    content.set_data(operators)
+    page[NameObject('/Contents')] = writer._add_object(content)
+    output = BytesIO()
+    writer.write(output)
+    store = ArtifactStore(tmp_path)
+    original = store.put_bytes(output.getvalue(), 'application/pdf')
+    record = {'document_id': 'main', 'document_version': '1', 'original_ref': original}
+    loc = {'locator_kind': 'page', 'page_ordinal': 0}
+    grid_loc = {'locator_kind': 'page_table', 'page_ordinal': 0, 'table_ordinal': 0}
+    rows = [('Reference:', 'R-18' if mismatch else 'R-17', ''), ('Bidder:', '', 'Seal'), ('Date:', '', '')]
+    units = [
+        {'unit_id': 'title', 'kind': 'section', 'ordinal': 0, 'text': 'Submission', 'locator': loc},
+        {'unit_id': 'fields', 'kind': 'table_region', 'ordinal': 1, 'text': '', 'locator': grid_loc,
+         'grid': {'row_count': 3, 'column_count': 3, 'cells': [
+             {'row': r, 'column': c, 'row_span': 1, 'col_span': 1, 'text': value}
+             for r, row in enumerate(rows) for c, value in enumerate(row)]}},
+    ]
+    raw = {'schema_version': 2, 'units': units, 'images': {}, 'ocr': {}, 'original_ref': original,
+           'source_contract': {'page_manifest': [], 'units': [
+               {'unit_id': u['unit_id'], 'section_id': 'c', 'parent_section_id': None,
+                'heading_path': 'Submission', 'physical_locator': u['locator']} for u in units]}}
+    index = SourceIndex(record, raw)
+    index_ref = store.put_json(index.descriptor(store.put_json(index.raw)))
+    snapshot = {**_snapshot(), 'frozen_ref': store.put_json({'documents': [{**record, 'source_index_ref': index_ref}]})}
+    point = {'document_id': 'main', 'page': 0, 'line': 0}
+    part = {'source_ref': {'source_index_ref': index_ref, 'unit_id': 'fields'}, 'selectors': []}
+    target = {'kind': 'form', 'purpose': 'Submission', 'manual_fill': True, 'support_origins': ['tender'],
+              'target_id': 'intro', 'rule_refs': [], 'source_refs': []}
+    cover = {'chapter_id': 'cover', 'title': 'Submission', 'presentation_role': 'cover', 'children': [],
+             'targets': [target, {**target, 'target_id': 'fields', 'template_refs': [part]}]}
+    compiled = {'chapters': [{'id': 'cover', 'presentation': 'cover', 'title': 'Submission', 'heading': point,
+                              'template_parts': [part]}], 'issues': []}
+    bind_cover_source(store, snapshot, compiled, {'cover': cover})
+    outline = {'authoring_input': snapshot, 'chapters': [cover], 'issues': []}
+    result = export_authoring_document(store, outline, [])
+    word = Document(BytesIO(store.read_bytes(result['docx_ref'])))
+    if ruled or mismatch:
+        assert len(word.tables) == 1 and len(cover['targets']) == 2
+    else:
+        assert not word.tables and len(cover['targets']) == 1
+        bidder = next(p for p in word.paragraphs if p.text.startswith('Bidder:'))
+        assert sum(run.underline is True and run.text == '\t' for run in bidder.runs) == 1
+        assert bidder.text.endswith('Seal')
+        assert sum('R-17' in p.text for p in word.paragraphs) == 1
+        assert not any(gap['code'] == 'export_cover_layout_unverified' for gap in result['gaps'])
