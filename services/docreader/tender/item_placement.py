@@ -158,6 +158,24 @@ def _partition_form_windows(document_id, pages, start_page, start_line, last_pag
     return windows
 
 
+def _later_clarification(name, pages, windows, documents):
+    """Distinguish a blank acknowledgement of a future evaluation notice from an initial submission."""
+    body = '\n'.join(line.strip() for w in windows
+                     for line in pages[w['page']].splitlines()[w['start_line']:w['end_line'] + 1])
+    if (not re.search(r'(?m)^(?:致[：:]\s*)?评标委员会\s*[：:]', body)
+            or not re.search(r'澄清通知(?:书)?[（(]编号[：:][_＿…—]*[）)]已收悉', _compact(body))):
+        return False
+    initial = r'随(?:同)?(?:初次|本次)?投标文件.{0,12}(?:提交|递交)|投标文件(?:中)?(?:应|须|必须)(?:包括|提交|附上)'
+    if re.search(initial, _compact(body)):
+        return False
+    for document in documents:
+        for page in document['pages']:
+            for clause in re.split('[。；;]', _compact(page)):
+                if name in clause and re.search(initial, clause):
+                    return False
+    return True
+
+
 def submission_form_nodes(documents, plan, items, format_pages):
     """Plan nodes for named submission forms that the bid-format chapter does not contain.
 
@@ -222,7 +240,7 @@ def submission_form_nodes(documents, plan, items, format_pages):
         claimed_headings.add(heading)
         candidates.append((heading, entry))
     candidates.sort(key=lambda pair: pair[0])
-    nodes, seq = [], 0
+    nodes, deferred, seq = [], [], 0
     for idx, (heading, entry) in enumerate(candidates):
         document_id, page, line = heading
         pages = by_id[document_id]['pages']
@@ -239,6 +257,12 @@ def submission_form_nodes(documents, plan, items, format_pages):
             format_pages=format_pages, page_edges=page_edges,
         )
         if not windows:
+            continue
+        if (roles.get(document_id) == 'main' and not entry['conflict']
+                and _later_clarification(_compact(entry['name']), pages, windows, documents)):
+            deferred.append({'code': 'outline_directory_applicability_unconfirmed',
+                             'detail': f"主件第{page + 1}页《{entry['name']}》在评标阶段收到澄清通知后填写，"
+                                       '已列为条件待办，请按实际通知办理。'})
             continue
         seq += 1
         while f'submission-{seq}' in existing_ids:
@@ -257,15 +281,17 @@ def submission_form_nodes(documents, plan, items, format_pages):
                                'body_windows': windows},
                       'point': heading, 'conflict': entry['conflict'], 'role': roles.get(document_id),
                       'required_grids': required_grids})
-    return nodes
+    return nodes, deferred
 
 
 def add_submission_forms(plan, documents, items, format_pages):
     """Append supplementary forms and return their independently required source grids by name."""
-    extra = submission_form_nodes(documents, plan, items, format_pages)
-    if not extra:
+    extra, deferred = submission_form_nodes(documents, plan, items, format_pages)
+    if not extra and not deferred:
         return plan, {}
     plan = deepcopy(plan)
+    if deferred:
+        plan.setdefault('skipped_item_issues', []).extend(deferred)
     entries = plan['composition']['entries']
     items_in_scope = plan['scopes'][0]['items']
     for added in sorted(extra, key=lambda item: item['point']):
