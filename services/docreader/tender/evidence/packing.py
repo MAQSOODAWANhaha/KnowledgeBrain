@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from collections import defaultdict
 from typing import Any
 
@@ -353,3 +354,55 @@ class SupportingIndex:
         bindings = [{key: value[key] for key in ("range_id", "source_range_id", "start", "end", "scope_binding")}
                     for value in context.values() if value.get("reason") == "condition"]
         return selected, list(pending.values()), list(problems.values()), bindings
+
+
+_CATALOG_HEADING = re.compile(
+    r'^(?:第[一二三四五六七八九十百0-9]+[卷章部分篇节]|(?:技术)?附[件表录]\s*[A-Za-z0-9一二三四五六七八九十]+)\s*\S*'
+)
+_CATALOG_TOC_DOTS = re.compile(r'[.．…]{3,}|…{2,}')
+
+
+def build_document_catalog(
+    plan: dict,
+    repo,
+    *,
+    max_per_document: int = 80,
+    max_total: int = 120,
+) -> list[dict]:
+    """Read-only chapter/volume/attachment headings across registered documents (BUG-349).
+
+    Gives bounded extract/verify requests visibility into sibling sections of the
+    same uploaded document set so intra-tender cross-references do not generate
+    false missing-source blockers, while external unuploaded references still do.
+    """
+    catalog: list[dict] = []
+    remaining = max_total
+    for document in plan.get("documents", []):
+        if remaining <= 0 or not document.get("source_index_ref"):
+            continue
+        source = repo.source_index(document["source_index_ref"])
+        headings: list[str] = []
+        seen: set[str] = set()
+        limit = min(max_per_document, remaining)
+        for entry in source.ranges:
+            text = (entry.get("text") or "").strip()
+            if not text or len(text) > 60 or "。" in text or _CATALOG_TOC_DOTS.search(text):
+                continue
+            line = text.splitlines()[0].strip()
+            if not _CATALOG_HEADING.match(line):
+                continue
+            key = re.sub(r"\s+", "", line)
+            if key in seen:
+                continue
+            seen.add(key)
+            headings.append(line)
+            if len(headings) >= limit:
+                break
+        if headings:
+            catalog.append({
+                "document_id": document["document_id"],
+                "role": document.get("role", "main"),
+                "headings": headings,
+            })
+            remaining -= len(headings)
+    return catalog

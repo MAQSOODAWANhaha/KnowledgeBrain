@@ -106,10 +106,20 @@ that states them; a later empty row may be non_item with a contextual reason whe
 no independent requirement. Do not automatically classify all blank rows as non_item.
 pending_scope_context is unresolved metadata, not readable condition text; do not quote
 it or pretend its source/binding has been resolved. Proven blank pages and explicitly
-reviewed decorations are handled separately by the host.
+reviewed decorations are handled separately by the host. An image_region with
+ocr_status="complete" and empty text has already been inspected by the image reader and
+found to contain no text (e.g., decorative rule/logo); classify it as non_item with
+reason_code="blank" and no blocking issue unless surrounding text requires graphic/diagram
+content. Only ocr_status="partial" or "unresolved" indicates an unreadable image gap.
 
-Preserve unresolved cross-references as issues with the original range_id. Do not infer
-missing target text.
+When document_catalog is supplied, it lists the chapter, volume and attachment headings
+present across this uploaded document set. If a clause cross-references a section or
+attachment already listed in document_catalog (covered by another pack of this same run),
+preserve the exact reference wording in the item's text/conditions and do NOT emit a
+blocking unresolved_reference issue for that in-set chapter. Still emit a blocking issue
+with the original range_id when a clause references an external unuploaded document,
+external standard/regulation, missing attachment not in document_catalog, or when the
+clause itself is genuinely ambiguous or conflicting. Do not infer missing target text.
 
 Return one JSON object conforming to the host-supplied response JSON Schema for this
 request. Required collections may be empty. Record examples below describe local fields,
@@ -152,7 +162,9 @@ related_issue_ids (a nonempty array of existing input issue IDs being continued)
 needs_source (a boolean: true needs original text outside this request, false means the
 supplied original text is sufficient; omit when not judged). Prefer omitting unknown
 optional fields; do not emit empty optional collections. A continuation preserves the
-original problem; it does not resolve it.
+original problem; it does not resolve it. Do NOT emit a duplicate issue merely to restate
+an existing input issues entry when this pack adds no new local contradiction, error or
+scope boundary; unmentioned input issues remain active automatically.
 Report a different doubt separately, even if it shares a source. Explain missing source
 or sufficient local evidence in detail; do not infer global absence from this local pack.
 An unresolved

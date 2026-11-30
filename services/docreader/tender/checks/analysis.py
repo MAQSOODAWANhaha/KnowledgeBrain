@@ -20,7 +20,7 @@ from docreader.integrations.store import Cancelled, StaleExecution
 from docreader.llm import ModelSemanticError
 from docreader.llm.budget import RequestBudget
 from docreader.llm.request import ModelConfigurationError, ModelContractError, ModelWorkUnitExhausted
-from docreader.tender.evidence.packing import SupportingIndex
+from docreader.tender.evidence.packing import SupportingIndex, build_document_catalog
 from docreader.tender.evidence.references import EvidenceRepository
 from docreader.tender.evidence.view import host_reviewed_ranges, source_view
 from docreader.tender.schema import (
@@ -259,7 +259,7 @@ class _Analysis:
             self.host_issue_ids.update(value.get("host_issue_ids", [p["issue_id"] for p in problems]))
             unresolved = {d["range_id"] for d in value["dispositions"] if d["status"] == "unresolved"}
             self.protected.update(p["issue_id"] for p in problems
-                                  if p["code"] == "unresolved_source_range" and p.get("range_id") in unresolved)
+                                  if p.get("blocking", True) and p.get("range_id") in unresolved)
             self.protected.update(p["issue_id"] for p in assign_issues(pack.get("issues", []), pack["pack_id"]))
             self.protected.update(p["issue_id"] for p in problems
                                   if p["issue_id"] in self.host_issue_ids and is_hard_blocking(p))
@@ -290,6 +290,7 @@ class _Analysis:
         self.completed_model_requests = 0
         self.incomplete_requests = []
         self.local_candidates, self.problem_routing, self.problem_dependencies = [], [], {}
+        self.document_catalog = build_document_catalog(source_plan, self.repo)
         indexed_documents = {source["document_id"] for source in self.sources.values()}
         # Source completeness also applies when request preparation is replayed.
         for key in sorted(self.unreadable_pages):
@@ -392,6 +393,8 @@ class _Analysis:
             views = self.views(selected, supporting_ranges=choice_context)
         fields = dict(source_views=views, items=items, relations=relations, dispositions=dispositions,
                       issues=_public_issues(problems))
+        if self.document_catalog:
+            fields["document_catalog"] = deepcopy(self.document_catalog)
         # BUG-299: only decisions this request actually reads, so unrelated request identities stay stable.
         read = {self.source_identity(r) for r in _view_ids(views)}
         decisions = [deepcopy(decision) for decision in self.plan.get("scope_decisions", [])
@@ -800,7 +803,7 @@ async def verify_analysis(source_plan, items_index, artifacts, model, budget, *,
     hard = {p["issue_id"] for p in active
             if p["blocking"] and (p["issue_id"] in context.source_issue_ids
                                  or p["issue_id"] in context.host_issue_ids and is_hard_blocking(p))}
-    human = sorted(p["issue_id"] for p in active if p["blocking"] and p["issue_id"] not in hard)
+    human = _human_issue_ids(active, hard)
     relations_ref = await asyncio.to_thread(artifacts.put_json, relations)
     decisions_ref = await asyncio.to_thread(artifacts.put_json, decisions)
     candidates_ref = await asyncio.to_thread(artifacts.put_json, candidates)
@@ -821,6 +824,44 @@ async def verify_analysis(source_plan, items_index, artifacts, model, budget, *,
                        "decisions": len(decisions), "candidates": len(candidates),
                        "blocking_issues": sum(p["blocking"] for p in active),
                        "model_calls": context.completed_model_requests}}
+
+
+def _human_issue_ids(active: list[dict], hard: set[str]) -> list[str]:
+    """BUG-349: collapse pure related_issue_ids continuation echoes out of human_issue_ids.
+
+    All findings stay in all_issues/issues for audit, while every root blocking
+    problem (or distinct new local finding) remains in hard or human_issue_ids.
+    """
+    blocking_by_id = {p["issue_id"]: p for p in active if p.get("blocking")}
+    suppressed: set[str] = set()
+    for problem in active:
+        iid = problem["issue_id"]
+        if not problem.get("blocking") or iid in hard:
+            continue
+        links = [lid for lid in problem.get("related_issue_ids", []) if lid in blocking_by_id and lid != iid]
+        if not links:
+            continue
+        # Only suppress when at least one linked root remains represented (hard or unsuppressed human).
+        if not any(lid in hard or lid not in suppressed for lid in links):
+            continue
+        if set(links) <= hard and problem.get("needs_source") is not False:
+            suppressed.add(iid)
+            continue
+        if problem.get("needs_source") is True:
+            suppressed.add(iid)
+            continue
+        if any(
+            blocking_by_id[lid].get("code") == problem.get("code")
+            and blocking_by_id[lid].get("range_id") == problem.get("range_id")
+            and set(problem.get("item_ids", ())) <= set(blocking_by_id[lid].get("item_ids", ()))
+            and (problem.get("needs_source") is not False or blocking_by_id[lid].get("needs_source") is False)
+            for lid in links
+        ):
+            suppressed.add(iid)
+    return sorted(
+        p["issue_id"] for p in active
+        if p.get("blocking") and p["issue_id"] not in hard and p["issue_id"] not in suppressed
+    )
 
 
 def current_items(artifacts, verification: dict) -> list[dict]:

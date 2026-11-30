@@ -258,11 +258,11 @@
 
 ## BUG-349：一份 118 页招标文件产生 361 条人工待确认问题，多数是分包视野造成的噪声
 
-- 状态：前端已修，后端降噪待设计。
-- 现象与影响：BiddingFile 分析产生 361 条问题且全部进入 `human_issue_ids`，确认前必须逐条选择判定并填写理由，没有批量处理；表单每改一处整列表重渲染，填到第 250 条时单条操作已需数秒。按类型：`unresolved_cross_reference` 137、`unresolved_source_range` 26、`evidence_quote_mismatch` 21、`missing_referenced_text` 17、`extraction_disposition_unresolved` 10，其余 30 余类各 1–11 条。约 165 条的说明是「本视图/本工作单元未给出被引用条款」，而被引用的招标公告、须知条款就在同一份上传文件里；17 条是财务报表表头被拆成「负债」「流动」等孤立碎片。
-- 根因：前端工作台每次按键重渲染全量表单并全量序列化 `working.base` 进 `sessionStorage`；后端抽取按分包工作、模型只看到本包视图，跨包引用被记成待人工问题，宿主尚未用全文件目录先行消解跨包引用或按问题类型分级，财务表格版式解析产生孤立表头碎片。
-- 改法：前端 `web/src/bid/AnalysisReview.tsx` 与 `analysisReviewHelpers.ts` 已改为 `React.memo` 行组件、`Map`/`Set` $O(N)$ 索引、预序列化不可变基线与防抖草稿缓存、20 项分页及按问题类型/状态筛选与批量人工判定（保留已有手动判定）。后端全文件跨包引用消解与非语义问题分级属于分析链路与 Prompt 变更，待按变更五问完成设计。
-- 验证：前端单元测试 `analysisReviewHelpers.test.ts` 与 Playwright `analysis-review.spec.ts`（含分组批量判定与 250 条分页批量确认）已通过；后端降噪待设计与实跑复验。
+- 状态：前后端均已修，离线单测与真实 `BiddingFile.pdf` 端到端全链路实测对比复验通过。
+- 现象与影响：一份长招标文件分析曾产生数百条问题且全部进入 `human_issue_ids`，确认前必须逐条选择判定并填写理由，没有批量处理；表单每改一处整列表重渲染，填到后半段时单条操作需数秒。实测拆解显示噪声主要来自四处叠加：（1）同一 `unresolved` 范围模型已报阻断问题时宿主又重复合成 `unresolved_source_range`；（2）`source` / `pack` 问题传入下游后被大量复述为带 `related_issue_ids` 的纯续报回声并全部计入 `human_issue_ids`；（3）VLM 已完整读取并确认为空文字的装饰图片（`ocr_status="complete", text=""`）因提示词未说明语义被反复报为不可读图片；（4）分包视野缺少同套已上传文件的只读章/附件目录，导致跨章交叉引用大量误报 `unresolved_reference`。
+- 根因：前端工作台每次按键重渲染全量表单并全量序列化 `working.base` 进 `sessionStorage`；后端 `extract.py` 无条件对 `unresolved` 范围重复生成 `unresolved_source_range`，`analysis.py` 未在 `human_issue_ids` 中折叠纯 `related_issue_ids` 续报回声，且 `extract`/`verify` 未携带只读 `document_catalog` 也未说明 `ocr_status="complete"` 空图与免复述输入 `issues` 规则。
+- 改法：前端 `web/src/bid/AnalysisReview.tsx` 与 `analysisReviewHelpers.ts` 已改为 `React.memo` 行组件、`Map`/`Set` $O(N)$ 索引、预序列化不可变基线与防抖草稿缓存、20 项分页及按问题类型/状态筛选与批量人工判定（保留已有手动判定）。后端落地三项降噪（规则并入 [字段字典](field-dictionary.md)）：1. `extract.py` 仅在模型未对同 `range_id` 发出阻断问题时合成 `unresolved_source_range`；2. `analysis.py` 在 `human_issue_ids` 中折叠纯 `related_issue_ids` 续报回声（引入新 `item_ids` 或将缺文疑点升级为具体本地缺陷的核验发现继续保留，完整记录仍留 `all_issues`/`issues` 审计）；3. `packing.py` 确定性生成有界只读 `document_catalog` 透传给 `extract` 与 `verify`，并在 `extract.md`、`verify.md` 明确同套文档跨章引用、已完整 OCR 空图（`ocr_status="complete"`）与不复述既有输入 `issues` 规则。
+- 验证：前端单元测试 `analysisReviewHelpers.test.ts` 与 Playwright `analysis-review.spec.ts` 通过；后端 `test_issue_resolution.py` Red→Green 回归与 `BiddingFile.pdf` 完整端到端前后实测对比通过（空装饰图误报与重复 `unresolved_source_range` 消除、同套文档跨章引用不再误报、外部缺件与实质冲突完整保留、`acceptance_eval` 机器检查与 ONLYOFFICE PDF 全通过）。
 
 ## BUG-350：格式章节外同页或跨页多张补位表复制窗口重叠，导致编译拒收整份大纲
 

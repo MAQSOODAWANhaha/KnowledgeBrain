@@ -256,6 +256,7 @@ class TenderNodes:
                 return {**plan, "run_identity": identity}
 
             from docreader.tender.evidence import plan_sources as build_source_plan
+            from docreader.tender.evidence.packing import build_document_catalog
             from docreader.tender.checks.analysis import assign_issues
             from docreader.tender.requirements import item_payload
 
@@ -263,6 +264,7 @@ class TenderNodes:
             roles = {document["document_id"]: document["role"] for document in frozen["documents"]}
             decisions = await self._read(scope_decisions_ref) if scope_decisions_ref else None
             source_issues = assign_issues(frozen["issues"], "source")
+            document_catalog = await asyncio.to_thread(build_document_catalog, frozen, self.repo)
             result = await build_source_plan(
                 frozen, self.artifacts, budget=budget,
                 analysis=True,
@@ -270,7 +272,8 @@ class TenderNodes:
                 run_identity=identity,
                 payload_builder=lambda pack: item_payload(pack, identity=identity, role=roles[pack["document_id"]],
                     issues=assign_issues([*source_issues, *pack.get("issues", [])], pack["pack_id"]),
-                    scope_decisions=decisions["scope_decisions"] if decisions else ()),
+                    scope_decisions=decisions["scope_decisions"] if decisions else (),
+                    document_catalog=document_catalog),
             )
             return await self._read(result)
 
@@ -337,10 +340,15 @@ class TenderNodes:
 
                 return await asyncio.to_thread(verify_correction)
 
+            from docreader.tender.evidence.packing import build_document_catalog
+
+            document_catalog = await asyncio.to_thread(build_document_catalog, index, self.repo)
+
             async def extract(pack):
                 issues = assign_issues([*global_issues, *pack.get("issues", [])], pack["pack_id"])
                 result = await extract_items(pack, self, identity=identity, issues=issues,
-                                             scope_decisions=scope_decisions, role=roles[pack["document_id"]])
+                                             scope_decisions=scope_decisions, role=roles[pack["document_id"]],
+                                             document_catalog=document_catalog)
                 result["issues"] = assign_issues(result.get("issues", []), pack["pack_id"])
                 return result
 

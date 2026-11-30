@@ -176,8 +176,9 @@ Verify 和人工确认收口。不新增流程节点、业务正则或改写内�
   改写证据或认定新关系，差异保留诊断供核对。缺失、重复或与直接证据矛盾的处置保留已知
   事项，并记录未完成核对的问题；不得据此将未读范围判为 non_item，也不让整包执行失败。
   宿主为此补出的 unresolved 仅表示处置待核对，不另冒充“模型已确认来源无法理解”的
-  unresolved_source_range；已有明确来源阻断保持不变。完整原文下可由模型提出并独立核验
+  unresolved_source_range；模型已在同一 `range_id` 报出阻断问题时，宿主不再为该 `unresolved` 范围重复合成 `unresolved_source_range`，同时仍保护该范围既有阻断问题。完整原文下可由模型提出并独立核验
   接受具体问题决议；若确实需要新增或修改事项，仍须显式修订，不能在决议中补造事项。
+- `extract` 与 `verify` 请求在已登记文档存在可识别的卷/章/附件短标题时，可附带只读 `document_catalog: [{document_id, role, headings: string[]}]`（按文档去重并设条目上限，计入实际准入预算测量）。引用指向同套已上传文件 `document_catalog` 中已存在的其他章节或附件时，模型在条款正文中原样保留引用表述而不重复报缺件；引用未出现在 `document_catalog` 的外部文件、标准或局部条款冲突仍报阻断问题。已通过图片读取且无文字的 `image_region`（`ocr_status="complete"` 且正文为空）按无字装饰项处理；未提及的输入 `issues` 自动保持有效，不因复述已有输入问题而重复报错。
 - 对不能保留为规范事项或关系的局部声明，记录可定位的问题及待核对内容，保留其他有效
   结果。Verify 必须看到相关完整原文和问题，不能静默删去异常后宣称全部通过。
 - review不再要求模型誊写身份覆盖名单；如仍附带四个旧reviewed字段，宿主忽略并记录
@@ -282,7 +283,7 @@ blocked 表示存在硬阻断（分析本身不完整）；failed 表示执行/�
 
 前四类为硬阻断：当前修订存在阻断的此类记录，或必要覆盖/工作单元不完整时，运行为blocked，
 人工不能驳回。verification产物在原`blocking`（存在任何阻断问题）之外增加`hard_blocking: bool`
-和`human_issue_ids: string[]`（仍阻断、需人工处理的问题身份，升序）。
+和`human_issue_ids: string[]`（仍阻断、需人工处理的问题身份，升序）。对仅通过 `related_issue_ids` 复述既有阻断问题而未提出新本地判定的续报回声（包括对 `hard_blocking` 来源问题的复述、`needs_source=true` 的纯缺文续报，以及同 `code`/同 `range_id` 且未引入新 `item_ids` 或将缺文疑点升级为具体本地缺陷的原样复述），宿主仍将其保留在 `all_issues` 与 `issues` 供审计，但不再重复列入 `human_issue_ids`，由根问题承载人工确认。
 
 抽取CAS产物另含宿主生成的`host_issue_ids: string[]`（升序），记录真实来源及宿主检查所产生的
 问题身份；模型输出、模型输入及人工校正合同不增加此字段。核验按宿主可信问题集合

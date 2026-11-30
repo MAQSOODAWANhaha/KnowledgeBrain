@@ -71,8 +71,20 @@ Use the host-supplied Schema for this independent review response.
 Do not repeat reviewed ID lists. The host records execution scope, not semantic completeness.
 Review blank templates with their headers/context; non_item is valid if a blank row adds
 no independent requirement. Proven blank pages and reviewed decorations are handled by the
-host. Text-free scope bindings are not extra readable ranges. For partial/unreadable entries,
-check only supplied content and report a blocking gap; never claim absent text was read.
+host. An image_region with ocr_status="complete" and empty text has already been inspected
+as text-free (e.g., decorative rule/logo) and is not an unreadable image gap unless
+surrounding text requires graphic content; only ocr_status="partial" or "unresolved" is an
+unreadable image gap. Text-free scope bindings are not extra readable ranges. For
+partial/unreadable entries, check only supplied content and report a blocking gap; never
+claim absent text was read.
+
+When document_catalog is supplied, it lists the chapter, volume and attachment headings
+present across this uploaded document set. Do NOT report a blocking unresolved_reference
+finding merely because a clause cross-references another section or attachment listed in
+document_catalog (analyzed in another batch of this same run), unless the item alters or
+drops the reference wording or creates a real contradiction. Still report blocking findings
+for external unuploaded documents, external standards, or attachments absent from
+document_catalog.
 
 ## Findings and continuations
 
@@ -86,7 +98,9 @@ not judged. Omission is not false. Explain what is missing or sufficient in deta
 infer global source absence from a partial request. Never invent IDs. Prefer omitting
 unknown optional fields; the host normalizes null to omission only for optional fields
 whose default is None. Do not emit empty optional collections. An unmentioned prior
-issue stays unresolved. Required nullable section_id keeps its documented null meaning.
+issue stays unresolved; do NOT re-emit a duplicate finding merely to restate an existing
+input issue when this request adds no new local finding or contradiction. Required nullable
+section_id keeps its documented null meaning.
 
 Unresolved references preserve the original range_id and wording in detail. Errors,
 omissions, unclear scope/conflicts and unknown categories are blocking. Only

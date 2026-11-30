@@ -142,7 +142,8 @@ def validate_correction(pack: dict, corrected: dict) -> dict:
     return _normalize_extraction(pack, result)
 
 
-def item_payload(pack: dict, *, identity: dict, issues=(), scope_decisions=(), role=None) -> dict:
+def item_payload(pack: dict, *, identity: dict, issues=(), scope_decisions=(), role=None,
+                 document_catalog=()) -> dict:
     """The complete v2 request, also used by structural admission probes.
 
     Host source_version/domain_revision stay on receipts and execution snapshots.
@@ -153,6 +154,7 @@ def item_payload(pack: dict, *, identity: dict, issues=(), scope_decisions=(), r
         "schema_version": 2, "work_unit_id": pack["pack_id"],
         "source_views": [source_view({**pack, **({"role": role} if role is not None else {})})],
         "issues": deepcopy(list(issues)),
+        **({"document_catalog": deepcopy(list(document_catalog))} if document_catalog else {}),
         **({"scope_decisions": deepcopy(list(scope_decisions))} if scope_decisions else {}),
     }
 
@@ -243,11 +245,17 @@ def _normalize_items(pack: dict, response: dict, issues=(), *, pending_dispositi
     dispositions = {disposition["range_id"]: deepcopy(disposition) for disposition in response["dispositions"]}
     host_problems = _item_issues(pack, [*issues, *host_issues])
     problems = _item_issues(pack, host_problems, response["issues"])
+    blocking_model_ranges = {
+        problem["range_id"] for problem in response["issues"]
+        if problem.get("blocking", True) and problem.get("range_id")
+    }
     for range_id, source in body.items():
         if range_id in host_reviewed:
             dispositions[range_id] = {"range_id": range_id, "status": "non_item",
                                       "reason": source["non_requirement_reason"], "item_ids": []}
-        elif dispositions[range_id]["status"] == "unresolved" and range_id not in pending_dispositions:
+        elif (dispositions[range_id]["status"] == "unresolved"
+              and range_id not in pending_dispositions
+              and range_id not in blocking_model_ranges):
             problem = issue("unresolved_source_range", dispositions[range_id]["reason"], range_id)
             problems.append(problem)
             host_problems.append(problem)
@@ -562,7 +570,8 @@ def validate_item_correction(pack: dict, result: dict, *, issues=(), baseline=No
                             pending_dispositions=pending, item_support=item_support)
 
 
-async def extract_items(pack: dict, model: Model, *, identity: dict, issues=(), scope_decisions=(), role=None) -> dict:
+async def extract_items(pack: dict, model: Model, *, identity: dict, issues=(), scope_decisions=(), role=None,
+                        document_catalog=()) -> dict:
     """One bounded extraction; local model defects continue to independent review."""
     host_reviewed = host_reviewed_ranges(pack)
     if pack.get("planning_details", {}).get("budget", {}).get("fits") is False:
@@ -576,7 +585,8 @@ async def extract_items(pack: dict, model: Model, *, identity: dict, issues=(), 
         result = {"schema_version": 2, "items": [], "dispositions": [], "relations": [], "issues": []}
     else:
         payload = item_payload(pack, identity=identity, issues=issues,
-                               scope_decisions=scope_decisions, role=role)
+                               scope_decisions=scope_decisions, role=role,
+                               document_catalog=document_catalog)
         if hasattr(model, "call_validated"):
             return await getattr(model, "call_validated")(
                 "extract", payload, lambda value: _validate_item_response(pack, value, issues))

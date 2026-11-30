@@ -245,3 +245,120 @@ async def test_recovered_disposition_needs_semantic_acceptance_after_complete_so
     assert not pending & set(checked["resolved_issue_ids"])
     assert checked["blocking"] is True
     assert {payload["operation"] for payload in model.calls} == {"review"}
+
+
+@pytest.mark.asyncio
+async def test_bug349_extract_does_not_double_emit_unresolved_source_range_when_range_already_has_blocking_issue(tmp_path):
+    data = await scenario(tmp_path, documents=[("main", "main", [
+        ("招标编号：见外部招标公告。", None),
+        ("交货期：另行通知。", None),
+    ])])
+    artifacts, plan, _, _ = data
+    pack = EvidenceRepository(artifacts).load_pack(plan["packs"][0])
+    r0, r1 = pack["body"][0]["range_id"], pack["body"][1]["range_id"]
+    response = {
+        "schema_version": 2,
+        "items": [],
+        "relations": [],
+        "dispositions": [
+            {"range_id": r0, "status": "unresolved", "reason": "引用外部公告，当前范围未提供具体编号。"},
+            {"range_id": r1, "status": "unresolved", "reason": "交货期未明确。"},
+        ],
+        "issues": [
+            {"code": "unresolved_reference", "detail": "“见外部招标公告”未给出具体编号。", "blocking": True, "range_id": r0},
+        ],
+    }
+    normalized = await extract_items(pack, ExtractModel(response), identity=IDENTITY)
+    r0_issues = [p for p in normalized["issues"] if p.get("range_id") == r0]
+    r1_issues = [p for p in normalized["issues"] if p.get("range_id") == r1]
+    assert [p["code"] for p in r0_issues] == ["unresolved_reference"]
+    assert [p["code"] for p in r1_issues] == ["unresolved_source_range"]
+
+
+@pytest.mark.asyncio
+async def test_bug349_verify_collapses_pure_continuation_echoes_from_human_issue_ids(tmp_path):
+    source_blocker = {"code": "image_unavailable", "detail": "第5页图片缺失。", "blocking": True}
+    data = await scenario(tmp_path, source_issues=[source_blocker], analysis_issue=True)
+
+    def echo_and_new_finding(payload, value):
+        if payload["operation"] != "review":
+            return
+        src_issue = next((p for p in payload["issues"] if p["code"] == "image_unavailable"), None)
+        pack_issue = next((p for p in payload["issues"] if p["code"] != "image_unavailable"), None)
+        if src_issue is None or pack_issue is None:
+            return
+        # 1. Pure echo of hard source blocker (must NOT enter human_issue_ids)
+        value["findings"].append({
+            "code": "image_unavailable", "detail": "既有问题所涉图片缺失，本请求无法核对。",
+            "blocking": True, "related_issue_ids": [src_issue["issue_id"]], "needs_source": True,
+        })
+        # 2. Pure needs_source=True echo of pack issue (must NOT duplicate into human_issue_ids)
+        value["findings"].append({
+            "code": pack_issue["code"], "detail": "本请求未提供额外原文，问题仍未决。",
+            "blocking": True, "range_id": pack_issue.get("range_id"),
+            "related_issue_ids": [pack_issue["issue_id"]], "needs_source": True,
+        })
+        # 3. Same-code same-range local restatement of pack issue without new item_ids or
+        # needs_source upgrade (must NOT duplicate into human_issue_ids)
+        value["findings"].append({
+            "code": pack_issue["code"], "detail": "原文足以确认同前疑问。",
+            "blocking": True, "range_id": pack_issue.get("range_id"),
+            "related_issue_ids": [pack_issue["issue_id"]], "needs_source": pack_issue.get("needs_source"),
+        })
+        # 4. Same-code same-range concrete item finding (needs_source=False with new item_ids)
+        # MUST remain in human_issue_ids rather than collapsing onto a needs_source=True extract issue
+        first_item = payload["items"][0]["item_id"]
+        value["findings"].append({
+            "code": pack_issue["code"], "detail": "续文已在所供原文中可见，现有事项遗漏后半句。",
+            "blocking": True, "range_id": pack_issue.get("range_id"), "item_ids": [first_item],
+            "related_issue_ids": [pack_issue["issue_id"]], "needs_source": False,
+        })
+        # 5. Distinct new local finding (MUST enter human_issue_ids!)
+        value["findings"].append({
+            "code": "condition_scope_error", "detail": "现有原文显示该条款条件范围被扩大。",
+            "blocking": True, "range_id": pack_issue.get("range_id"),
+            "related_issue_ids": [pack_issue["issue_id"]], "needs_source": False,
+        })
+
+    checked = await run(data, Model(mutate=echo_and_new_finding))
+    by_id = {p["issue_id"]: p for p in checked["issues"]}
+    # Audit trail preserves all findings in issues/all_issues
+    assert len(checked["all_issues"]) >= 7
+    human_codes = [by_id[iid]["code"] for iid in checked["human_issue_ids"]]
+    assert "image_unavailable" not in human_codes
+    assert human_codes.count("condition_scope_error") == 1
+    # Original pack issue + concrete item-level finding (#4) + distinct new finding (#5) require human verdicts
+    assert len(checked["human_issue_ids"]) == 3
+
+
+@pytest.mark.asyncio
+async def test_bug349_document_catalog_flows_into_extract_and_verify_with_wire_short_refs(tmp_path):
+    from docreader.llm.wire import WirePayload
+    from docreader.tender.evidence.packing import build_document_catalog
+    from docreader.tender.requirements.extract import item_payload
+
+    data = await scenario(tmp_path, documents=[("main", "main", [
+        ("第一章 招标公告", None),
+        ("第二章 投标人须知", None),
+        ("第一章 招标公告 ........ 1", None),
+        ("附件 1 投标函", None),
+        ("投标人须在开标前按第六章投标文件格式提交投标文件。", "submission_requirement"),
+    ])])
+    artifacts, plan, _, _ = data
+    repo = EvidenceRepository(artifacts)
+    catalog = build_document_catalog(plan, repo)
+    assert catalog == [{
+        "document_id": "main",
+        "role": "main",
+        "headings": ["第一章 招标公告", "第二章 投标人须知", "附件 1 投标函"],
+    }]
+    pack = repo.load_pack(plan["packs"][0])
+    ext_payload = item_payload(pack, identity=IDENTITY, document_catalog=catalog)
+    assert ext_payload["document_catalog"] == catalog
+    wired = WirePayload("extract", ext_payload)
+    assert wired.payload["document_catalog"][0]["document_id"] == wired.payload["source_views"][0]["document_id"]
+
+    model = Model()
+    await run(data, model)
+    review_call = next(call for call in model.calls if call["operation"] == "review")
+    assert review_call["document_catalog"] == catalog
