@@ -9,3 +9,4 @@
 ## 进行中
 
 - [修复与改进路线](improvement-roadmap.md)：W1 至 W5 总路线（含 W2 一条要求链），里程碑从 0/4 到 4/4。
+- [知识资料与投标证据融合计划](knowledge-evidence-integration.md)列出 KnowledgeBrain 与 WeKnora 的三阶段流程、实施顺序和原件到 Word 的验收条件。
