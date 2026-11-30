@@ -182,3 +182,23 @@ test("saving the pinned Word downgrades its coverage without replacing the docum
   await expect(page.getByTestId("word-coverage")).toHaveText("当前查看稿 v2：覆盖待核");
   await expect(page.getByTestId("generated-coverage")).toHaveText("生成稿 v1的覆盖统计：草稿已生成，0项待补、0项待核");
 });
+
+test("saved Word includes physical sources used by a response table row", async ({ page }) => {
+  const f = await fixture(page);
+  f.view.units = [{
+    task_id: "t", chapter_id: "chapter-1", target_ids: ["target-1"], blocks: [], cell_fills: [], attachments: [],
+    row_fills: [{ row_id: "noise", text: "本型号实测值为 55 dB", material_ids: ["manual"] }],
+  }];
+  f.view.materials = [{ material_id: "manual", title: "同版说明书", text: "Noise 55 dB", locator: {
+    version_label: "旧版", generation: 2, evidence_locations: [{ unit_id: "page:1:table:0",
+      physical: { locator_kind: "page_table", page_ordinal: 1, table_ordinal: 0 }, row_ordinal: 2, quote: "| Noise | 55 | dB |" }],
+  } }];
+  await f.ready();
+  await page.getByText(/^依据 \d+$/).click();
+  await expect(page.getByText("采用资料 · 同版说明书")).toBeVisible();
+  await expect(page.getByText("第 2 页 · 第 1 表 · 第 3 行")).toBeVisible();
+  await expect(page.getByText(/旧版.*第 2 次解析/)).toBeVisible();
+  await expect(page.getByText("| Noise | 55 | dB |")).toBeVisible();
+  await page.getByText("本稿采用处").click();
+  await expect(page.getByText("本型号实测值为 55 dB")).toBeVisible();
+});

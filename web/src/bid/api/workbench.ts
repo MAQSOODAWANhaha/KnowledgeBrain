@@ -73,10 +73,24 @@ export type TenderDraft = {
   download_url: string; execution_id?: string | null; outline?: SavedWordOutline;
 };
 export type TenderDocxCurrent = DocxCurrent & { execution_id?: string | null; outline?: SavedWordOutline; source?: "generated" | "manual" | "recovered" };
+export type KnowledgeLocation = {
+  unit_id: string;
+  physical: { locator_kind: string; page_ordinal?: number; table_ordinal?: number; sheet_name?: string;
+    heading_path?: string; left?: number | null; top?: number | null; right?: number | null; bottom?: number | null };
+  row_ordinal?: number;
+  page_region?: { left: number; top: number; right: number; bottom: number };
+  quote?: string;
+};
+export type KnowledgeMaterial = {
+  material_id: string; title: string; text?: string; original_url?: string; original_ref?: unknown;
+  locator?: Record<string, unknown> & { version_label?: string; version_id?: string; file_name?: string;
+    generation?: number; evidence_locations?: KnowledgeLocation[]; source_sha256?: string };
+};
 export type TenderUnit = {
   task_id: string; chapter_id: string; target_ids: string[];
   blocks: Array<{ text: string; material_ids: string[]; source_refs: Array<{ unit_id: string }> }>;
   cell_fills: Array<{ text: string; material_ids: string[]; source_refs: Array<{ unit_id: string }> }>;
+  row_fills?: Array<{ row_id: string; text: string; material_ids: string[] }>;
   attachments: Array<{ material_id: string; title: string }>;
 };
 export type TaskProgressView = {
@@ -126,7 +140,7 @@ export type WorkbenchView = {
   executions?: TenderExecution[];
   context_execution_id?: string | null;
   units?: TenderUnit[];
-  materials?: Array<{ material_id: string; title: string; text?: string; locator?: Record<string, unknown>; original_url?: string }>;
+  materials?: KnowledgeMaterial[];
   outline: { chapters: TenderChapter[]; version_id?: string | null } | null;
   current_docx: TenderDraft | null;
   gaps: TenderIssue[];

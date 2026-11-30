@@ -478,7 +478,7 @@ outline_rule_unassigned以响应位置及constraint_rule_refs共同计算未分�
 | OutlineAssemblyTarget | `kind:narrative/form/attachment`、`purpose:Text`、`target_ids:Identity[]`且至少一项；选择本请求宿主提供的短候选位置引用，将语义重复的跨批响应合并为一个实际位置。模型给出合并后的用途和模式，不回抄原规则/来源/CAS或持久身份 |
 | OutlineAssemblyChapter / OutlineAssemblyResponse | 节点含`title:Text`、`targets:OutlineAssemblyTarget[]=[]`、`is_volume:bool=false`、`children:OutlineAssemblyChapter[]=[]`；响应仅为`{chapters:OutlineAssemblyChapter[]}`。宿主对每个合并目标联合去重原rule_refs/source_refs，保留原模板依赖，并统一生成正式章节/位置ID；任一候选manual_fill=true则合并目标继承true，不能被模型改为自动填价 |
 | OutlineTargetResponse.manual_fill / ResponseTarget.manual_fill | `StrictBool=false`；大纲模型按实际语义将最终报价、投标单价、总价、折扣等人工填写位置设为true，宿主原样绑定。保留格式和待填位置，同章其他目标继续；无原表的人工正文仅显示通用填写空位，不将内部purpose拼入正文。不新增金额结构、审批状态或下载门禁，不扩展为所有技术参数都人工填写 |
-| KnowledgeMaterial | `material_id:Identity`、`title:Text`、`text:str`、`content_ref:ArtifactRef或null`、`original_ref:ArtifactRef或null`、`locator:dict`、`usage:fact/reference/proof`、`attachment:bool=false`；locator保留适用target及必要产品/版本/原文件定位；宿主按命中的 document_id 读取知识库文档记录（每份文档一次 `document` 操作，与检索共用恢复额度），能核实时写入 `source_sha256`（原件字节 sha256）和 `source_document_id`，不能核实时写 `source_identity:"unconfirmed"`，不阻断该命中。content_ref只指冻结文字片段，original_ref只指实际原件；片段不能冒充证明原件；搜索命中默认reference，不自动证明事实或资格 |
+| KnowledgeMaterial | `material_id:Identity`、`title:Text`、`text:str`、`content_ref:ArtifactRef或null`、`original_ref:ArtifactRef或null`、`locator:dict`、`usage:fact/reference/proof`、`attachment:bool=false`；locator保留适用target及必要产品/版本/原文件定位；宿主按命中的 document_id 读取知识库文档记录（每份文档一次 `document` 操作，与检索共用恢复额度），能核实时写入 `source_sha256`（原件字节 sha256）和 `source_document_id`，不能核实时写 `source_identity:"unconfirmed"`，不阻断该命中。content_ref只指冻结文字片段，original_ref只指实际原件；片段不能冒充证明原件；搜索命中默认reference。已知的衍生问、摘要、图像描述只作为查找线索，须回到可信正文或绑定原图的完整 OCR 才能作为写作依据。Web 命中的 locator 保存 chunk_type、generation 及实际返回的 evidence_locations，PDF 页、表、行的 ordinal 均从零开始。冻结件缺少物理定位时展示已有范围 |
 | AuthoringArrangement | `topic:Text`、`text:str`、`nature:provided/proposed`、`material_ids:Identity[]=[]`；任何nature都须关联适用资料，provided只描述资料所载，不代表系统已核实或用户确认。proposed兼容旧产物，不再作为无依据生成的兜底 |
 | AuthoringBasisResponse | `project_background:str`、`approach:str`、`shared_arrangements:AuthoringArrangement[]`、`gaps:str[]`；前两字段兼容保留，本策略置空，不作为无引用依据进入写作。共同安排仅汇总适用资料及其关联要求支撑的内容，不因全源原文另起技术路线 |
 | AuthoringBasis | `schema_version:2`、`authoring_input:AuthoringInput`、`response:AuthoringBasisResponse`、`materials:KnowledgeMaterial[]`；同版编制共用一份依据 |
@@ -620,8 +620,8 @@ compact 视图可在顶层携带 `text_pool: string[]`，仅共享完全相同�
 | 大纲合同 | `POST /api/v3/tender-projects/{project}/outline/generate` 可选传 `requirement_chain_contract: "single_requirement_chain_v1"`，只用于有冻结来源的自动大纲；有冻结来源的自动大纲统一按 `single_requirement_chain_v1` 执行。同一请求键绑定同一选项；恢复使用已登记的执行合同。 |
 | 方案上下文 | 在大纲保存 `chapters[].source_additions[]` 指定本章已有或选入的 `target_id` 及 `project_context_excerpts`，随响应位置保存。精确引用列表替换背景，空列表清除，省略沿用原选择。位置须为非手填、仅允许 `knowledge` 的叙述位置，且无原式表或原文正文绑定。宿主从固定快照读取非空、不重叠的范围，不接受客户端传入文字。现有原文正文的 `source_context_excerpts` 仍须由原文正文绑定校验。两种上下文在模型输入使用 `source_context_support_ids`，企业应答的依据仍由 `support_ids` 和位置权限决定。 |
 | 格式选择 `BidFormatChapter` | `{heading_refs:int[], name, label?, parent_heading_ref?:int|null, body?:[int,int]|null}`。`label` 可选，须为所引 `heading_refs` 原文连续子串且不以 `附件`/`附录`/`附表` 开头，用于保留原件序号与大小写（支持首行序号与次行文件名拆行）；`parent_heading_ref` 指向本节先出现的上级章 `heading_refs[0]`（根章为 `null`）。分片超限时输入可附只读 `parent_context:[[ref,text]]` 供跨片父引用 |
-| 归属请求 `item_placement` | `{operation:"place_items_v1", positions:[{id,title_path:str[],kind,opening,origin?}], requirements:[{id,kind,subject?,scope?,text,conditions?,exceptions?,submission?,consequence?,scoring?}]}`。`id` 为本批短 ID（位置 `t*`，事项 `r*`），`opening` 为位置原文开头，最长 120 字；`origin:"outside_format"` 标出格式章节外的候选原式 |
-| `ItemPlacementResponse` | `{placements:[[r,value]]}`，每个本批事项恰好一行。`value` 为本批位置 ID、理由代码或 null（待核；字面 `"null"` 归一为 `null`） |
+| 归属请求 `item_placement` | `{operation:"place_items_v1", positions:[{id,title_path:str[],kind,opening,origin?}], evidence_targets?, requirements:[{id,kind,subject?,scope?,text,conditions?,exceptions?,submission?,consequence?,scoring?}]}`。`id` 为本批短 ID（位置 `t*`，事项 `r*`），`opening` 为位置原文开头，最长 120 字；`origin:"outside_format"` 标出格式章节外的候选原式。可选的 `evidence_targets` 提供[书面回应与附件位置](#依据与位置) |
+| `ItemPlacementResponse` | `{placements:[[r,value]]}`，每个本批事项恰好一行。`value` 为本批目录允许的位置选项、理由代码或 null（待核；字面 `"null"` 归一为 `null`） |
 | 方案子大纲 `proposal_outline` | `{operation:"plan_proposal_outline_v1"|"plan_proposal_tree_v1", chapter_title, instruction, source_headings:[str], requirements:[{id,kind,text,scoring?,section_path?:str[]}]}`。输出 `ProposalOutlineResponse`（`{sections:[{id,parent_id:str|null,title}], assignments:[[r,s|null]]}`）或超窗两步模式的 `ProposalTreeOnlyResponse`（`{sections:[...]}` 后接分批 `place_items_v1`）。失败或拒收留原单目标并记 `outline_proposal_structure_pending` |
 | 不需响应理由代码 | `evaluation`：评标程序或评委动作；`performance`：签订合同、付款、验收、合同变更、违约处理这类签约后才发生、投标文件不需说明的手续，采购需求的技术、服务、人员和交付要求不属此类；`document_wide`：整份投标文件的格式、份数、递交等约束；`not_applicable`：原文明示本项目不适用 |
 | 宿主落账 | 位置 ID → 目标 `rule_refs`；`document_wide` → `constraint_rule_refs`；`evaluation`、null、未采纳批次和连同位置目录超出预算未发送的事项 → 覆盖台账 `pending`；其余代码 → `outline_rule_excluded` 问题，`detail` 写明理由 |
@@ -641,7 +641,7 @@ compact 视图可在顶层携带 `text_pool: string[]`，仅共享完全相同�
 | 结构或字段 | 本轮最小修订 |
 | --- | --- |
 | OutlineTargetResponse / ResponseTarget.support_origins | `list[Literal["tender","knowledge"]]`，1至2项、去重，默认`["knowledge"]`；由已有大纲调用按位置内容选择。背景为`["tender"]`，企业应答为`["knowledge"]`，混合表单可含两者。只决定调度和允许的引用来源，不证明语义正确、不表示资料已匹配 |
-| 知识应答位置 | 大纲生成后，宿主给每个 `manual_fill=true`、`support_origins=["tender"]` 且需要企业应答的招标原文位置追加一个相邻位置：`target_id=<原位置>:answer`、`kind=narrative`、`purpose` 同原位置、`manual_fill=false`、`support_origins=["knowledge"]`、`related_target_ids=[原位置]`。原位置保持只读，不改写招标原文；只有这个应答位置参与知识检索。没有可用依据时，应答位置写空段落占位，不生成正文（`attach_knowledge_answer_slots`） |
+| 知识应答位置 | 在事项归属目录中，可分开响应的只读原式说明提供两个可选位置 `tN:answer`（依据资料书面回应）和 `tN:attachment`（按关联条款的用途随稿附资料原件，可同时填写证号、有效期等）。目录按后缀列出允许的基础位置 ID，两种用途分别授权；全体位置都适用时以 `all` 表示。模型按每条已核验要求选择目录内的 ID，原式的 `tN` 承接签章、报价等人工事项。宿主仅为选中的用途建立或复用同章关联位置，沿用 `related_target_ids`、`rule_refs` 和 `support_origins=["knowledge"]`。一个事项归属一个位置。固定原表、待核范围及递交提示保留既有职责。仅引用手册出处的书面应答使用片段；明确要求随稿附证的应答按现有原件下载、核验及采用合同处理。可读片段已明确关联到该附件位置时仍执行写作和复核，可采用条款所需的文字字段。缺原件时覆盖条目保留采用的文字并记录 `coverage_attachment_missing`；完整支持须有该条款复核采用的原件引用。 |
 | 大纲归并 | 宿主联合已选目标的support_origins及已有检索意图；模型不重抄这些字段。同一混合表单保持一个实例，不为不同依据类型复制表格。kind仍为narrative/form/attachment |
 | 模型请求supports | 本请求局部共享表：`support_id`、`origin:tender/knowledge`、`target_ids`、实际必要`text`；原表按需携原生grid，知识按需携usage及必要主体/产品/版本/当前版本标记。由宿主生成引用和元数据，必要文字只发送一份，替代重复的originals/materials正文副本 |
 | AuthoringBlockResponse / CellFillResponse.support_ids | `Identity[]`，仅选择当前supports短引用。每个采用块/填值仍选择target_ids；源文说明可选择s1，企业应答须有适用的k1等知识支持。模型判断支持含义，宿主检查存在性、目标范围和允许origin，不用词表判断承诺 |
@@ -690,7 +690,7 @@ Q为全文件计划去重后的实际查询数，须在发送前报告。Q随独
 命中/空结果/诊断及来源，目标关系由本次检索计划重新绑定，不复用旧target_ids。
 跨执行只有可证明知识快照同版时才复用查询；无法证明时重新检索，不能因query相同
 跳过对更新知识的读取。已知检索版本/范围固定，现有API无法提供统一时点快照的限制
-如实记录，不另建知识快照平台。保留必要产品版本及is_current等信息交模型判断，
+如实记录，不另建知识快照平台。工作台冻结命中时以 `selected_for_execution` 标明资料来自任务明确选定的产品与版本。模型支持视图同时给出任务选版与 `is_current`（资料库当前指针），引用历史版仍需核对其内容、条件和适用范围，
 不用强制型号确认解决语义适用性问题。
 
 现有关键词索引simple不保证中文子词或同义召回；短查询只修复JSON污染及跨条款AND，

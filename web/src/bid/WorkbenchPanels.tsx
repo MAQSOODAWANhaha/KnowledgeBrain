@@ -18,7 +18,7 @@ import { TextInput } from "@astryxdesign/core/TextInput";
 import { TreeList, type TreeListItemData } from "@astryxdesign/core/TreeList";
 import { VStack } from "@astryxdesign/core/VStack";
 import { useState } from "react";
-import { executionError, type TenderChapter, type TenderEvidence, type TenderIssue, type TenderItem, type WorkbenchView } from "./api/workbench";
+import { executionError, type KnowledgeLocation, type TenderChapter, type TenderEvidence, type TenderIssue, type TenderItem, type WorkbenchView } from "./api/workbench";
 import { authoringHref } from "./authoring/routes";
 import { inProgress } from "./executionStatus";
 import { TaskProgress } from "./TaskProgress";
@@ -92,6 +92,26 @@ function ItemContent({ item }: { item: TenderItem }) {
 
 const TARGET_KIND = { form: "规定表单", attachment: "证明附件" } as Record<string, string>;
 
+function knowledgeLocation({ physical, row_ordinal, page_region }: KnowledgeLocation) {
+  if (!physical) return "";
+  const parts = [];
+  if (physical.page_ordinal != null) parts.push(`第 ${physical.page_ordinal + 1} 页`);
+  if (physical.table_ordinal != null) parts.push(`第 ${physical.table_ordinal + 1} 表`);
+  if (row_ordinal != null) parts.push(`第 ${row_ordinal + 1} 行`);
+  if (physical.sheet_name) parts.push(physical.sheet_name);
+  if (physical.heading_path) parts.push(physical.heading_path);
+  if (physical.locator_kind === "image") {
+    parts.push("原图");
+    const bounds = [physical.left, physical.top, physical.right, physical.bottom];
+    if (bounds.every(value => typeof value === "number")) parts.push(`区域 (${bounds.join(", ")})`);
+  }
+  if (page_region) {
+    const box = [page_region.left, page_region.top, page_region.right, page_region.bottom].map(value => `${Math.round(value * 100)}%`);
+    parts.push(`页内区域（左、上、右、下）${box.join("、")}`);
+  }
+  return parts.join(" · ");
+}
+
 export function ChapterInspector({ chapter, view, draftId, contextMatches = true, onLocate, onDownload, onOpenPendingQueue }: {
   chapter: TenderChapter | null; view: WorkbenchView; draftId?: string; contextMatches?: boolean;
   onLocate(bookmark?: string | null): void;
@@ -105,8 +125,21 @@ export function ChapterInspector({ chapter, view, draftId, contextMatches = true
   const knownChapters = new Set(flattenChapters(view.current_docx?.outline?.chapters ?? []).map(item => item.chapter_id));
   const gaps = view.gaps.filter(gap => !gap.chapter_id || gap.chapter_id === chapter?.chapter_id || draftId && !knownChapters.has(gap.chapter_id));
   const units = (view.units ?? []).filter(unit => unit.chapter_id === chapter?.chapter_id);
-  const adoptedIds = new Set(units.flatMap(unit => [...unit.attachments.map(item => item.material_id), ...[...unit.blocks, ...unit.cell_fills].flatMap(item => item.material_ids ?? [])]));
-  const materials = (view.materials ?? []).filter(material => adoptedIds.has(material.material_id));
+  const uses = new Map<string, Set<string>>();
+  for (const unit of units) {
+    const placements = [
+      ...unit.attachments.map(item => ({ material_ids: [item.material_id], text: item.title })),
+      ...unit.blocks, ...unit.cell_fills, ...(unit.row_fills ?? []),
+    ];
+    for (const item of placements) {
+      for (const id of item.material_ids ?? []) {
+        const labels = uses.get(id) ?? new Set<string>();
+        if (item.text) labels.add(item.text);
+        uses.set(id, labels);
+      }
+    }
+  }
+  const materials = (view.materials ?? []).filter(material => uses.has(material.material_id));
   return <VStack gap={0}>
     <VStack paddingInline={3} paddingBlockStart={3}>
       <SegmentedControl label="章节信息" size="sm" layout="fill" value={tab} onChange={value => setTab(value as typeof tab)}>
@@ -136,8 +169,21 @@ export function ChapterInspector({ chapter, view, draftId, contextMatches = true
           </VStack></Card>)}
           {materials.map(material => <Card key={material.material_id} padding={3}><VStack gap={2}>
             <Text weight="semibold">采用资料 · {material.title}</Text>
+            {material.locator?.version_id || material.locator?.version_label ? <Text type="supporting">
+              {[material.locator.version_label || material.locator.version_id, material.locator.generation != null ? `第 ${material.locator.generation} 次解析` : undefined].filter(Boolean).join(" · ")}
+            </Text> : null}
+            {!!uses.get(material.material_id)?.size && <Collapsible trigger="本稿采用处" defaultIsOpen={false}>
+              {[...uses.get(material.material_id)!].map(text => <Text key={text}>{text}</Text>)}
+            </Collapsible>}
+            {Array.isArray(material.locator?.evidence_locations) && material.locator.evidence_locations.map((location, index) => {
+              const label = knowledgeLocation(location);
+              return label ? <VStack gap={0} key={`${location.unit_id}-${index}`}>
+                <Text type="supporting">{label}</Text>
+                {location.quote && <Text>{location.quote}</Text>}
+              </VStack> : null;
+            })}
             {material.text && <Collapsible trigger="查看资料原文" defaultIsOpen={false}><Text>{material.text}</Text></Collapsible>}
-            {material.original_url && <HStack><Button size="sm" variant="secondary" onClick={() => void onDownload(material.original_url!, material.title)} label="下载证明原件" /></HStack>}
+            {material.original_url && <HStack><Button size="sm" variant="secondary" onClick={() => void onDownload(material.original_url!, material.title)} label={material.original_ref ? "下载证明原件" : "读取同版原件"} /></HStack>}
           </VStack></Card>)}
           {!materials.length && <Text type="supporting">当前尚无可读取的已采用企业资料，不能据此认定资料不存在。</Text>}
           <Text type="supporting">真实证明须沿用原件。来源引用和检索命中均需核对其适用性。</Text>

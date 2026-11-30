@@ -183,6 +183,9 @@ export type DocContent = {
   file_hash: string;
   parse_status: string | { [k: string]: unknown };
   index_ready: boolean;
+  attempt?: number;
+  published_generation?: number | null;
+  content_issue?: string | null;
   error_message: string;
   description: string;
   markdown: string;

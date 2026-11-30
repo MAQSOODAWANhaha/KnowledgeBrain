@@ -12,6 +12,7 @@ from typing import Annotated
 from pydantic import Field, ValidationError
 
 from docreader.llm.request import ModelBudgetError, ModelContractError, ModelWorkUnitExhausted
+from docreader.tender.authoring_coverage import PENDING_OUTLINE_ISSUE_CODES, knowledge_answer, rule_ref_key
 from docreader.tender.bid_format_outline import _NOT_APPLICABLE, _page_edges
 from docreader.tender.directory_compile import _FORMAT_ITEM, _REVISIONS, _ROLE_LABEL
 from docreader.tender.schema import Contract, Text
@@ -27,6 +28,7 @@ NOT_REQUIRED = {
     'not_applicable': '原文明示本项目不适用。',
 }
 _SEMANTIC = ('kind', 'subject', 'scope', 'text', 'conditions', 'exceptions', 'submission', 'consequence', 'scoring')
+_EVIDENCE_KINDS = {'answer': 'narrative', 'attachment': 'attachment'}
 _OPENING = 120
 # Keep each batch small enough to avoid long-tail reasoning bloat while fitting in one parallel wave.
 PLACEMENT_BATCH_ITEMS = 120
@@ -43,14 +45,20 @@ def _compact(text):
     return re.sub(r'\s+', '', text or '')
 
 
-def _walk(chapters, titles=(), *, skip_covers=False):
+def _chapters(chapters, titles=(), *, skip_covers=False, submission_note=False):
     for chapter in chapters:
         if skip_covers and chapter.get('presentation_role') == 'cover':
             continue
         path = (*titles, chapter['title'])
+        note = submission_note or chapter.get('presentation_role') == 'submission_note'
+        yield path, chapter, note
+        yield from _chapters(chapter.get('children', []), path, skip_covers=skip_covers, submission_note=note)
+
+
+def _walk(chapters, titles=(), *, skip_covers=False):
+    for path, chapter, _ in _chapters(chapters, titles, skip_covers=skip_covers):
         for target in chapter.get('targets', []):
             yield path, target
-        yield from _walk(chapter.get('children', []), path, skip_covers=skip_covers)
 
 
 def _items(context):
@@ -255,24 +263,68 @@ def add_submission_forms(plan, documents, items, format_pages):
 
 def placement_positions(outline, outside_format=()):
     positions = {}
-    for path, target in _walk(outline['chapters'], skip_covers=True):
-        opening = _compact(target.get('purpose', ''))[:_OPENING]
-        positions[f't{len(positions) + 1}'] = {'target': target, 'title_path': list(path),
-                                               'kind': target['kind'], 'opening': opening,
-                                               'outside_format': path[0] in outside_format}
+    chapters = list(_chapters(outline['chapters'], skip_covers=True))
+    targets = [t for _, chapter, _ in chapters for t in chapter.get('targets', [])]
+    reserved = {t['target_id'] for t in targets}
+    related = {}
+    for target in targets:
+        if not target.get('manual_fill') and 'knowledge' in (target.get('support_origins') or ['knowledge']):
+            for origin in target.get('related_target_ids') or []:
+                related.setdefault((origin, target['kind']), []).append(target['target_id'])
+    pending = [issue for issue in outline.get('issues', []) if issue.get('code') in PENDING_OUTLINE_ISSUE_CODES
+               or issue.get('code') == 'outline_target_excluded']
+    protected = {issue.get('target_id') for issue in pending if issue.get('target_id')}
+    pending_chapters = {issue['chapter_id'] for issue in pending if issue.get('chapter_id') and not issue.get('target_id')}
+    for path, chapter, note in chapters:
+        local_ids = {t['target_id'] for t in chapter.get('targets', [])}
+        for target in chapter.get('targets', []):
+            key = f't{len(positions) + 1}'
+            position = {'target': target, 'title_path': list(path), 'kind': target['kind'],
+                        'opening': _compact(target.get('purpose', ''))[:_OPENING],
+                        'outside_format': path[0] in outside_format}
+            origin = target['target_id']
+            if (not note and chapter.get('chapter_id') not in pending_chapters and origin not in protected
+                    and target.get('manual_fill') is True and target.get('support_origins') == ['tender']
+                    and not any(target.get(field) for field in (
+                        'template_refs', 'response_table', 'response_form_pending', 'credential_response_replaced',
+                        'source_body_contract', 'pending_line', 'unread_image', 'attachment_applicability_pending'))):
+                choices = {}
+                for suffix, kind in _EVIDENCE_KINDS.items():
+                    prior = related.get((origin, kind), [])
+                    destination = f'{origin}:{suffix}'
+                    if len(prior) == 1 and prior[0] in local_ids and prior[0] not in protected:
+                        choices[f'{key}:{suffix}'] = prior[0]
+                    elif not prior and destination not in reserved:
+                        choices[f'{key}:{suffix}'] = destination
+                if choices:
+                    position['evidence_targets'] = choices
+            positions[key] = position
     return positions
 
 
 def placement_payload(positions, items, ids):
-    return {'operation': PLACEMENT_OPERATION,
-            'positions': [{'id': key, 'title_path': value['title_path'], 'kind': value['kind'],
-                           'opening': value['opening'], **({'origin': 'outside_format'} if value['outside_format'] else {})}
-                          for key, value in positions.items()],
-            'requirements': [{'id': key, **items[key]['semantic']} for key in ids]}
+    payload = {'operation': PLACEMENT_OPERATION,
+               'positions': [{'id': key, 'title_path': pos['title_path'], 'kind': pos['kind'],
+                              'opening': pos['opening'], **({'origin': 'outside_format'} if pos['outside_format'] else {})}
+                             for key, pos in positions.items()],
+               'requirements': [{'id': key, **items[key]['semantic']} for key in ids]}
+    choices = {}
+    for suffix in _EVIDENCE_KINDS:
+        allowed = [key for key, pos in positions.items() if f'{key}:{suffix}' in pos.get('evidence_targets', {})]
+        if allowed:
+            choices[suffix] = 'all' if len(allowed) == len(positions) else allowed
+    if choices:
+        payload['evidence_targets'] = choices
+    return payload
+
+
+def _destinations(positions):
+    evidence = {choice for position in positions.values() for choice in position.get('evidence_targets', ())}
+    return positions.keys() | NOT_REQUIRED.keys() | evidence
 
 
 def _output_fits(budget, ids, positions):
-    widest = max([*positions, *NOT_REQUIRED], key=len)
+    widest = max(_destinations(positions), key=len)
     bound = len(json.dumps({'placements': [[key, widest] for key in ids]}, separators=(',', ':')).encode())
     return bound < budget.output_reserve_for(AuthoringTask.ITEM_PLACEMENT, tokenized=budget.tokenizer is not None)
 
@@ -337,12 +389,13 @@ def decode_placements(raw, ids, positions):
         raise ModelContractError([{'path': list(e['loc']), 'code': e['type'], 'detail': e['msg']}
                                   for e in error.errors(include_input=False)]) from None
     seen = {}
+    destinations = _destinations(positions)
     for identity, value in parsed['placements']:
         if identity not in ids or identity in seen:
             reject('每个本批事项 ID 恰好出现一次，不能有本批以外的 ID。')
         if isinstance(value, str) and value.strip().lower() == 'null':
             value = None
-        if value is not None and value not in positions and value not in NOT_REQUIRED:
+        if value is not None and value not in destinations:
             reject('右值只能是本批位置 ID、规定的理由代码或 null。')
         seen[identity] = value
     if seen.keys() != set(ids):
@@ -353,22 +406,45 @@ def decode_placements(raw, ids, positions):
 def bind_placements(outline, positions, items, decided):
     """Write accepted placements into the outline; pending items stay out for the ledger."""
     outline = deepcopy(outline)
-    by_target = {}
-    for path, target in _walk(outline['chapters']):
-        by_target[target['target_id']] = target
+    existing = {target['target_id'] for _, target in _walk(outline['chapters'])}
+    assigned = {}
+    new_slots = {}
+    placed_refs = set()
     excluded = {}
     pending_evaluation = []
-    for key, value in decided.items():
-        item = items[key]
+    for key, item in items.items():
+        if key not in decided:
+            continue
+        value = decided[key]
         ref = deepcopy(item['rule_ref'])
-        if value in positions:
-            by_target[positions[value]['target']['target_id']].setdefault('rule_refs', []).append(ref)
+        position, _, suffix = (value or '').partition(':')
+        if position in positions:
+            origin = positions[position]['target']['target_id']
+            destination = positions[position]['evidence_targets'][value] if suffix else origin
+            assigned.setdefault(destination, []).append(ref)
+            placed_refs.add(rule_ref_key(ref))
+            if suffix and destination not in existing:
+                new_slots.setdefault(origin, {})[suffix] = destination
         elif value == 'document_wide':
             outline.setdefault('constraint_rule_refs', []).append(ref)
         elif value == 'evaluation':
             pending_evaluation.append(ref)
         elif value in NOT_REQUIRED:
             excluded.setdefault(value, []).append(ref)
+    for _, chapter, _ in _chapters(outline['chapters']):
+        bound = []
+        for target in chapter.get('targets', []):
+            identity = target['target_id']
+            if target.get('rule_refs') or identity in assigned:
+                target['rule_refs'] = [ref for ref in target.get('rule_refs', []) if rule_ref_key(ref) not in placed_refs]
+                target['rule_refs'].extend(assigned.get(identity, ()))
+            bound.append(target)
+            for suffix, destination in new_slots.get(identity, {}).items():
+                kind = _EVIDENCE_KINDS[suffix]
+                purpose = (f"{chapter['title']}：按关联条款所述用途附原件并核对所需字段。" if kind == 'attachment'
+                           else f"{chapter['title']}：依据企业资料逐项回应关联要求并注明出处。")
+                bound.append(knowledge_answer(target, assigned[destination], kind=kind, purpose=purpose))
+        chapter['targets'] = bound
     for code, refs in excluded.items():
         outline['issues'].append({'code': 'outline_rule_excluded', 'rule_refs': refs,
                                   'detail': f'事项归属：{NOT_REQUIRED[code]}'})

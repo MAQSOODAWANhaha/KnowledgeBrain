@@ -198,3 +198,24 @@ async def test_material_identity_depends_on_content_and_source_not_query(tmp_pat
     first = await source.search([{"target_id": "a", "query": "权限"}], artifacts)
     second = await source.search([{"target_id": "b", "query": "角色"}], artifacts)
     assert first["materials"][0]["material_id"] == second["materials"][0]["material_id"]
+
+
+async def test_scoped_hit_freezes_physical_row_and_derived_question_stays_a_lead(tmp_path):
+    from docreader.tender.authoring_pipeline import _task_materials
+
+    location = {"unit_id": "page:1:table:0", "physical": {"locator_kind": "page_table", "page_ordinal": 1,
+                "table_ordinal": 0}, "row_ordinal": 2, "start_byte": 100, "end_byte": 119}
+
+    async def handler(request):
+        return httpx.Response(200, json={"hits": [
+            hit(id="a", chunk_type="text", content="| Noise | 55 | dB |", evidence={
+                "generation": 4, "locations": [location], "usable": True}),
+            hit(id="b", chunk_type="question", content="是否支持额定工况？")], "warnings": []})
+
+    response = await provider(handler).search([{"target_id": "t1", "query": "noise"}], ArtifactStore(tmp_path))
+    source, lead = response["materials"]
+    assert source["locator"]["chunk_type"] == "text"
+    assert source["locator"]["generation"] == 4
+    assert source["locator"]["evidence_locations"] == [location]
+    assert lead["locator"]["chunk_type"] == "question"
+    assert _task_materials(response["materials"], {"targets": [{"target_id": "t1"}]}) == [source]

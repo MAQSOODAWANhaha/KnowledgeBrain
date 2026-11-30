@@ -189,6 +189,8 @@ def _material_views(materials, targets=()):
         view.update(support_id=f'k{ordinal}', origin='knowledge')
         view['locator'] = {key: material['locator'][key] for key in (
             'product_id', 'version_id', 'version_label', 'document_id', 'is_current') if key in material['locator']}
+        if material['locator'].get('kind') == 'search_excerpt' and material['locator'].get('selected_for_execution') is True:
+            view['locator']['version_scope'] = '本次编制已选定该固定版本。is_current 仅表示资料库的当前版本指针。'
         if targets:
             view['target_ids'] = [f't{i + 1}' for i, target in enumerate(targets)
                                   if _material_applies(material, target)]
@@ -198,7 +200,8 @@ def _material_views(materials, targets=()):
 
 def _material_applies(material, target):
     scope = material.get('locator', {}).get('target_ids')
-    return (not target.get('manual_fill', False)
+    return (material.get('locator', {}).get('evidence_usable') is not False
+            and not target.get('manual_fill', False)
             and 'knowledge' in target.get('support_origins', ['knowledge'])
             and (not scope or target['target_id'] in scope)
             and bool(material.get('text', '').strip()))
@@ -1729,10 +1732,11 @@ def bind_writing_response(task, raw, sources, materials, *, support_views=None):
     answered = {fill['row_id'] for fill in row_fills}
     covered.update(target['target_id'] for target in task['targets']
                    if any(row['row_id'] in answered for row in (target.get('response_table') or {}).get('rows', [])))
-    covered.update(t['target_id'] for t in task['targets'] if t['kind'] == 'attachment' and
-                   any(_material_applies(selected[a['material_id']], t) for a in attachments))
     for target in task['targets']:
-        if target['target_id'] not in covered:
+        if target['kind'] == 'attachment' and not target.get('manual_fill') and 'knowledge' in target.get('support_origins', ['knowledge']):
+            if not any(_material_applies(selected[a['material_id']], target) for a in attachments):
+                gaps.append('本响应位置要求的原件尚未采用，附件待补：' + target['purpose'])
+        elif target['target_id'] not in covered:
             gaps.append('本响应位置未取得有依据的应答，保留空位：' + target['purpose'])
     has_content = _has_content({'blocks': blocks, 'cell_fills': fills, 'row_fills': row_fills, 'attachments': attachments})
     if not has_content:
@@ -2145,11 +2149,11 @@ async def generate_document(artifacts, snapshot, budget, execute, *, materials=(
                 target_ids=[t['target_id'] for t in task['targets']], status='placeholder',
                 gaps=['文字原格式保留空位，或实际原表尚未定位；不另外生成一份重写声明。', *source_issues]).model_dump()
             return done(unit, None)
-        if (all(t['kind'] == 'attachment' for t in task['targets']) and
-                not any(s.get('attachment') for s in payload['supports'] if s['origin'] == 'knowledge')):
+        if all(t['kind'] == 'attachment' for t in task['targets']) and not any(
+                m['attachment'] or m['locator'].get('target_ids') for m in selected):
             unit = WritingUnit(task_id=task['task_id'], chapter_id=task['chapter_id'],
                 target_ids=[t['target_id'] for t in task['targets']], status='placeholder',
-                gaps=['当前响应位置没有可用的真实证明原件，保留附件位置待人工补充。']).model_dump()
+                gaps=['当前附件位置缺少可用原件或明确关联的文字依据，待人工补充。']).model_dump()
             unit['gaps'].extend(source_issues)
             return done(unit, None)
         if not _has_allowed_support(payload):
@@ -2358,7 +2362,10 @@ async def generate_document(artifacts, snapshot, budget, execute, *, materials=(
         gaps.extend(_gap('writing_gap', detail, task) for detail in unit['gaps'] if detail.strip())
     review_ref = artifacts.put_json(AuthoringReviewRecord(
         findings=findings, coverage_assessments=accepted_assessments).model_dump())
-    settled = settle_coverage(entries, units, unit_refs, accepted_assessments, knowledge_issues, query_plan['queries'])
+    required_originals = {t['target_id'] for task in tasks for t in task['targets'] if t['kind'] == 'attachment'
+                          and not t.get('manual_fill') and 'knowledge' in t.get('support_origins', ['knowledge'])}
+    settled = settle_coverage(entries, units, unit_refs, accepted_assessments, knowledge_issues, query_plan['queries'],
+                              required_originals=required_originals)
     retrieval_ref = artifacts.put_json(AuthoringQueryPlan.model_validate({'queries': query_plan['queries']}).model_dump())
     coverage = AuthoringCoverage(authoring_input=cast(AuthoringInput, snapshot), outline_ref=outline_ref,
         requirements_ref=requirements_ref, retrieval_ref=retrieval_ref, unit_refs=unit_refs,

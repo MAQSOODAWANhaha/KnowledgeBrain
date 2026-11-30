@@ -110,9 +110,12 @@ class WebKnowledgeProvider:
                 return await provider.search(queries, artifacts, run_operation=run_operation)
 
         results = await asyncio.gather(*(fetch_provider(provider) for provider in self.providers))
-        for result in results:
+        for selection, result in zip(self.selections, results, strict=True):
             issues.extend(result["issues"])
             for material in result["materials"]:
+                locator = material["locator"]
+                if locator.get("product_id") == selection["product_id"] and locator.get("version_id") == selection["version_id"]:
+                    locator["selected_for_execution"] = True
                 identity = material["material_id"]
                 if identity not in materials:
                     materials[identity] = material

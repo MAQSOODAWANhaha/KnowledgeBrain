@@ -177,3 +177,21 @@ async def test_decoded_internal_responses_are_not_decompressed_twice(tmp_path, m
 
     result = await _required(provider(handler)).search([{"target_id": "target", "query": "查询"}], ArtifactStore(tmp_path))
     assert len(calls) == 1 and len(result["materials"]) == 1 and result["issues"] == []
+
+async def test_model_support_reports_confirmed_job_selection_for_a_noncurrent_version(tmp_path):
+    from docreader.tender.authoring_pipeline import _material_views
+
+    async def handler(request):
+        command = json.loads(request.content)
+        if command["operation"] == "document":
+            return document(command)
+        return httpx.Response(200, json={"hits": [hit(is_current=False)], "warnings": []})
+
+    result = await _required(provider(handler)).search(
+        [{"target_id": "noise", "query": "噪声"}], ArtifactStore(tmp_path))
+    material, = result["materials"]
+    assert material["locator"].get("selected_for_execution") is True
+    view, = _material_views([material])
+    assert view["locator"]["is_current"] is False and "已选" in view["locator"]["version_scope"]
+    legacy = {**material, "locator": {k: v for k, v in material["locator"].items() if k != "selected_for_execution"}}
+    assert "version_scope" not in _material_views([legacy])[0]["locator"]

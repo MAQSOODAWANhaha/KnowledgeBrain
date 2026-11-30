@@ -311,18 +311,21 @@ def _materialize_sections(
 
 
 def _find_proposal_candidates(chapters: list[dict[str, Any]]) -> list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]]:
+    from docreader.tender.authoring_coverage import open_proposal_title
+
     found: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]] = []
     for chapter in chapters:
         targets = chapter.get("targets") or []
-        form = next((t for t in targets if t.get("kind") == "form" and t.get("manual_fill") and t.get("support_origins") == ["tender"]), None)
+        form = next((t for t in targets if open_proposal_title(t)), None)
         answer = next((t for t in targets if t.get("kind") == "narrative" and not t.get("manual_fill")
-                       and t.get("support_origins") == ["knowledge"] and str(t.get("target_id", "")).endswith(":answer")
+                       and t.get("support_origins") == ["knowledge"] and form is not None
+                       and t.get("related_target_ids") == [form["target_id"]] and t["target_id"] == form["target_id"] + ":answer"
                        and len(t.get("rule_refs") or []) >= PROPOSAL_MIN_RULES), None)
         already_expanded = any(
             str(child.get("chapter_id", "")).startswith(f"{chapter['chapter_id']}-p")
             for child in chapter.get("children") or []
         )
-        if form is not None and answer is not None and not already_expanded:
+        if chapter.get("presentation_role", "body") == "body" and form is not None and answer is not None and not already_expanded:
             found.append((chapter, form, answer))
         found.extend(_find_proposal_candidates(chapter.get("children") or []))
     return found

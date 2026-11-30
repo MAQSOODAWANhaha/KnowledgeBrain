@@ -91,6 +91,8 @@ export function DocumentDetail({
   ];
   return (
     <VStack gap={4}>
+      {data.attempt != null && <Text type="supporting">{`本次解析 ${data.attempt} · ${data.published_generation != null ? `已发布第 ${data.published_generation} 次解析` : "暂无可核实的发布代次"}`}</Text>}
+      {data.content_issue && <Banner status="warning" title="已发布的解析正文暂不可读取，请核对原件或重新解析。" />}
       {data.error_message ? <Banner status="error" title={data.error_message} /> : null}
       <TabList aria-label="文档视图" value={tab} onChange={(value) => setTab(value as Tab)}>
         {tabs.filter((item) => !item.hideIfEmpty || (item.n ?? 0) > 0).map((item) => (

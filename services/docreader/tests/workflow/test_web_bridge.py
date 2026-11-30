@@ -614,7 +614,8 @@ async def test_ended_project_rejects_outline_mutations_without_creating_jobs(run
         with pytest.raises(WebError) as ended:
             await handle_command(payload(runtime, action, request_key="ended"))
         assert ended.value.code == "PROJECT_ENDED"
-    assert (await handle_command(payload(runtime, "outline.status")))[0] == {"draft": None, "candidate": None, "generation": None}
+    assert (await handle_command(payload(runtime, "outline.status")))[0] == {
+        "draft": None, "candidate": None, "generation": None, "project_context_sources": None}
 
 
 async def test_authoring_submission_is_idempotent_and_does_not_wait_for_analysis(runtime, monkeypatch):
@@ -884,11 +885,19 @@ async def test_material_original_is_reached_only_through_same_project_execution_
         "original_ref": runtime.bridge.artifacts.put_bytes(original,
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
         "locator": {"file_name": "营业执照.docx"}}
-    execution_id = await completed_job(runtime, materials=[material, {"material_id": "text-only", "text": "只有文字"}])
+    pinned = {"kind": "search_excerpt", "document_id": str(uuid4()), "product_id": str(uuid4()),
+              "version_id": str(uuid4()), "source_sha256": "d" * 64, "file_name": "手册.pdf"}
+    pinned["source_document_id"] = pinned["document_id"]
+    execution_id = await completed_job(runtime, materials=[material, {"material_id": "text-only", "text": "只有文字"},
+        {"material_id": "selected", "text": "手册引文", "locator": pinned}])
     monkeypatch.setattr(Settings, "from_env", classmethod(lambda cls: runtime.settings))
     request = payload(runtime, "material.original", execution_id=execution_id, material_id="license",
         path="/etc/passwd", original_ref={"sha256": "a" * 64})
     metadata, data = await handle_command(request)
+    metadata_only, empty = await handle_command({**request, "material_id": "selected", "document_id": str(uuid4())})
+    assert not empty
+    assert metadata_only["selected_original"] == {key: pinned[key] for key in
+        ("product_id", "version_id", "document_id", "source_sha256")}
     assert data == original and metadata["file_name"] == "营业执照.docx"
     assert metadata["media_type"] == material["original_ref"]["media_type"]
     with pytest.raises(WebError, match="不属于此项目"):

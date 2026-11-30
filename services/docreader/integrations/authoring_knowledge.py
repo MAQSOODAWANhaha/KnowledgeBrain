@@ -288,7 +288,7 @@ class KnowledgeProvider:
                         local_issues.extend(_target_issues(
                             targets, "knowledge_unavailable", "知识检索重试后仍未取得可用结果，相关资料待补。", query))
                         return targets, request, local_issues, records
-                    if not response["hits"]:
+                    if not response["hits"] and not response.get("warnings"):
                         local_issues.extend(_target_issues(
                             targets, "knowledge_no_hits", "本次未取得可用资料，相关事实与证明待补。", query))
                     for rank, hit in enumerate(response["hits"], 1):
@@ -306,9 +306,27 @@ class KnowledgeProvider:
                         reference = await asyncio.to_thread(artifacts.put_bytes, hit["content"].encode("utf-8"),
                                                             "text/plain; charset=utf-8")
                         source = {key: hit[key] for key in ("document_id", "product_id", "version_id", "version_label", "is_current",
-                                                           "start_at", "end_at", "image_object_ref") if key in hit}
+                                                           "start_at", "end_at", "image_object_ref", "chunk_type") if key in hit}
+                        evidence = hit.get("evidence") or {}
+                        if not isinstance(evidence, dict):
+                            local_issues.extend(_target_issues(targets, "knowledge_hit_invalid", "命中的来源记录无效，相关资料待核。", query))
+                            continue
+                        if "chunk_type" in source:
+                            source["evidence_usable"] = (source["chunk_type"] in {"text", "parent_text", "image_ocr"}
+                                and evidence.get("usable", source["chunk_type"] != "image_ocr") is True)
+                        if type(evidence.get("generation")) is int:
+                            source["generation"] = evidence["generation"]
+                        if isinstance(evidence.get("locations"), list):
+                            source["evidence_locations"] = evidence["locations"]
+                        if type(evidence.get("quote_start_byte")) is int:
+                            source["quote_start_byte"] = evidence["quote_start_byte"]
+                            source["quote_end_byte"] = len(hit["content"].encode("utf-8"))
                         meta = await self._document_metadata(client, api, hit, documents, run_operation)
+                        if meta is not None and evidence.get("source_sha256", meta["object_ref"][8:]) != meta["object_ref"][8:]:
+                            local_issues.extend(_target_issues(targets, "knowledge_source_unconfirmed", "命中与原件摘要不一致，保留待核。", query))
+                            continue
                         if meta is not None:
+                            source["file_name"] = meta["file_name"]
                             source["source_sha256"] = meta["object_ref"][8:]
                             source["source_document_id"] = meta["id"]
                         else:
@@ -340,6 +358,8 @@ class KnowledgeProvider:
                             "original_ref": original_ref,
                             "original_locator": original_locator,
                         })
+                    if records and all(record["source"].get("evidence_usable") is False for record in records):
+                        local_issues.extend(_target_issues(targets, "knowledge_derived_only", "仅找到检索线索，需核对同版正文或原图。", query))
                     warnings = response.get("warnings")
                     if isinstance(warnings, list) and warnings:
                         local_issues.extend(_target_issues(

@@ -873,6 +873,12 @@ async def handle_command(payload, blob=b""):
             raise WebError("MATERIAL_NOT_FOUND", "此编制成果中的资料不存在。", 404)
         reference = material.get("original_ref")
         if reference is None:
+            locator = material.get("locator") or {}
+            if (locator.get("kind") == "search_excerpt" and locator.get("source_sha256")
+                    and locator.get("source_document_id") == locator.get("document_id")):
+                return {"selected_original": {key: locator.get(key) for key in
+                    ("product_id", "version_id", "document_id", "source_sha256")},
+                    "file_name": locator.get("file_name") or material.get("title") or "资料原件"}, b""
             raise WebError("MATERIAL_ORIGINAL_UNAVAILABLE", "此资料没有可读取的原件。", 409)
         data = await asyncio.to_thread(bridge.artifacts.read_bytes, reference)
         name = material.get("locator", {}).get("file_name") or material.get("title") or "资料原件"

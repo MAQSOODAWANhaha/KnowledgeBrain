@@ -431,3 +431,25 @@ async def test_expand_proposal_outlines_prunes_empty_generated_leaf_sections(tmp
     assert [c["title"] for c in proposal["children"]] == ["11.1 总体方案", "承诺"]
     assert proposal["children"][0]["targets"][0]["related_target_ids"] == []
     assert sorted(_collect_rule_ids([proposal])) == [f"i{n}" for n in range(1, 7)]
+
+
+@pytest.mark.asyncio
+async def test_many_parameter_rules_do_not_turn_a_technical_response_into_a_proposal():
+    artifact = {'sha256': 'a' * 64, 'relative_path': 'aa/' + 'a' * 64, 'size': 16,
+                'media_type': 'application/json'}
+    requirements = [{'item_ref': {'artifact_ref': artifact, 'item_id': f'parameter-{i}'}} for i in range(6)]
+    source = {'target_id': 'tech', 'kind': 'form', 'purpose': '请逐项填报产品参数与出处。',
+              'manual_fill': True, 'support_origins': ['tender'], 'rule_refs': [], 'source_refs': []}
+    answer = {'target_id': 'tech:answer', 'kind': 'narrative', 'purpose': source['purpose'],
+              'manual_fill': False, 'support_origins': ['knowledge'], 'related_target_ids': ['tech'],
+              'rule_refs': requirements, 'source_refs': []}
+    outline = {'chapters': [{'chapter_id': 'technical', 'title': '设备参数响应', 'presentation_role': 'body',
+                             'targets': [source, answer], 'children': []}], 'issues': []}
+    before = deepcopy(outline)
+
+    class NoProposalRequests:
+        async def plan(self, task, count, scope):
+            pytest.fail(f'Technical parameter rules unexpectedly planned {count} {task} request(s) in {scope}')
+
+    result = await expand_proposal_outlines(outline, None, None, NoProposalRequests(), None, None, None)
+    assert result == before

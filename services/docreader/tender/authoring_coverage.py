@@ -364,23 +364,37 @@ def _attach_chapter_answers(chapter):
         target.pop("enterprise_response", None)
         if target.get("manual_fill") is not True or target.get("support_origins") != ["tender"] or not clause.strip():
             continue
-        added.append(_knowledge_answer(target, []))
+        added.append(knowledge_answer(target, []))
     chapter.setdefault("targets", []).extend(added)
     for child in chapter.get("children") or []:
         _attach_chapter_answers(child)
 
 
-def _knowledge_answer(target, rules):
+def knowledge_answer(target, rules, *, kind="narrative", purpose=None):
     return {
-        "target_id": target["target_id"] + ":answer",
-        "kind": "narrative",
-        "purpose": target["purpose"],
+        "target_id": target["target_id"] + (":attachment" if kind == "attachment" else ":answer"),
+        "kind": kind,
+        "purpose": target["purpose"] if purpose is None else purpose,
         "rule_refs": rules,
         "source_refs": [],
         "manual_fill": False,
         "support_origins": ["knowledge"],
         "related_target_ids": [target["target_id"]],
     }
+
+
+def open_proposal_title(form):
+    from docreader.tender.directory_compile import _FORMAT_ITEM
+
+    if (form.get("kind") != "form" or not form.get("manual_fill") or form.get("support_origins") != ["tender"]
+            or any(form.get(k) for k in ("template_refs", "response_table", "response_form_pending"))):
+        return None
+    lines = ["".join(line.split()) for line in form["purpose"].splitlines() if line.strip()]
+    if len(lines) >= 2 and _PROPOSAL_INSTRUCTION.fullmatch("".join(lines[1:])):
+        title = _FORMAT_ITEM.sub("", lines[0], count=1)
+        if title.endswith("方案"):
+            return title
+    return None
 
 
 def attach_w2_proposal_answers(outline):
@@ -390,20 +404,12 @@ def attach_w2_proposal_answers(outline):
     def attach(chapter):
         for child in chapter["children"]:
             attach(child)
-        title = "".join(chapter["title"].split())
-        bare_title = _FORMAT_ITEM.sub("", title, count=1)
         targets = chapter["targets"]
-        if chapter.get("presentation_role", "body") != "body" or not bare_title.endswith("方案") or len(targets) != 1:
-            return
-        form, = targets
-        if (form["kind"] != "form" or not form.get("manual_fill") or form.get("support_origins") != ["tender"]
-                or not form.get("rule_refs") or any(form.get(field) for field in (
-                    "template_refs", "response_table", "response_form_pending"))):
-            return
-        lines = ["".join(line.split()) for line in form["purpose"].splitlines() if line.strip()]
-        if (len(lines) >= 2 and _FORMAT_ITEM.sub("", lines[0], count=1) == bare_title
-                and _PROPOSAL_INSTRUCTION.fullmatch("".join(lines[1:]))):
-            targets.append(_knowledge_answer(form, form["rule_refs"]))
+        title = _FORMAT_ITEM.sub("", "".join(chapter["title"].split()), count=1)
+        if (chapter.get("presentation_role", "body") == "body" and len(targets) == 1
+                and targets[0].get("rule_refs") and open_proposal_title(targets[0]) == title):
+            form = targets[0]
+            targets.append(knowledge_answer(form, form["rule_refs"]))
             form["rule_refs"] = []
 
     for chapter in outline["chapters"]:
@@ -493,7 +499,10 @@ async def apply_retrieved_knowledge(knowledge, search, artifacts, identity, answ
     for target in answer_targets or []:
         if target.get("support_origins") != ["knowledge"]:
             continue
-        usable = [item for item in materials if str(item.get("text") or "").strip()]
+        usable = [item for item in materials if str(item.get("text") or "").strip()
+                  and (item.get("locator") or {}).get("evidence_usable") is not False
+                  and (not (item.get("locator") or {}).get("target_ids")
+                       or target.get("target_id") in item["locator"]["target_ids"])]
         answers.append({"target_id": target.get("target_id"), "text": "" if not usable else None, "blank": not usable})
     return {"materials": materials, "issues": [*list((retrieved or {}).get("issues") or []), *quarantined],
             "answers": answers}
@@ -782,7 +791,7 @@ def _judge(matched):
     return results[0], "reviewed"
 
 
-def settle_coverage(entries, units, unit_refs, assessments, knowledge_issues=(), queries=()):
+def settle_coverage(entries, units, unit_refs, assessments, knowledge_issues=(), queries=(), *, required_originals=()):
     units_by_task = {unit.get("task_id"): unit for unit in units}
     settled = []
     for source in entries:
@@ -801,6 +810,12 @@ def settle_coverage(entries, units, unit_refs, assessments, knowledge_issues=(),
             if "coverage_target_missing" not in entry["gap_codes"]:
                 entry["gap_codes"].append("coverage_target_missing")
         else:
+            if entry["target_id"] in required_originals:
+                if ("coverage_attachment_missing" not in entry["gap_codes"]
+                        and not any(ref["content_id"].startswith("a") for ref in draft)):
+                    entry["gap_codes"].append("coverage_attachment_missing")
+                if assessment == "supported" and content and not any(ref["content_id"].startswith("a") for ref in content):
+                    assessment = "partial"
             if not draft and "coverage_unfilled" not in entry["gap_codes"]:
                 entry["gap_codes"].append("coverage_unfilled")
             if status == "unreviewed" and "coverage_unassessed" not in entry["gap_codes"]:
@@ -822,29 +837,31 @@ def settle_coverage(entries, units, unit_refs, assessments, knowledge_issues=(),
     return settled
 
 
+PENDING_OUTLINE_ISSUE_CODES = {
+    "outline_directory_applicability_unconfirmed", "outline_directory_conflict",
+    "outline_directory_requirement_unassigned", "outline_directory_partial_table",
+    "outline_directory_table_unbound", "outline_directory_sparse_page",
+    "outline_directory_ocr_unconfirmed", "outline_directory_revision_unreviewed",
+    "outline_directory_attachment_unconfirmed", "outline_directory_image_unconfirmed",
+    "outline_directory_material_rejected", "outline_directory_requirement_rejected",
+    "outline_directory_parameter_rejected", "outline_directory_rejected",
+    "outline_directory_name_unconfirmed", "outline_directory_binding_rejected",
+    "outline_directory_extra_unconfirmed",
+    "outline_directory_table_header_unconfirmed",
+    "outline_directory_symbol_unconfirmed",
+    "outline_directory_requirement_overlap_unconfirmed",
+    "outline_directory_response_form_unconfirmed", "outline_directory_response_form_unbound",
+    "outline_directory_reviewed_fact_pending", "outline_directory_native_source_unavailable",
+    "outline_directory_classification_rejected",
+}
+
+
 def pending_outline_issues(outline):
     """Keep explicit unresolved source decisions separate from routine directory notices."""
-    codes = {
-        "outline_directory_applicability_unconfirmed", "outline_directory_conflict",
-        "outline_directory_requirement_unassigned", "outline_directory_partial_table",
-        "outline_directory_table_unbound", "outline_directory_sparse_page",
-        "outline_directory_ocr_unconfirmed", "outline_directory_revision_unreviewed",
-        "outline_directory_attachment_unconfirmed", "outline_directory_image_unconfirmed",
-        "outline_directory_material_rejected", "outline_directory_requirement_rejected",
-        "outline_directory_parameter_rejected", "outline_directory_rejected",
-        "outline_directory_name_unconfirmed", "outline_directory_binding_rejected",
-        "outline_directory_extra_unconfirmed",
-        "outline_directory_table_header_unconfirmed",
-        "outline_directory_symbol_unconfirmed",
-        "outline_directory_requirement_overlap_unconfirmed",
-        "outline_directory_response_form_unconfirmed", "outline_directory_response_form_unbound",
-        "outline_directory_reviewed_fact_pending", "outline_directory_native_source_unavailable",
-        "outline_directory_classification_rejected",
-    }
     found = {}
     for issue in (outline or {}).get("issues", []):
         detail = (issue.get("detail") or "").strip()
-        if issue.get("code") in codes and detail:
+        if issue.get("code") in PENDING_OUTLINE_ISSUE_CODES and detail:
             found.setdefault((issue["code"], detail), issue)
     return list(found.values())
 
