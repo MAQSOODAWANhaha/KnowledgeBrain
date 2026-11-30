@@ -192,6 +192,93 @@ export type DocContent = {
   chunks: DocChunk[];
 };
 
+export type ChunkRevisionRecord = {
+  id: string;
+  chunk_id: string;
+  document_id: string;
+  product_version_id: string;
+  revision_no: number;
+  original_content: string;
+  previous_content: string;
+  revised_content: string;
+  reason: string;
+  editor_user_id: string;
+  index_refresh_status: "pending" | "refreshed" | "failed" | string;
+  refresh_error: string | null;
+  created_at: string;
+};
+
+export type ChunkRevisionHistory = {
+  chunk_id: string;
+  document_id: string;
+  chunk_type: string;
+  original_content: string;
+  current_content: string;
+  revisions: ChunkRevisionRecord[];
+};
+
+export type ReviseChunkResult = {
+  chunk_id: string;
+  document_id: string;
+  current_content: string;
+  revision: ChunkRevisionRecord;
+};
+
+export type FaqEntry = {
+  id: string;
+  product_version_id: string;
+  document_id: string;
+  chunk_id: string;
+  question: string;
+  answer: string;
+  standard_citations: string[];
+  enabled: boolean;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+};
+
+export type SyncDeletePolicy = "disable" | "soft_delete" | "retain";
+
+export type SyncSource = {
+  id: string;
+  product_version_id: string;
+  source_key: string;
+  display_name: string;
+  delete_policy: SyncDeletePolicy;
+  cursor: string;
+  last_synced_at: string | null;
+  created_at: string;
+  updated_at: string;
+};
+
+export type SyncUpsertItem = {
+  external_id: string;
+  title: string;
+  content: string;
+};
+
+export type SyncItemOutcome = {
+  external_id: string;
+  action: "created" | "unchanged" | "replaced" | "deleted" | "not_found" | string;
+  document_id: string | null;
+  previous_document_id: string | null;
+  status: string;
+  visibility_reason: string;
+};
+
+export type SyncBatchReceipt = {
+  source_id: string;
+  source_key: string;
+  cursor: string;
+  delete_policy: SyncDeletePolicy;
+  created: number;
+  unchanged: number;
+  replaced: number;
+  deleted: number;
+  items: SyncItemOutcome[];
+};
+
 export const api = {
   login: (email: string, password: string) =>
     req<{ token: string; user_id: string }>("/api/v1/auth/login", {
@@ -318,6 +405,81 @@ export const api = {
       body: fd,
     });
   },
+  reviseChunk: (
+    docId: string,
+    chunkId: string,
+    body: { content: string; reason?: string },
+  ) =>
+    req<ReviseChunkResult>(`/api/v1/documents/${docId}/chunks/${chunkId}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
+  chunkRevisions: (docId: string, chunkId: string) =>
+    req<ChunkRevisionHistory>(
+      `/api/v1/documents/${docId}/chunks/${chunkId}/revisions`,
+    ),
+  faqs: (pid: string, vid: string) =>
+    req<FaqEntry[]>(`/api/v1/products/${pid}/versions/${vid}/faqs`),
+  createFaq: (
+    pid: string,
+    vid: string,
+    body: { question: string; answer: string; standard_citations?: string[] },
+  ) =>
+    req<FaqEntry>(`/api/v1/products/${pid}/versions/${vid}/faqs`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  updateFaq: (
+    pid: string,
+    vid: string,
+    faqId: string,
+    body: {
+      question?: string;
+      answer?: string;
+      standard_citations?: string[];
+      enabled?: boolean;
+    },
+  ) =>
+    req<FaqEntry>(`/api/v1/products/${pid}/versions/${vid}/faqs/${faqId}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
+  deleteFaq: (pid: string, vid: string, faqId: string) =>
+    req<void>(`/api/v1/products/${pid}/versions/${vid}/faqs/${faqId}`, {
+      method: "DELETE",
+    }),
+  syncSources: (pid: string, vid: string) =>
+    req<SyncSource[]>(`/api/v1/products/${pid}/versions/${vid}/sync-sources`),
+  createSyncSource: (
+    pid: string,
+    vid: string,
+    body: {
+      source_key: string;
+      display_name: string;
+      delete_policy?: SyncDeletePolicy;
+    },
+  ) =>
+    req<SyncSource>(`/api/v1/products/${pid}/versions/${vid}/sync-sources`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  applySyncBatch: (
+    pid: string,
+    vid: string,
+    sourceId: string,
+    body: {
+      cursor: string;
+      upserts?: SyncUpsertItem[];
+      deletes?: string[];
+    },
+  ) =>
+    req<SyncBatchReceipt>(
+      `/api/v1/products/${pid}/versions/${vid}/sync-sources/${sourceId}/apply`,
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      },
+    ),
 };
 
 export async function fileBlob(key: string): Promise<string> {

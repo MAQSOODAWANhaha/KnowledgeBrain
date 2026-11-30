@@ -26,9 +26,12 @@ import {
 } from "../api";
 import { PageHeader, type Crumb } from "../shell/PageHeader";
 import { SideNavSection } from "@astryxdesign/core/SideNav";
+import { Tab as TabItem, TabList } from "@astryxdesign/core/TabList";
 import { type AssetRoute, assetDocHref, assetVersionHref, go } from "../hash";
 import { Shell } from "../Shell";
 import { DocumentDetail } from "./DocumentDetail";
+import { VersionFaqPanel } from "./VersionFaqPanel";
+import { VersionSyncPanel } from "./VersionSyncPanel";
 
 const parseLabels: Record<string, string> = {
   pending: "排队中", processing: "解析中", finalizing: "建立索引", completed: "已解析",
@@ -94,6 +97,9 @@ export function Assets({ email, route }: { email: string; route: AssetRoute }) {
   const [open, setOpen] = useState<Set<string>>(() => new Set(["company", "lines"]));
   const [create, setCreate] = useState<{ kind: CreateKind; parentId?: string } | null>(null);
   const [name, setName] = useState("");
+  const [versionTab, setVersionTab] = useState<"files" | "faqs" | "sync">("files");
+  const [faqCount, setFaqCount] = useState<number | null>(null);
+  const [syncCount, setSyncCount] = useState<number | null>(null);
 
   const ensureVersions = useCallback(
     async (pid: string): Promise<Version[]> => {
@@ -171,6 +177,21 @@ export function Assets({ email, route }: { email: string; route: AssetRoute }) {
       : route.kind === "version" || route.kind === "doc"
         ? route.versionId
         : undefined;
+
+  useEffect(() => {
+    setVersionTab("files");
+    setFaqCount(null);
+    setSyncCount(null);
+  }, [selectedProductId, selectedVersionId]);
+
+  const reloadCurrentDocs = useCallback(async () => {
+    if (!selectedProductId) return;
+    const vs = await ensureVersions(selectedProductId);
+    const vid = selectedVersionId ?? vs.find((v) => v.current)?.id ?? vs[0]?.id;
+    if (!vid) return;
+    const list = await api.documents(selectedProductId, vid).catch(() => []);
+    setDocs(list);
+  }, [selectedProductId, selectedVersionId, ensureVersions]);
 
   useEffect(() => {
     let cancelled = false;
@@ -473,32 +494,62 @@ export function Assets({ email, route }: { email: string; route: AssetRoute }) {
         {route.kind === "doc" && version?.id ? (
           <DocumentDetail docId={route.docId} backHref={assetVersionHref(route, version.id)} />
         ) : null}
-        {(route.kind === "version" || (route.kind === "folder" && Boolean(version))) && (
-          <>
-            <Card>
-              <FileInput label="上传资料文件" mode="dropzone" isMultiple value={null} onChange={(files) => { const list = Array.isArray(files) ? files : files ? [files] : []; if (list.length) void upload(list).catch((error) => notify(error instanceof Error ? error.message : "上传失败", true)); }} />
-            </Card>
-            <Card padding={0}>
-              {docs.length === 0 ? (
-                <EmptyState title="还没有文件" description="上传后系统会解析并建立检索，状态显示为「可检索」后即可在编制中引用。" />
-              ) : (
-                <NameTable
-                  nameHeader="文件"
-                  rows={docs.map((d) => {
-                    const failed = d.error_message && /ocr_error|caption_error|vlm not configured/i.test(d.error_message);
-                    return {
-                      key: d.id || d.file_name,
-                      href: version?.id ? assetDocHref(route, version.id, d.id) : undefined,
-                      name: d.file_name || d.title,
-                      desc: d.error_message ? `${failed ? "图片内容未能识别" : "处理失败"}：${d.error_message}` : undefined,
-                      badge: failed ? "图像失败" : d.index_ready ? "可检索" : parseStatus(d.parse_status) || "解析中",
-                      badgeColor: failed || /^failed$/.test(String(d.parse_status)) ? "stop" : d.index_ready ? "go" : "wait",
-                    };
-                  })}
-                />
-              )}
-            </Card>
-          </>
+        {(route.kind === "version" || (route.kind === "folder" && Boolean(version))) && selectedProductId && version && (
+          <VStack gap={4}>
+            <TabList
+              aria-label="版本资产视图"
+              value={versionTab}
+              onChange={(value) => setVersionTab(value as "files" | "faqs" | "sync")}
+            >
+              <TabItem value="files" label={`文件 ${docs.length}`} />
+              <TabItem value="faqs" label={faqCount != null ? `FAQ ${faqCount}` : "FAQ"} />
+              <TabItem value="sync" label={syncCount != null ? `增量同步 ${syncCount}` : "增量同步"} />
+            </TabList>
+            {versionTab === "files" && (
+              <>
+                <Card>
+                  <FileInput label="上传资料文件" mode="dropzone" isMultiple value={null} onChange={(files) => { const list = Array.isArray(files) ? files : files ? [files] : []; if (list.length) void upload(list).catch((error) => notify(error instanceof Error ? error.message : "上传失败", true)); }} />
+                </Card>
+                <Card padding={0}>
+                  {docs.length === 0 ? (
+                    <EmptyState title="还没有文件" description="上传后系统会解析并建立检索，状态显示为「可检索」后即可在编制中引用。" />
+                  ) : (
+                    <NameTable
+                      nameHeader="文件"
+                      rows={docs.map((d) => {
+                        const failed = d.error_message && /ocr_error|caption_error|vlm not configured/i.test(d.error_message);
+                        return {
+                          key: d.id || d.file_name,
+                          href: version?.id ? assetDocHref(route, version.id, d.id) : undefined,
+                          name: d.file_name || d.title,
+                          desc: d.error_message ? `${failed ? "图片内容未能识别" : "处理失败"}：${d.error_message}` : undefined,
+                          badge: failed ? "图像失败" : d.index_ready ? "可检索" : parseStatus(d.parse_status) || "解析中",
+                          badgeColor: failed || /^failed$/.test(String(d.parse_status)) ? "stop" : d.index_ready ? "go" : "wait",
+                        };
+                      })}
+                    />
+                  )}
+                </Card>
+              </>
+            )}
+            {versionTab === "faqs" && (
+              <VersionFaqPanel
+                productId={selectedProductId}
+                versionId={version.id}
+                onCountChange={setFaqCount}
+              />
+            )}
+            {versionTab === "sync" && (
+              <VersionSyncPanel
+                productId={selectedProductId}
+                versionId={version.id}
+                onCountChange={setSyncCount}
+                onDocsChanged={() => {
+                  void reloadCurrentDocs();
+                }}
+              />
+            )}
+          </VStack>
         )}
       </VStack>
       <Dialog isOpen={!!create} onOpenChange={(open) => { if (!open) setCreate(null); }}>
