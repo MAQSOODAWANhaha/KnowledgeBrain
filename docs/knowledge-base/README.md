@@ -60,7 +60,7 @@ flowchart TB
 
 ## 3. 产品问答、Web 编制检索与严格证据检索
 
-- **产品问答**使用通用检索。普通 `assembly_pg` 对向量和 PostgreSQL 全文命中取过阈值的较高分，再施加业务权重、按块去重。[普通检索实现](../../crates/knowledge/src/search/mod.rs)
+- **产品问答**使用通用检索。普通 `assembly_pg` 将 PostgreSQL `ts_rank_cd`（默认 `D=0.1` 量纲）经单调饱和校准 `r / (r + 0.1)` 映射到 `[0, 1)`，分别按 `vector_threshold` 与 `keyword_threshold`（默认 `0.15` / `0.3`）过滤；单路过阈值保留该路原分，双路同时过阈值按有界 Noisy-OR `1 - (1 - v)(1 - k)` 融合，再施加业务权重、按块去重。[普通检索实现](../../crates/knowledge/src/search/mod.rs) · [SQL 混合召回](../../crates/knowledge/src/search/hybrid.rs)
 - **Web 编制**通过任务专用的内部路由查询。路由核对执行归属和所选 `product_id`、`version_id`，选定版本须处于 `active`，可以是非当前版。每个查询对每个所选版本调用 `assembly_pg`，最多取 8 个命中。Python 将命中保存为 `usage=reference`，需要证明原件时从同版可读文档下载并校验 SHA-256。写作与复核决定片段能支持哪一项要求。[任务路由](../../crates/api/src/tender_knowledge.rs) · [候选冻结](../../services/docreader/integrations/authoring_knowledge.py) · [编制查询约定](../tender/field-dictionary.md#有限检索计划与真实接口)
 - **严格证据检索**使用第 4 节的 V3 合同，按请求范围、检索策略和模型修订身份返回可校验的引文与媒体绑定。[V3 适配器](../../crates/knowledge/src/knowledge_retrieval_pg/mod.rs)
 

@@ -107,7 +107,7 @@ pub async fn graph_hits_pg(
                 COALESCE(c.end_offset, 0) AS end_at,
                 p.id AS product_id, p.kind AS product_kind,
                 pv.id AS version_id, pv.label AS version_label,
-                (p.current_version_id = pv.id) AS is_current,
+                COALESCE(p.current_version_id = pv.id, false) AS is_current,
                 COALESCE((
                     SELECT array_agg(dt.tag_id)
                     FROM knowledge_document_tags dt WHERE dt.document_id = d.id

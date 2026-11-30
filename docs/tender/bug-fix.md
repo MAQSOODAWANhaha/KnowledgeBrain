@@ -307,3 +307,10 @@
 - **现象与影响。** `BiddingFile.pdf` 第 74 页独立格式 `目 录` 列出 `附件 3 货物规格一览表`、`附件 9 开标价格表及报价承诺函`，后文并无对应原式模板页；模型虽按逻辑顺序将它们放在 `投标价格表` 与 `开标价格表` 之后，但导出大纲把它们排到第 1、2 章（抢在 `投标函` 之前），且把 `附件 4`~`附件 10` 目录行及次页 `附件 1` 抬头整段抄进了这两章的正文（结构核对报 `source_index_as_form`）。
 - **根因。** `services/docreader/tender/bid_format_outline.py` 的 `decode_bid_format_outline` 未识别格式章节内的独立目录页（`目录`/`投标文件目录`），直接按 `heads[0]` 物理行号排序并把隐含复制窗口一路延展到下一个选中章节之前，同时为目录页章节分配顺序 `entry`，致使 `directory_compile._ordered_items` 再次按目录页页码将其顶至开头。
 - **改法与验证。** 在 `_Prepared` 识别格式章节内的纯目录页（无网格表、首非页边行为目录标题、后接编号/附件列表且无表体正文）；`decode_bid_format_outline` 将目录页章节的隐含 `body` 限定为自身标题行 `[heads[0], heads[-1]]`，合并到正文序列时保持模型返回的相对槽位并以 `entry: None` 交给 `directory_compile`，使目录页章节既不插队到第一章或封面之前，也不吞并相邻目录行。规则并入 [业务工作流 · 新链格式补位与事项归属](workflow.md#新链格式补位与事项归属)。
+
+## BUG-367：PostgreSQL 全文 `ts_rank_cd` 量纲与默认 `keyword_threshold=0.3` 失配，过滤单/双次精确词面命中
+
+- **状态。** 已修，Rust 单元与隔离 PostgreSQL 回归通过。
+- **现象与影响。** P1 模拟召回评测短词对照中，7 条精确短查询有 6 条在 PostgreSQL 产生词面命中（原始 `ts_rank_cd` 为 `0.05`–`0.20`），全部被默认 `keyword_threshold=0.3` 丢弃；纯关键词版本查询原文中明确存在的字段（如 `Noise`）返回空命中（`knowledge_no_hits`），且混合检索在双路同时命中时仅取 `max(vec, kw)` 丢失双路一致的排序增益。
+- **根因。** `knowledge_workspaces.retrieval_config` 默认 `keyword_threshold=0.3` 面向 `[0, 1]` 词面覆盖量纲，而 `crates/knowledge/src/search/hybrid.rs` 直接把 PostgreSQL 默认权重 `D=0.1` 的原始 `ts_rank_cd` 当作 `kw_score` 返回（单次精确命中为 `0.10`、两次为 `0.20`），同时 `hybrid_search_pg` 预截断与 `crates/knowledge/src/search/mod.rs` 的 `hits_from_pg_rows` 均只取单路最大值。
+- **改法与验证。** 在 `hybrid_search_pg` 对正 `ts_rank_cd` 施加单调饱和校准 `r / (r + 0.1)` 映射到 `[0, 1)`（保留 0 分不误报，单次命中 `0.10 → 0.50`、隔词双字命中 `0.05 → 0.333` 均可过默认 `0.3` 门槛，无需迁移既有 `retrieval_config`），并在预截断与 `hits_from_pg_rows` 中对同时过阈值的向量/关键词命中施加有界 Noisy-OR 融合 `1 - (1 - v)(1 - k)`（单路命中保持原分与原 `match_type` 不变）。规则并入 [知识库领域文档](../knowledge-base/README.md#3-产品问答web-编制检索与严格证据检索)；单测与隔离 PostgreSQL 测试覆盖默认阈值下的纯关键词精确召回、负例空回包及双路融合排序增益。

@@ -214,13 +214,8 @@ async fn persisted_job_reads_only_its_owners_selected_live_versions_and_document
         .await
         .is_err()
     );
-    // This keyword-only fixture must recall a single occurrence in a parameter row.
-    sqlx::query("UPDATE knowledge_workspaces SET retrieval_config=$2 WHERE id=$1")
-        .bind(workspace)
-        .bind(json!({"keyword_threshold":0.05}))
-        .execute(&pool)
-        .await
-        .unwrap();
+    // BUG-367: default workspace keyword_threshold (0.3) must recall a single
+    // exact occurrence in a parameter row without lowering retrieval_config.
     let row = json!({"unit_id":"page:1:table:0","row_ordinal":1,"physical":{"locator_kind":"page_table","page_ordinal":1,"table_ordinal":0},
         "markdown_sha256":"c".repeat(64),"start_byte":12,"end_byte":31});
     let chunk = knowledge::Chunk {

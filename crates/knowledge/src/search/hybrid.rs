@@ -90,6 +90,35 @@ fn v1_index_ready_gate_on() -> bool {
     }
 }
 
+/// Calibrates PostgreSQL `ts_rank_cd` (default D-weight = 0.1) onto `[0.0, 1.0)`
+/// so single/separated exact matches (`0.05 -> 0.333`, `0.10 -> 0.50`, `0.20 -> 0.667`)
+/// align with the persisted `[0, 1]` workspace `keyword_threshold` (default `0.3`)
+/// while preserving `0.0` non-matches and strict monotonicity.
+pub(crate) fn normalize_pg_keyword_rank(raw: f64) -> f64 {
+    if !raw.is_finite() || raw <= 0.0 {
+        return 0.0;
+    }
+    raw / (raw + 0.1)
+}
+
+pub(crate) fn hybrid_pre_sort_score(vec_score: f64, kw_score: f64) -> f64 {
+    let v = if vec_score.is_finite() {
+        vec_score.max(0.0)
+    } else {
+        0.0
+    };
+    let k = if kw_score.is_finite() {
+        kw_score.max(0.0)
+    } else {
+        0.0
+    };
+    if v > 0.0 && k > 0.0 {
+        1.0 - (1.0 - v.min(1.0)) * (1.0 - k.min(1.0))
+    } else {
+        v.max(k)
+    }
+}
+
 pub async fn hybrid_search_pg(
     pool: &PgPool,
     version_id: Uuid,
@@ -115,7 +144,7 @@ pub async fn hybrid_search_pg(
                 (c.chunk_type='image_ocr' AND EXISTS(SELECT 1 FROM knowledge_image_chunk_links l WHERE l.chunk_id=c.id AND l.object_ref=c.context_header)) AS bound_image,
                 p.id AS product_id, p.kind AS product_kind,
                 pv.id AS version_id, pv.label AS version_label,
-                (p.current_version_id = pv.id) AS is_current,
+                COALESCE(p.current_version_id = pv.id, false) AS is_current,
                 COALESCE(1.0 - (e.embedding <=> CAST($2 AS vector)), 0.0) AS vec_score,
                 COALESCE(ts_rank_cd(e.tsv, plainto_tsquery('simple', $3)), 0.0)::double precision AS kw_score,
                 COALESCE(
@@ -158,7 +187,7 @@ pub async fn hybrid_search_pg(
                 (c.chunk_type='image_ocr' AND EXISTS(SELECT 1 FROM knowledge_image_chunk_links l WHERE l.chunk_id=c.id AND l.object_ref=c.context_header)) AS bound_image,
                 p.id AS product_id, p.kind AS product_kind,
                 pv.id AS version_id, pv.label AS version_label,
-                (p.current_version_id = pv.id) AS is_current,
+                COALESCE(p.current_version_id = pv.id, false) AS is_current,
                 COALESCE(1.0 - (e.embedding <=> CAST($2 AS vector)), 0.0) AS vec_score,
                 COALESCE(ts_rank_cd(e.tsv, plainto_tsquery('simple', $3)), 0.0)::double precision AS kw_score,
                 COALESCE(
@@ -229,9 +258,11 @@ pub async fn hybrid_search_pg(
         if !vector_on {
             hit.vec_score = 0.0;
         }
-        if !keyword_on {
-            hit.kw_score = 0.0;
-        }
+        hit.kw_score = if keyword_on {
+            normalize_pg_keyword_rank(hit.kw_score)
+        } else {
+            0.0
+        };
         match by_id.get_mut(&hit.chunk_id) {
             Some(old) => {
                 if hit.vec_score > old.vec_score {
@@ -248,9 +279,8 @@ pub async fn hybrid_search_pg(
     }
     let mut out: Vec<PgSearchHit> = by_id.into_values().collect();
     out.sort_by(|a, b| {
-        a.vec_score
-            .max(a.kw_score)
-            .partial_cmp(&b.vec_score.max(b.kw_score))
+        hybrid_pre_sort_score(a.vec_score, a.kw_score)
+            .partial_cmp(&hybrid_pre_sort_score(b.vec_score, b.kw_score))
             .unwrap_or(std::cmp::Ordering::Equal)
             .reverse()
     });

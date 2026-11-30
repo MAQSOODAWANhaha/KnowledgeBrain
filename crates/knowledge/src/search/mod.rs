@@ -468,19 +468,26 @@ pub async fn assembly_pg(
 fn hits_from_pg_rows(rows: Vec<crate::PgSearchHit>, vth: f64, kth: f64) -> Vec<Hit> {
     let mut hits = Vec::new();
     for row in rows {
-        let mut score = 0.0f64;
-        let mut match_type = "none";
-        if row.vec_score >= vth && row.vec_score > score {
-            score = row.vec_score;
-            match_type = "vector";
-        }
-        if row.kw_score >= kth && row.kw_score > score {
-            score = row.kw_score;
-            match_type = "keyword";
-        }
-        if score <= 0.0 {
+        let vec_ok = row.vec_score >= vth && row.vec_score > 0.0;
+        let kw_ok = row.kw_score >= kth && row.kw_score > 0.0;
+        if !vec_ok && !kw_ok {
             continue;
         }
+        let (mut score, match_type) = match (vec_ok, kw_ok) {
+            (true, true) => {
+                let v = row.vec_score.clamp(0.0, 1.0);
+                let k = row.kw_score.clamp(0.0, 1.0);
+                let kind = if row.kw_score > row.vec_score {
+                    "keyword"
+                } else {
+                    "vector"
+                };
+                (1.0 - (1.0 - v) * (1.0 - k), kind)
+            }
+            (true, false) => (row.vec_score, "vector"),
+            (false, true) => (row.kw_score, "keyword"),
+            (false, false) => unreachable!(),
+        };
         if row.is_current && row.product_kind == "product" {
             score *= 1.15;
         }
@@ -1314,5 +1321,210 @@ mod tests {
         assert!(!pg.candidates[0].requirements[0].hits.is_empty());
         let v = serde_json::to_value(&pg).unwrap();
         assert!(v.get("best_product_id").is_none());
+    }
+
+    #[test]
+    fn bug367_keyword_rank_calibration_and_dual_channel_fusion() {
+        use super::hybrid::{hybrid_pre_sort_score, normalize_pg_keyword_rank};
+
+        assert_eq!(normalize_pg_keyword_rank(0.0), 0.0);
+        assert_eq!(normalize_pg_keyword_rank(-0.5), 0.0);
+        assert_eq!(normalize_pg_keyword_rank(f64::NAN), 0.0);
+        let separated = normalize_pg_keyword_rank(0.05);
+        let single = normalize_pg_keyword_rank(0.10);
+        let double = normalize_pg_keyword_rank(0.20);
+        assert!(separated > 0.33 && separated < 0.34);
+        assert!((single - 0.5).abs() < 1e-12);
+        assert!(double > 0.66 && double < 0.67);
+        assert!(separated < single && single < double);
+
+        let mk = |id, vec_score, kw_score| crate::PgSearchHit {
+            chunk_id: id,
+            content: String::new(),
+            chunk_type: "text".into(),
+            document_id: id,
+            document_title: String::new(),
+            product_id: Uuid::nil(),
+            product_kind: "library".into(),
+            version_id: Uuid::nil(),
+            version_label: "v1".into(),
+            is_current: false,
+            start_at: 0,
+            end_at: 10,
+            vec_score,
+            kw_score,
+            tag_ids: vec![],
+            tag_slugs: vec![],
+            context_header: String::new(),
+            document_object_ref: String::new(),
+            evidence: SearchEvidence {
+                generation: 1,
+                source_sha256: String::new(),
+                usable: true,
+                locations: vec![],
+                quote_start_byte: None,
+            },
+        };
+
+        let distractor = Uuid::new_v4();
+        let dual = Uuid::new_v4();
+        let kw_only = Uuid::new_v4();
+        let zero = Uuid::new_v4();
+
+        // Dual-channel agreement (vec=0.55, kw=0.333 -> 0.70) lifts above vector-only distractor (0.62)
+        // in both pre-sort and final scoring; single-channel vector score stays bit-for-bit 0.62.
+        assert!(hybrid_pre_sort_score(0.55, separated) > hybrid_pre_sort_score(0.62, 0.0));
+        let hits = hits_from_pg_rows(
+            vec![
+                mk(distractor, 0.62, 0.0),
+                mk(dual, 0.55, separated),
+                mk(kw_only, 0.0, single),
+                mk(zero, 0.0, 0.0),
+            ],
+            0.15,
+            0.3,
+        );
+        let fused = apply_group_by(fuse_by_chunk_id(hits), "none", 10);
+        assert_eq!(fused.len(), 3);
+        assert_eq!(fused[0].id, dual);
+        assert!((fused[0].score - (1.0 - 0.45 * (1.0 - separated))).abs() < 1e-12);
+        assert_eq!(fused[0].match_type, "vector");
+        assert_eq!(fused[1].id, distractor);
+        assert!((fused[1].score - 0.62).abs() < 1e-12);
+        assert_eq!(fused[2].id, kw_only);
+        assert!((fused[2].score - 0.5).abs() < 1e-12);
+        assert_eq!(fused[2].match_type, "keyword");
+    }
+
+    #[tokio::test]
+    async fn bug367_keyword_only_default_threshold_pg() {
+        let _permit = crate::TEST_PG_SERIAL
+            .acquire()
+            .await
+            .expect("test semaphore closed");
+        let Ok(pool) = connect_test_pool().await else {
+            eprintln!("skip: isolated postgres test database not configured");
+            return;
+        };
+        let owner = Uuid::new_v4();
+        crate::insert_user(&pool, owner, &format!("{owner}@ex.com"), None)
+            .await
+            .unwrap();
+        let seeded = crate::create_workspace_with_library(&pool, owner, "Kw", "kw")
+            .await
+            .unwrap();
+        let pid = Uuid::new_v4();
+        let vid = Uuid::new_v4();
+        crate::insert_product(
+            &pool,
+            pid,
+            seeded.workspace_id,
+            "product",
+            "KB-X200A",
+            "kb-x200a",
+            None,
+        )
+        .await
+        .unwrap();
+        crate::insert_version(&pool, vid, pid, "v1", crate::VersionStatus::Active, None)
+            .await
+            .unwrap();
+        // Keyword-only version with untouched default workspace retrieval_config (keyword_threshold=0.3).
+        sqlx::query(
+            "UPDATE knowledge_product_versions SET indexing_strategy='{\"vector\":false,\"keyword\":true}'::jsonb WHERE id=$1",
+        )
+        .bind(vid)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let did = Uuid::new_v4();
+        crate::insert_document(
+            &pool,
+            crate::NewDocument {
+                id: did,
+                product_version_id: vid,
+                title: "manual",
+                file_name: "manual.pdf",
+                file_size: 40,
+                file_hash: "221458e7133ee31878b0530193f304c0bf600aeff873aa89fd37250d8fa5d1ae",
+                object_ref: "objects/221458e7133ee31878b0530193f304c0bf600aeff873aa89fd37250d8fa5d1ae",
+            },
+        )
+        .await
+        .unwrap();
+        let c1 = Uuid::new_v4();
+        let c2 = Uuid::new_v4();
+        let chunks = vec![
+            crate::Chunk {
+                id: c1,
+                document_id: did,
+                product_version_id: vid,
+                chunk_type: "text".into(),
+                content: "| Noise | 58 | dB |".into(),
+                context_header: String::new(),
+                start_at: 0,
+                end_at: 19,
+                parent_chunk_id: None,
+                generated_questions: vec![],
+                source_locator: None,
+            },
+            crate::Chunk {
+                id: c2,
+                document_id: did,
+                product_version_id: vid,
+                chunk_type: "text".into(),
+                content: "| 供气压力 | 120 | 千帕 |".into(),
+                context_header: String::new(),
+                start_at: 20,
+                end_at: 44,
+                parent_chunk_id: None,
+                generated_questions: vec![],
+                source_locator: None,
+            },
+        ];
+        let embeddings = crate::index::index_chunks(&chunks, "", false, true).unwrap();
+        crate::replace_document_chunks(&pool, did, &chunks, &embeddings)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE knowledge_documents SET enable_status='enabled',index_ready=true,parse_status='completed' WHERE id=$1")
+            .bind(did)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let mk_req = |q: &str| SearchRequest {
+            mode: "assembly".into(),
+            query: Some(q.into()),
+            product_id: Some(pid),
+            version_id: Some(vid.to_string()),
+            include_library: false,
+            tag_ids: vec![],
+            match_count: 8,
+            expand_wiki: false,
+            expand_graph: false,
+            requirements: vec![],
+            version_scope: "current".into(),
+            product_ids: vec![],
+            workspace_id: None,
+            scope: None,
+            group_by: "none".into(),
+            tender_text: None,
+        };
+
+        let noise = assembly_pg(&pool, &mk_req("Noise"), owner).await.unwrap();
+        assert_eq!(noise.hits.len(), 1);
+        assert_eq!(noise.hits[0].id, c1);
+        assert_eq!(noise.hits[0].match_type, "keyword");
+        assert!(noise.hits[0].score >= 0.49);
+
+        let zh = assembly_pg(&pool, &mk_req("供气压力 千帕"), owner).await.unwrap();
+        assert_eq!(zh.hits.len(), 1);
+        assert_eq!(zh.hits[0].id, c2);
+        assert!(zh.hits[0].score >= 0.33);
+
+        let miss = assembly_pg(&pool, &mk_req("ZXQ-UNLISTED-39172 radar warranty"), owner)
+            .await
+            .unwrap();
+        assert!(miss.hits.is_empty());
     }
 }
