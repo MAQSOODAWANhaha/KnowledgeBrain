@@ -12,6 +12,7 @@ pub mod enrichment;
 pub mod graph;
 pub mod identity;
 pub mod index;
+pub mod maintenance;
 pub mod models;
 pub mod search;
 pub mod wiki;

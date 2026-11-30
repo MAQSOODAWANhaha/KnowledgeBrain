@@ -259,7 +259,7 @@ pub fn index_chunks(
         }
         if !matches!(
             ch.chunk_type.as_str(),
-            "text" | "image_ocr" | "image_caption" | "summary" | "wiki_page" | "question"
+            "text" | "image_ocr" | "image_caption" | "summary" | "wiki_page" | "question" | "faq"
         ) {
             continue;
         }
