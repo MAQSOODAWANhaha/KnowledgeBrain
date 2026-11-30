@@ -75,6 +75,18 @@ class DeploymentConfiguration(unittest.TestCase):
                         "KB_COMPONENT_IMAGE_DIGEST"):
                 self.assertNotIn(key, env)
 
+    def test_rust_ocr_receives_explicit_chat_image_capability(self):
+        key = "KNOWLEDGEBRAIN_CHAT_SUPPORTS_IMAGES"
+        result = render({key: "true"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        services = json.loads(result.stdout)["services"]
+        for name, service in services.items():
+            env = service.get("environment", {})
+            if name in ("api", "worker"):
+                self.assertEqual(env.get(key), "true")
+            else:
+                self.assertNotIn(key, env)
+
     def test_required_values_have_no_secret_fallback(self):
         for key in ("POSTGRES_USER", "POSTGRES_PASSWORD", "JWT_SECRET", "MINIO_ROOT_USER",
                     "MINIO_ROOT_PASSWORD", "KNOWLEDGEBRAIN_CHAT_BASE_URL",
@@ -125,8 +137,9 @@ class DeploymentConfiguration(unittest.TestCase):
                              ["CMD", "uv", "run", "--frozen", "--no-dev", "--no-sync", "python", "-m",
                               "docreader.jobs.healthcheck", name.removeprefix("python-tender-")])
             self.assertEqual(services[name]["healthcheck"]["timeout"], "10s")
+        role_specific = {"KNOWLEDGEBRAIN_CHAT_REASONING_EFFORT", "KNOWLEDGEBRAIN_CHAT_SUPPORTS_IMAGES"}
         for key, value in api.items():
-            if key.startswith(("KNOWLEDGEBRAIN_CHAT_", "KNOWLEDGEBRAIN_VLM_", "KNOWLEDGEBRAIN_OUTLINE_")) and key != "KNOWLEDGEBRAIN_CHAT_REASONING_EFFORT":
+            if key.startswith(("KNOWLEDGEBRAIN_CHAT_", "KNOWLEDGEBRAIN_VLM_", "KNOWLEDGEBRAIN_OUTLINE_")) and key not in role_specific:
                 for name in ("docreader", "python-tender-worker"):
                     self.assertEqual(services[name]["environment"][key], value)
         self.assertEqual(services["docreader"]["environment"]["GRPC_AUTH_TOKEN"],
@@ -172,7 +185,6 @@ class DeploymentConfiguration(unittest.TestCase):
             env = service.get("environment", {})
             for key in ("LLM_BASE_URL", "LLM_API_KEY", "LLM_MODEL", "EMBEDDING_BASE_URL",
                         "EMBEDDING_API_KEY", "EMBEDDING_MODEL", "KNOWLEDGEBRAIN_SHARED_CONCURRENCY",
-                        "KNOWLEDGEBRAIN_CHAT_SUPPORTS_IMAGES",
                         "KNOWLEDGEBRAIN_OUTLINE_BASE_URL", "KNOWLEDGEBRAIN_OUTLINE_API_KEY",
                         "KNOWLEDGEBRAIN_OUTLINE_MAX_CONTEXT_TOKENS"):
                 self.assertNotIn(key, env)

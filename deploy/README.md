@@ -2,7 +2,7 @@
 
 默认招标栈：API、Worker、Retention、DocReader、Python招标worker/dispatcher、PostgreSQL、Redis、MinIO。
 Neo4j（`knowledge` profile）与 OnlyOffice（`editing` profile）不随招标栈自动启动。
-原图复核使用 Chat；Rust 侧 OCR 可继承已确认支持图像的 Chat（`KNOWLEDGEBRAIN_CHAT_SUPPORTS_IMAGES`）或显式指定独立 VLM，Python 招标图片处理要求独立配置 `KNOWLEDGEBRAIN_VLM_*`。
+原图复核使用 Chat。Rust OCR 可用独立 VLM，也可复用支持图像的 Chat。将已确认支持图像的模型配置为同端点 OCR 时，可在 `.env` 设置 `KNOWLEDGEBRAIN_CHAT_SUPPORTS_IMAGES=true`，Compose 将其传入 API 和知识 Worker。Python 招标图片处理读取 `KNOWLEDGEBRAIN_VLM_*`。
 
 默认 Compose 项目名为 `kb`，容器统一命名为 `kb_<服务名>`，例如 `kb_api`、`kb_postgres`。
 项目的网络和数据卷也使用 `kb` 命名空间。Python 招标工作流随 `runtime` 启用，也可通过
