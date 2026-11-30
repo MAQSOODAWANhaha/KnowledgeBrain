@@ -53,9 +53,25 @@ async fn json_request(
     )
 }
 
-#[tokio::test]
+// The API process-wide PgPool must keep its Tokio runtime across these cases.
+fn runtime() -> &'static tokio::runtime::Runtime {
+    static RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+    RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+    })
+}
+
+#[test]
 #[ignore = "requires an isolated initialized database and OBJECT_DIR"]
-async fn users_and_their_keys_share_identity_without_cross_owner_access() {
+fn users_and_their_keys_share_identity_without_cross_owner_access() {
+    runtime().block_on(owner_boundaries());
+}
+
+async fn owner_boundaries() {
     let url = std::env::var("DATABASE_URL").expect("explicit disposable database URL");
     let parsed = reqwest::Url::parse(&url).unwrap();
     assert_eq!(parsed.host_str(), Some("127.0.0.1"));
@@ -489,5 +505,292 @@ async fn users_and_their_keys_share_identity_without_cross_owner_access() {
             .await
             .0,
         StatusCode::UNAUTHORIZED
+    );
+}
+async fn stage_preview(
+    pool: &PgPool,
+    version: Uuid,
+    document: Uuid,
+    digest: &str,
+    attempt: i32,
+    text: &str,
+) {
+    knowledge::set_parse_status(pool, document, knowledge::ParseStatus::Processing, "")
+        .await
+        .unwrap();
+    let chunk = knowledge::Chunk {
+        id: Uuid::new_v4(),
+        document_id: document,
+        product_version_id: version,
+        chunk_type: "text".into(),
+        content: text.into(),
+        context_header: String::new(),
+        start_at: 0,
+        end_at: text.chars().count() as i32,
+        parent_chunk_id: None,
+        generated_questions: Vec::new(),
+        source_locator: Some(json!([{"grid":{"cells":["internal cell"]}}])),
+    };
+    assert!(
+        knowledge::workflow::stage_index(pool, document, attempt, &[chunk], &[], true)
+            .await
+            .unwrap()
+    );
+    let prefix = format!("{digest}.{document}.{attempt}");
+    platform::write_blob_async(&format!("{prefix}.md"), text.as_bytes())
+        .await
+        .unwrap();
+    platform::write_blob_async(
+        &format!("{prefix}.manifest.json"),
+        br#"{"source_units":[],"source_contract":null}"#,
+    )
+    .await
+    .unwrap();
+}
+
+async fn preview(app: &Router, token: &str, document: Uuid) -> Value {
+    let (status, view) = json_request(
+        app,
+        "GET",
+        &format!("/api/v1/documents/{document}/content"),
+        ("authorization", token),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    view
+}
+
+#[test]
+#[ignore = "requires an isolated initialized database and OBJECT_DIR"]
+fn published_preview_pins_document_and_generation_across_reparse_and_clone() {
+    runtime().block_on(publication_boundaries());
+}
+
+async fn publication_boundaries() {
+    let dsn = std::env::var("DATABASE_URL").expect("explicit disposable database URL");
+    let endpoint = reqwest::Url::parse(&dsn).unwrap();
+    assert_eq!(endpoint.host_str(), Some("127.0.0.1"));
+    assert!(endpoint.path().starts_with("/knowledgebrain_test_"));
+    std::env::var("OBJECT_DIR").expect("explicit isolated object directory");
+    let pool = PgPool::connect(&dsn).await.unwrap();
+    let owner = Uuid::new_v4();
+    knowledge::insert_user(&pool, owner, &format!("{owner}@preview.test"), None)
+        .await
+        .unwrap();
+    let ws = knowledge::create_workspace_with_library(&pool, owner, "Preview", &owner.to_string())
+        .await
+        .unwrap();
+    let source = Uuid::new_v4();
+    let peer = Uuid::new_v4();
+    let peer_version = Uuid::new_v4();
+    knowledge::insert_version(
+        &pool,
+        peer_version,
+        ws.library_id,
+        "peer",
+        knowledge::VersionStatus::Active,
+        None,
+    )
+    .await
+    .unwrap();
+    let (digest, object) = knowledge::put_bytes(owner.as_bytes()).await.unwrap();
+    for (id, version) in [(source, ws.library_version_id), (peer, peer_version)] {
+        knowledge::insert_document(
+            &pool,
+            knowledge::NewDocument {
+                id,
+                product_version_id: version,
+                title: "Manual",
+                file_name: "same.txt",
+                file_size: 16,
+                file_hash: &digest,
+                object_ref: &object,
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let key = "isolated-knowledge-preview";
+    let token = format!("Bearer {}", platform::issue_jwt(owner, key).unwrap());
+    let app = api::router_with(api::AppState {
+        jwt_secret: key.into(),
+        bootstrap_key: String::new(),
+    });
+    stage_preview(&pool, ws.library_version_id, source, &digest, 1, "first").await;
+    let unsent = preview(&app, &token, source).await;
+    assert!(
+        knowledge::workflow::begin_postprocess(&pool, source, ws.library_version_id, 1, &[])
+            .await
+            .unwrap()
+    );
+    stage_preview(&pool, peer_version, peer, &digest, 1, "peer").await;
+    assert!(
+        knowledge::workflow::begin_postprocess(&pool, peer, peer_version, 1, &[])
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        knowledge::mark_reparse_queued(&pool, source).await.unwrap(),
+        2
+    );
+    stage_preview(
+        &pool,
+        ws.library_version_id,
+        source,
+        &digest,
+        2,
+        "published",
+    )
+    .await;
+    assert!(
+        knowledge::workflow::begin_postprocess(&pool, source, ws.library_version_id, 2, &[])
+            .await
+            .unwrap()
+    );
+    platform::write_blob_async(&format!("{digest}.md"), b"unattributed legacy content")
+        .await
+        .unwrap();
+    let current = preview(&app, &token, source).await;
+    assert!(
+        current["chunks"][0].get("source_locator").is_none(),
+        "preview must keep parser-internal cells private"
+    );
+    let other = preview(&app, &token, peer).await;
+    let new_version = Uuid::new_v4();
+    knowledge::insert_version_cloning(
+        &pool,
+        new_version,
+        ws.library_id,
+        "clone",
+        ws.library_version_id,
+    )
+    .await
+    .unwrap();
+    let follow = knowledge::clone::run_clone(&pool, ws.library_version_id, new_version, &[], false)
+        .await
+        .unwrap();
+    assert_eq!(follow.len(), 1);
+    assert!(follow[0].clone_keep);
+    let cloned = follow[0].document_id;
+    assert_eq!(
+        knowledge::mark_reparse_queued(&pool, source).await.unwrap(),
+        3
+    );
+    stage_preview(
+        &pool,
+        ws.library_version_id,
+        source,
+        &digest,
+        3,
+        "failed uncommitted body",
+    )
+    .await;
+    knowledge::workflow::fail_job(&pool, source, 3, "convert", "synthetic failure")
+        .await
+        .unwrap();
+    let failed = preview(&app, &token, source).await;
+    assert_eq!(
+        knowledge::mark_reparse_queued(&pool, source).await.unwrap(),
+        4
+    );
+    stage_preview(
+        &pool,
+        ws.library_version_id,
+        source,
+        &digest,
+        4,
+        "new published body",
+    )
+    .await;
+    assert!(
+        knowledge::workflow::begin_postprocess(&pool, source, ws.library_version_id, 4, &[])
+            .await
+            .unwrap()
+    );
+
+    assert!(
+        knowledge::workflow::begin_postprocess(&pool, cloned, new_version, 1, &[])
+            .await
+            .unwrap()
+    );
+    let clone = preview(&app, &token, cloned).await;
+    let repair_version = Uuid::new_v4();
+    knowledge::insert_version_cloning(
+        &pool,
+        repair_version,
+        ws.library_id,
+        "repair clone",
+        peer_version,
+    )
+    .await
+    .unwrap();
+    let repair = knowledge::clone::run_clone(&pool, peer_version, repair_version, &[], false)
+        .await
+        .unwrap();
+    assert_eq!(repair.len(), 1);
+    let target = repair[0].document_id;
+    assert!(repair[0].clone_keep);
+    let path = platform::blob_path(&format!("{digest}.{peer}.1.manifest.json")).unwrap();
+    std::fs::write(path, b"corrupt manifest").unwrap();
+    assert!(
+        !knowledge::workflow::begin_postprocess(&pool, target, repair_version, 1, &[])
+            .await
+            .unwrap()
+    );
+    let awaiting = preview(&app, &token, target).await;
+    assert_eq!(awaiting["attempt"], 2);
+    assert_eq!(awaiting["parse_status"], "pending");
+    assert_eq!(awaiting["index_ready"], false);
+    assert!(awaiting["published_generation"].is_null());
+    assert_eq!(awaiting["chunks"], json!([]));
+    assert_eq!(awaiting["markdown"], "");
+    let queued: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM knowledge_job_outbox WHERE document_id=$1 AND attempt=2 AND job_key='convert' AND state='pending')")
+        .bind(target).fetch_one(&pool).await.unwrap();
+    assert!(queued, "a new attempt must have a durable conversion job");
+    assert_eq!(failed["parse_status"], "failed");
+    assert_eq!(failed["error_message"], "synthetic failure");
+    assert_eq!(failed["attempt"], 3);
+    assert_eq!(failed["published_generation"], 2);
+    assert_eq!(failed["index_ready"], false);
+    let cases = [
+        ("never published", unsent),
+        ("selected", current),
+        ("same digest", other),
+        ("clone target generation 1", clone),
+        ("failed reparse", failed),
+    ];
+    let observed: Vec<_> = cases
+        .iter()
+        .map(|(case, v)| {
+            (
+                *case,
+                v["markdown"].clone(),
+                v["chunks"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|c| c["content"].clone())
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        observed,
+        vec![
+            ("never published", json!(""), vec![]),
+            ("selected", json!("published"), vec![json!("published")]),
+            ("same digest", json!("peer"), vec![json!("peer")]),
+            (
+                "clone target generation 1",
+                json!("published"),
+                vec![json!("published")]
+            ),
+            (
+                "failed reparse",
+                json!("published"),
+                vec![json!("published")]
+            ),
+        ]
     );
 }

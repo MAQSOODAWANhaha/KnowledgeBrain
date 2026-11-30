@@ -247,7 +247,7 @@ async fn run_command(
                 "mode":"assembly", "product_id":selection.product_id, "version_id":selection.version_id,
                 "query":query, "match_count":8, "include_library":false, "expand_wiki":false, "expand_graph":false
             })).map_err(|_| validation("invalid knowledge search"))?;
-            let result = knowledge::search::assembly_pg(pool, &request, owner)
+            let mut result = knowledge::search::assembly_pg(pool, &request, owner)
                 .await
                 .map_err(|_| {
                     fail(
@@ -256,6 +256,13 @@ async fn run_command(
                         "知识检索暂不可用，相关资料保留待补。",
                     )
                 })?;
+            let incomplete: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM knowledge_documents WHERE product_version_id=$1 AND deleted_at IS NULL AND parse_status IN ('pending','processing','finalizing','failed'))")
+                .bind(selection.version_id).fetch_one(pool).await.map_err(pg_error)?;
+            if incomplete {
+                result
+                    .warnings
+                    .push("所选版本中有资料尚未完成解析或索引，请核对资料状态。".into());
+            }
             Ok(Json(result).into_response())
         }
         Command::Document { document_id, .. } => {
@@ -283,17 +290,55 @@ async fn run_command(
                 .fetch_optional(pool).await.map_err(pg_error)?;
             let document = document.ok_or_else(|| not_found("knowledge file"))?;
             require_document(pool, &selection, document).await?;
-            let hash = hash.to_owned();
-            let content = tokio::task::spawn_blocking(move || platform::read_blob(&hash))
-                .await
-                .map_err(|_| not_found("knowledge file"))?
-                .map_err(|_| not_found("knowledge file"))?;
-            if content.len() > MAX_ORIGINAL_BYTES as usize {
-                return Err(not_found("knowledge file"));
-            }
+            let content = read_verified_original(hash.to_owned()).await?;
             Ok(content.into_response())
         }
     }
+}
+
+async fn read_verified_original(hash: String) -> Result<Vec<u8>, ApiErr> {
+    tokio::task::spawn_blocking(move || {
+        let bytes = platform::read_blob_bounded(&hash, MAX_ORIGINAL_BYTES as usize)
+            .map_err(|_| not_found("所选知识原件当前不可读"))?;
+        if platform::sha256_hex(&bytes) != hash {
+            return Err(not_found("所选知识原件摘要不匹配"));
+        }
+        Ok(bytes)
+    })
+    .await
+    .map_err(|_| not_found("knowledge file"))?
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SelectedOriginal {
+    product_id: Uuid,
+    version_id: Uuid,
+    document_id: Uuid,
+    source_sha256: String,
+}
+
+pub(crate) async fn read_selected_original(
+    pool: &PgPool,
+    execution: &str,
+    owner: Uuid,
+    original: SelectedOriginal,
+) -> Result<Vec<u8>, ApiErr> {
+    require_enabled()?;
+    let (job_owner, selected) = job_scope(pool, execution).await?;
+    let selection = Selection {
+        product_id: original.product_id,
+        version_id: original.version_id,
+    };
+    if job_owner != owner || !selected.contains(&selection) {
+        return Err(not_found("selected knowledge version"));
+    }
+    require_selection(pool, owner, &selection).await?;
+    let document = require_document(pool, &selection, original.document_id).await?;
+    if document.file_hash != original.source_sha256 || document.file_size > MAX_ORIGINAL_BYTES {
+        return Err(not_found("selected knowledge document"));
+    }
+    read_verified_original(original.source_sha256).await
 }
 
 async fn read(

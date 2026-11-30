@@ -345,6 +345,7 @@ mod tests {
                 heading_path: String::new(),
                 physical_locator: Some(unit.locator.clone()),
                 physical_path: None,
+                page_region: None,
                 physical_locator_unavailable_reason: None,
                 rendered_spans: vec![],
                 completeness: crate::SourceCompleteness::Complete,
@@ -362,6 +363,7 @@ mod tests {
             units: identities,
             page_manifest: vec![page.clone()],
             glyph_normalizations: vec![],
+            table_continuations: vec![],
         };
         parsed.metadata.insert(
             "source_contract".into(),

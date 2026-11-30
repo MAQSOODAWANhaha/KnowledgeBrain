@@ -233,6 +233,8 @@ fn coalesce_tiny_chunks(input: Vec<TextChunk>, chunk_size: usize) -> Vec<TextChu
         let shared = common_heading_prefix(&cur.context_header, &next.context_header);
         if !shared.is_empty()
             && cur.end == next.start
+            // A repeated table header would become synthetic text in the middle of the source span.
+            && next_len == next.end - next.start
             && cur_len < target
             && cur_len + next_len <= chunk_size
         {

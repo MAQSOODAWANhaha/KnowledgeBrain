@@ -40,33 +40,38 @@ def ruled_table_continuations(pages):
             continue
         if _body_past(page, before, "below") or _body_past(following, after, "above"):
             continue
+        headers = _repeated_header_rows(before, after)
+        if not headers:
+            continue
         links.append({
             "kind": "ruled_table",
             "before_page": page["page"],
             "before_table_id": before["table_id"],
             "after_page": following["page"],
             "after_table_id": after["table_id"],
-            "repeated_header_rows": _repeated_header_rows(before, after),
+            "repeated_header_rows": headers,
         })
     return links
 
 
 def _repeated_header_rows(before, after):
-    """Leading rows of the next grid that repeat the previous grid's header text."""
-    before_rows = [row for row in before.get("rows") or [] if any(str(cell).strip() for cell in row)]
-    after_rows = list(after.get("rows") or [])
-    if len(after_rows) < 2 or not before_rows:
+    """Use a repeated label row with a label-to-value transition on both pages.
+
+    PDF grids have no semantic header flags. A shared prefix of data rows
+    alone does not identify either a continuation or a repeating header.
+    """
+    first, second = before.get("rows") or [], after.get("rows") or []
+    if len(first) < 2 or len(second) < 2:
         return 0
-    count = 0
-    for earlier, later in zip(before_rows, after_rows):
-        if [str(cell).strip() for cell in earlier] != [str(cell).strip() for cell in later]:
-            break
-        if not any(str(cell).strip() for cell in later):
-            break
-        count += 1
-        if count >= len(after_rows) - 1:
-            break
-    return count
+    labels = tuple(str(cell).strip() for cell in first[0])
+    if labels != tuple(str(cell).strip() for cell in second[0]) or any(
+            re.search(r"\d", label) for label in labels):
+        return 0
+    for column, label in enumerate(labels):
+        if label and all(any(column < len(row) and re.search(r"\d", str(row[column]))
+                             for row in rows[1:]) for rows in (first, second)):
+            return 1
+    return 0
 
 
 def paragraph_continuations(pages):

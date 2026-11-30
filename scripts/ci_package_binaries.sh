@@ -73,6 +73,7 @@ read -r -a knowledge_tests <<< "$CI_KNOWLEDGE_WORKFLOW_TESTS"
 copy_tests knowledge "${knowledge_tests[@]}" vector_index_postgres
 copy_tests platform "$CI_OXANA_TEST" "$CI_FRESH_TEST"
 copy_tests api owner_access_postgres
+copy_tests worker paddle_publication
 
 {
   printf '%s\n' "bins:"

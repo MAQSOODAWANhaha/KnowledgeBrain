@@ -42,12 +42,35 @@ pub struct SourceUnitIdentity {
     pub heading_path: String,
     pub physical_locator: Option<StructuredSourceLocator>,
     pub physical_path: Option<String>,
+    /// Fractions of the decoded page, measured from its top-left corner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_region: Option<PageRegion>,
     pub physical_locator_unavailable_reason: Option<String>,
     pub rendered_spans: Vec<RenderedSpan>,
     pub completeness: SourceCompleteness,
     pub reasons: Vec<String>,
     pub table_id: Option<String>,
     pub header_cells: Vec<TableHeaderCell>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PageRegion {
+    pub left: f64,
+    pub top: f64,
+    pub right: f64,
+    pub bottom: f64,
+}
+
+impl PageRegion {
+    pub(crate) fn valid(&self) -> bool {
+        0.0 <= self.left
+            && self.left < self.right
+            && self.right <= 1.0
+            && 0.0 <= self.top
+            && self.top < self.bottom
+            && self.bottom <= 1.0
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,8 +109,21 @@ pub struct SourceContract {
     pub markdown_sha256: String,
     pub units: Vec<SourceUnitIdentity>,
     pub page_manifest: Vec<SourcePage>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub table_continuations: Vec<TableContinuation>,
     #[serde(default)]
     pub glyph_normalizations: Vec<GlyphNormalization>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TableContinuation {
+    pub kind: String,
+    pub before_page: u32,
+    pub before_table_id: String,
+    pub after_page: u32,
+    pub after_table_id: String,
+    pub repeated_header_rows: u32,
 }
 
 fn invalid(message: &str) -> ConvertError {
@@ -255,6 +291,16 @@ impl SourceContract {
                 return Err(invalid("physical locator differs from native carrier"));
             }
             let mut prior_end = 0;
+            if identity.page_region.is_some_and(|r| {
+                !r.valid()
+                    || identity
+                        .physical_locator
+                        .as_ref()
+                        .and_then(physical_page)
+                        .is_none()
+            }) {
+                return Err(invalid("invalid normalized page region"));
+            }
             for span in &identity.rendered_spans {
                 if span.start_byte >= span.end_byte
                     || span.start_byte < prior_end
@@ -294,6 +340,24 @@ impl SourceContract {
             .iter()
             .map(|unit| (unit.unit_id.as_str(), unit))
             .collect();
+        for link in &self.table_continuations {
+            if link.kind != "ruled_table"
+                || link.before_page.checked_add(1) != Some(link.after_page)
+            {
+                return Err(invalid("invalid table continuation pages"));
+            }
+            for (key, page) in [
+                (&link.before_table_id, link.before_page),
+                (&link.after_table_id, link.after_page),
+            ] {
+                let valid = self.unit(key).and_then(|u| parsed.structured_source_units.get(u.ordinal as usize))
+                    .is_some_and(|u| matches!(u.locator, StructuredSourceLocator::PageTable { page_ordinal, .. } if page_ordinal == page)
+                        && u.grid.as_ref().is_some_and(|grid| link.repeated_header_rows < grid.row_count));
+                if !valid {
+                    return Err(invalid("table continuation differs from native grid"));
+                }
+            }
+        }
         let mut covered = BTreeSet::new();
         for (ordinal, page) in self.page_manifest.iter().enumerate() {
             if page.page_ordinal as usize != ordinal
@@ -417,6 +481,7 @@ mod symbol_tests {
                 unit_ids: vec![],
                 image_unit_ids: vec![],
             }],
+            table_continuations: vec![],
             glyph_normalizations: vec![GlyphNormalization {
                 page_ordinal: 0,
                 char_index: 7,

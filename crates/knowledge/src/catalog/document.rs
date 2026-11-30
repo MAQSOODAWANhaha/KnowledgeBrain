@@ -19,6 +19,7 @@ pub(crate) fn document_from_row(d: sqlx::postgres::PgRow) -> Result<crate::Docum
     doc.pending_subtasks_count = d.try_get("pending_subtasks_count")?;
     doc.error_message = d.try_get("error_message")?;
     doc.attempt = d.try_get("attempt").unwrap_or(1);
+    doc.published_generation = d.try_get("published_generation")?;
     doc.description = d.try_get("description").unwrap_or_default();
     doc.summary_status = d.try_get("summary_status")?;
     doc.index_ready = d.try_get("index_ready").unwrap_or(false);
@@ -48,7 +49,10 @@ pub async fn list_documents_in_version(
                 COALESCE(attempt, 1) AS attempt,
                 COALESCE(description, '') AS description,
                 COALESCE(summary_status, 'none') AS summary_status,
-                source_passages, index_ready, product_version_id
+                source_passages, index_ready, product_version_id,
+                CASE WHEN index_ready OR active_generation>1 OR EXISTS
+                    (SELECT 1 FROM knowledge_job_receipts r WHERE r.document_id=knowledge_documents.id
+                     AND r.attempt=active_generation AND r.job_key='published') THEN active_generation END AS published_generation
          FROM knowledge_documents
          WHERE product_version_id = $1 AND deleted_at IS NULL
            AND ($2::text IS NULL OR parse_status = $2)
@@ -89,7 +93,10 @@ pub async fn load_document(
                 COALESCE(attempt, 1) AS attempt,
                 COALESCE(description, '') AS description,
                 COALESCE(summary_status, 'none') AS summary_status,
-                source_passages, index_ready, product_version_id
+                source_passages, index_ready, product_version_id,
+                CASE WHEN index_ready OR active_generation>1 OR EXISTS
+                    (SELECT 1 FROM knowledge_job_receipts r WHERE r.document_id=knowledge_documents.id
+                     AND r.attempt=active_generation AND r.job_key='published') THEN active_generation END AS published_generation
          FROM knowledge_documents WHERE id = $1 AND deleted_at IS NULL",
     )
     .bind(document_id)

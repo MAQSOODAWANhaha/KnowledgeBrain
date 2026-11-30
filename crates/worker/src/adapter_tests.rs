@@ -1542,7 +1542,10 @@ async fn process_post_process_clone_keep_requires_typed_wiki_delivery() {
         did,
         seeded.library_version_id,
         1,
-        knowledge::workflow::Work::Postprocess { clone_keep: true },
+        knowledge::workflow::Work::Postprocess {
+            clone_keep: true,
+            render_source: None,
+        },
     )
     .await
     .unwrap();
@@ -1684,7 +1687,10 @@ async fn process_post_process_writes_summary_and_keeps_question_payload_closed()
         did,
         seeded.library_version_id,
         1,
-        knowledge::workflow::Work::Postprocess { clone_keep: false },
+        knowledge::workflow::Work::Postprocess {
+            clone_keep: false,
+            render_source: None,
+        },
     )
     .await
     .unwrap();

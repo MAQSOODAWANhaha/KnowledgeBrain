@@ -163,22 +163,31 @@ fn replace_mapped(
     Ok(())
 }
 
-fn markdown_image_refs(markdown: &str) -> Vec<String> {
+/// Byte ranges of inline image destinations in their rendered page.
+pub(crate) fn markdown_image_targets(markdown: &str) -> Vec<std::ops::Range<usize>> {
     let mut refs = Vec::new();
-    let mut remaining = markdown;
-    while let Some(start) = remaining.find("![") {
-        remaining = &remaining[start + 2..];
-        let Some(target) = remaining.find("](") else {
+    let mut cursor = 0;
+    while let Some(relative) = markdown[cursor..].find("![") {
+        let label = cursor + relative + 2;
+        let Some(relative) = markdown[label..].find("](") else {
             break;
         };
-        remaining = &remaining[target + 2..];
-        let Some(end) = remaining.find(')') else {
+        let target = label + relative + 2;
+        let Some(relative) = markdown[target..].find(')') else {
             break;
         };
-        refs.push(remaining[..end].to_owned());
-        remaining = &remaining[end + 1..];
+        let end = target + relative;
+        refs.push(target..end);
+        cursor = end + 1;
     }
     refs
+}
+
+fn markdown_image_refs(markdown: &str) -> Vec<String> {
+    markdown_image_targets(markdown)
+        .into_iter()
+        .map(|range| markdown[range].to_owned())
+        .collect()
 }
 
 fn remote_image_candidates(md: &str) -> Vec<String> {

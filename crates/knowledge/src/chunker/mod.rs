@@ -41,7 +41,7 @@ impl TextChunk {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct SplitterConfig {
     pub chunk_size: usize,
     pub chunk_overlap: usize,
@@ -52,6 +52,16 @@ pub struct SplitterConfig {
 }
 
 impl SplitterConfig {
+    pub(crate) fn character_budget(&self) -> usize {
+        tokens::chars_for_token_limit(
+            self.token_limit,
+            self.languages
+                .first()
+                .map(String::as_str)
+                .unwrap_or(tokens::LANG_MIXED),
+        )
+    }
+
     pub(crate) fn seps(&self) -> Vec<&str> {
         self.separators.iter().map(|s| s.as_str()).collect()
     }
@@ -115,7 +125,7 @@ pub fn parent_child_configs(
         chunk_overlap: child_size / 5,
         separators: base.separators.clone(),
         strategy: base.strategy.clone(),
-        token_limit: 0,
+        token_limit: base.token_limit,
         languages: base.languages.clone(),
     };
     (parent, child)
@@ -156,11 +166,34 @@ pub fn split_from_config(
     parent_size: usize,
     child_size: usize,
 ) -> Vec<Chunk> {
-    if !parent_child {
-        return to_domain(strategy::split(markdown, cfg), version_id, document_id);
-    }
+    let budget = cfg.character_budget();
+    split_for_index(
+        markdown,
+        version_id,
+        document_id,
+        cfg,
+        parent_child.then_some((parent_size, child_size)),
+        budget,
+    )
+}
+
+pub(crate) fn split_for_index(
+    markdown: &str,
+    version_id: Uuid,
+    document_id: Uuid,
+    cfg: SplitterConfig,
+    parent_child: Option<(usize, usize)>,
+    budget: usize,
+) -> Vec<Chunk> {
+    let Some((parent_size, child_size)) = parent_child else {
+        return to_domain(
+            strategy::split_with_budget(markdown, cfg, budget),
+            version_id,
+            document_id,
+        );
+    };
     let (parent_cfg, child_cfg) = parent_child_configs(&cfg, parent_size, child_size);
-    let result = split_parent_child(markdown, parent_cfg, child_cfg);
+    let result = strategy::split_parent_child_with_budget(markdown, parent_cfg, child_cfg, budget);
     let mut parent_ids = Vec::new();
     let mut out = Vec::new();
     for p in result.parents {
@@ -220,7 +253,9 @@ pub fn annotate_source_locators(
             .unwrap_or(markdown.len());
         let mut hits = Vec::new();
         for unit in units {
-            let identity = contract.and_then(|c| c.unit(&unit.key));
+            let identity = contract
+                .and_then(|c| c.units.get(unit.ordinal as usize))
+                .filter(|id| id.unit_id == unit.key);
             let mapped = identity.is_some_and(|u| !u.rendered_spans.is_empty());
             let intersects = identity.is_some_and(|u| {
                 u.rendered_spans
@@ -228,8 +263,14 @@ pub fn annotate_source_locators(
                     .any(|span| span.start_byte < end && start < span.end_byte)
             });
             if intersects || (!mapped && chunk_index == 0) {
+                let locations = match (contract, identity) {
+                    (Some(contract), Some(identity)) => {
+                        physical_evidence_locations(markdown, start..end, unit, identity, contract)
+                    }
+                    _ => Vec::new(),
+                };
                 hits.push(serde_json::json!({"key":unit.key,"unit_id":unit.key,"ordinal":unit.ordinal,"kind":unit.kind,
-                    "locator":unit.locator,"grid":unit.grid,"identity":identity,
+                    "locator":unit.locator,"grid":unit.grid,"identity":identity,"evidence_locations":locations,
                     "resolution":if intersects {"resolved"} else {"unresolved"}}));
             }
         }
@@ -237,6 +278,123 @@ pub fn annotate_source_locators(
             chunk.source_locator = Some(serde_json::Value::Array(hits));
         }
     }
+}
+
+fn physical_evidence_locations(
+    markdown: &str,
+    window: std::ops::Range<usize>,
+    unit: &docparser::StructuredSourceUnit,
+    identity: &docparser::SourceUnitIdentity,
+    contract: &docparser::SourceContract,
+) -> Vec<serde_json::Value> {
+    let Some(physical) = &identity.physical_locator else {
+        return Vec::new();
+    };
+    let mut public_locator = serde_json::to_value(physical).expect("serializable native locator");
+    if let Some(fields) = public_locator.as_object_mut() {
+        for key in ["cells", "merged_ranges", "defined_tables", "original_ref"] {
+            fields.remove(key);
+        }
+    }
+    let table_rows = matches!(
+        physical,
+        docparser::StructuredSourceLocator::PageTable { .. }
+    ) && unit
+        .grid
+        .as_ref()
+        .is_some_and(|grid| grid.row_count as usize == identity.rendered_spans.len());
+    let links: Vec<_> = contract
+        .table_continuations
+        .iter()
+        .filter(|link| link.before_table_id == unit.key || link.after_table_id == unit.key)
+        .collect();
+    let mut locations = Vec::new();
+    for (ordinal, span) in identity.rendered_spans.iter().enumerate() {
+        let quote = window.start.max(span.start_byte)..window.end.min(span.end_byte);
+        if quote.is_empty() {
+            continue;
+        }
+        let mut location = serde_json::json!({
+            "unit_id":unit.key, "physical":public_locator, "parser_version":contract.parser_version,
+            "markdown_sha256":contract.markdown_sha256, "start_byte":span.start_byte, "end_byte":span.end_byte,
+            "quote_start_byte":quote.start, "quote_end_byte":quote.end,
+        });
+        let source = &markdown[span.start_byte..span.end_byte];
+        let row = table_rows && !source.contains('\n');
+        if row {
+            location["row_ordinal"] = serde_json::json!(ordinal);
+        }
+        if let Some(region) = identity.page_region {
+            location["page_region"] = serde_json::json!(region);
+        }
+        if row || identity.page_region.is_some() {
+            location["quote"] = serde_json::json!(&markdown[quote]);
+        }
+        if !links.is_empty() {
+            location["continuations"] = serde_json::json!(links);
+        }
+        if matches!(physical, docparser::StructuredSourceLocator::Image { .. }) {
+            let key = if source.starts_with("objects/") {
+                Some(source.to_owned())
+            } else {
+                crate::enrichment::markdown_image_keys(source)
+                    .into_iter()
+                    .next()
+            };
+            if let Some(key) = key {
+                location["image_object_ref"] = serde_json::json!(key);
+            }
+        }
+        locations.push(location);
+    }
+    locations
+}
+
+/// Text carries a list of source units; OCR carries the verified image occurrences.
+pub(crate) fn evidence_locations(
+    locator: Option<&serde_json::Value>,
+) -> impl Iterator<Item = &serde_json::Value> {
+    locator
+        .into_iter()
+        .flat_map(|value| {
+            value
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(std::slice::from_ref(value))
+        })
+        .filter_map(|unit| unit.get("evidence_locations")?.as_array())
+        .flatten()
+}
+
+/// User-supplied passages retain their boundaries and offsets in the joined Markdown.
+pub(crate) fn split_passages(
+    passages: &[String],
+    version_id: Uuid,
+    document_id: Uuid,
+    budget: usize,
+) -> Vec<Chunk> {
+    let mut offset = 0;
+    let chunks = passages
+        .iter()
+        .enumerate()
+        .map(|(seq, text)| {
+            let start = offset;
+            let end = start + text.chars().count();
+            offset = end + 2;
+            TextChunk {
+                content: text.clone(),
+                start,
+                end,
+                seq,
+                ..Default::default()
+            }
+        })
+        .collect();
+    to_domain(
+        strategy::fit_budget(chunks, budget),
+        version_id,
+        document_id,
+    )
 }
 
 fn to_domain(raw: Vec<TextChunk>, version_id: Uuid, document_id: Uuid) -> Vec<Chunk> {
@@ -447,6 +605,7 @@ mod tests {
             markdown_sha256: platform::sha256_hex(md.as_bytes()),
             page_manifest: vec![],
             glyph_normalizations: vec![],
+            table_continuations: vec![],
             units: units
                 .iter()
                 .map(|unit| docparser::SourceUnitIdentity {
@@ -461,6 +620,7 @@ mod tests {
                     heading_path: String::new(),
                     physical_locator: Some(unit.locator.clone()),
                     physical_path: None,
+                    page_region: None,
                     physical_locator_unavailable_reason: None,
                     rendered_spans: vec![docparser::RenderedSpan {
                         start_byte: if unit.ordinal == 0 { 10 } else { 27 },

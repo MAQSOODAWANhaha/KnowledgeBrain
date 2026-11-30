@@ -8,7 +8,8 @@ from docreader.parser.pdf_tables import continuations_for_extracted_pages, extra
 
 def _table(identity, *, bottom, top, ruled=True, split_row=False, edges=(10, 110, 210)):
     return {'table_id': identity, 'ruled': ruled, 'top': top, 'bottom': bottom,
-            'column_edges': list(edges), 'column_count': len(edges) - 1, 'split_row': split_row}
+            'column_edges': list(edges), 'column_count': len(edges) - 1, 'split_row': split_row,
+            'rows': [['参数', '数值'], ['噪声', '55']]}
 
 
 def _pair():
@@ -27,7 +28,7 @@ def test_qualifying_ruled_tables_are_linked_and_both_grids_stay_intact():
     assert pages == original
     assert links == [{
         'kind': 'ruled_table', 'before_page': 0, 'before_table_id': 'a',
-        'after_page': 1, 'after_table_id': 'b', 'repeated_header_rows': 0,
+        'after_page': 1, 'after_table_id': 'b', 'repeated_header_rows': 1,
     }]
     assert pages[0]['tables'][0]['column_count'] == 2
     assert pages[1]['tables'][0]['table_id'] == 'b'
@@ -46,6 +47,7 @@ def test_failing_pairs_have_no_link_and_no_merged_cells():
     absent(lambda pages: pages[1].__setitem__('page', 2))
     absent(lambda pages: pages.insert(1, {'page': 1, 'scanned': True, 'height': 800, 'tables': [], 'body_spans': []}) or pages[2].__setitem__('page', 2))
     absent(lambda pages: pages[0]['tables'][0].update(split_row=True))
+    absent(lambda pages: pages[1]['tables'][0].pop('rows'))
 
 
 def _rules(left, right, bottom, top, columns, *, open_bottom=False):

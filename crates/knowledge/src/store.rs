@@ -186,6 +186,8 @@ pub struct Document {
     pub description: String,
     // E1: removed `markdown` (was write-never; converted markdown comes from the blob).
     pub attempt: i32,
+    #[serde(default)]
+    pub published_generation: Option<i32>,
     pub processed_at: Option<DateTime<Utc>>,
     pub started_at: Option<DateTime<Utc>>,
     pub updated_at: DateTime<Utc>,
@@ -222,6 +224,7 @@ impl Document {
             error_message: String::new(),
             description: String::new(),
             attempt: 1,
+            published_generation: None,
             processed_at: None,
             started_at: None,
             updated_at: Utc::now(),

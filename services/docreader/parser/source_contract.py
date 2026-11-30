@@ -17,7 +17,7 @@ SCHEMA_VERSION = 2
 
 def parser_version():
     digest = hashlib.sha256()
-    for name in ("source_contract.py", "ooxml_text.py", "docx_parser.py", "pdf_parser.py",
+    for name in ("source_contract.py", "continuation.py", "ooxml_text.py", "docx_parser.py", "pdf_parser.py",
                  "pdf_tables.py", "pdf_symbols.py", "structure.py", "excel_parser.py", "output_inventory.py"):
         digest.update(Path(__file__).with_name(name).read_bytes())
     return f"docreader-source-v2/{digest.hexdigest()}"
@@ -84,7 +84,17 @@ def render_units(units, media):
         start = offset
         parts.append(rendered)
         offset += len(rendered.encode("utf-8"))
-        spans[unit.key].append({"start_byte": start, "end_byte": offset})
+        if media == "pdf" and unit.grid is not None:
+            # The renderer escapes newlines inside cells. Each logical line is
+            # therefore one physical row, except for the Markdown separator.
+            cursor = start
+            for index, line in enumerate(rendered.split("\n")):
+                end = cursor + len(line.encode("utf-8"))
+                if index != 1:
+                    spans[unit.key].append({"start_byte": cursor, "end_byte": end})
+                cursor = end + 1
+        else:
+            spans[unit.key].append({"start_byte": start, "end_byte": offset})
     if media in {"xlsx", "xls"}:
         for unit in units:
             if unit.grid is None or not isinstance(unit.locator, SpreadsheetLocator):
@@ -197,6 +207,8 @@ def attach_source_contract(document, source, media, *, render=True):
         "units": identities, "page_manifest": pages,
         "glyph_normalizations": document.metadata.get("glyph_normalizations", []),
     }
+    if document.metadata.get("table_continuations"):
+        contract["table_continuations"] = document.metadata["table_continuations"]
     document.metadata["source_contract"] = json.dumps(contract, ensure_ascii=False, separators=(",", ":"))
     from docreader.parser.document_tree import build_document_tree
     document.tree = build_document_tree(units, document.content)

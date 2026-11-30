@@ -12,6 +12,34 @@ use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct ParseManifest {
+    source_units: Vec<docparser::StructuredSourceUnit>,
+    source_contract: Option<docparser::SourceContract>,
+}
+
+impl ParseManifest {
+    pub(crate) fn verify(
+        &self,
+        markdown: &str,
+        digest: &str,
+        check_original: bool,
+    ) -> Result<(), String> {
+        if let Some(contract) = &self.source_contract {
+            if check_original && contract.document_revision != digest {
+                return Err("source digest differs from original document".into());
+            }
+            let parsed = docparser::ReadResult {
+                markdown: markdown.to_owned(),
+                structured_source_units: self.source_units.clone(),
+                ..Default::default()
+            };
+            contract.validate(&parsed).map_err(|e| e.0)?;
+        }
+        Ok(())
+    }
+}
+
 pub async fn run_convert(
     pool: &PgPool,
     document_id: Uuid,
@@ -35,6 +63,8 @@ pub async fn run_convert(
             serde_json::Value,
             Option<serde_json::Value>,
             Uuid,
+            String,
+            bool,
         ),
     >(
         "SELECT d.file_name, d.content_sha256 AS file_hash, d.parse_status,
@@ -42,7 +72,7 @@ pub async fn run_convert(
                 COALESCE(v.asr_model_id, ''),
                 COALESCE(v.chunking_config, '{}'::jsonb),
                 d.process_overrides,
-                d.product_version_id
+                d.product_version_id, d.title, d.document_kind='url'
          FROM knowledge_documents d
          JOIN knowledge_product_versions v ON v.id = d.product_version_id
          WHERE d.id = $1",
@@ -60,6 +90,8 @@ pub async fn run_convert(
         chunking_cfg,
         overrides_raw,
         version_id,
+        title,
+        is_url_document,
     )) = row
     else {
         return Err("document missing".into());
@@ -113,6 +145,29 @@ pub async fn run_convert(
         attempt,
         "parse convert start"
     );
+    let mut opts = version_index_opts(pool, version_id).await;
+    apply_chunking_overrides(&mut opts, overrides.as_ref());
+    let cfg = crate::chunker::SplitterConfig {
+        chunk_size: opts.size,
+        chunk_overlap: opts.overlap,
+        strategy: opts.strategy.clone(),
+        separators: opts.separators.clone(),
+        token_limit: opts.token_limit,
+        languages: opts.languages.clone(),
+    };
+    let budget = cfg.character_budget();
+    let title = title.trim();
+    // The title is optional retrieval context. Always leave room for source text.
+    let title = if budget > 0 && title.chars().count() + 1 >= budget {
+        ""
+    } else {
+        title
+    };
+    let room = if budget > 0 && !title.is_empty() {
+        budget - title.chars().count() - 1
+    } else {
+        budget
+    };
     if !passages.is_empty() {
         let _ = crate::start_span(
             pool,
@@ -141,8 +196,23 @@ pub async fn run_convert(
             None,
         )
         .await;
-        let indexed =
-            persist_passage_index(pool, document_id, version_id, attempt, passages).await?;
+        let chunks = crate::chunker::split_passages(passages, version_id, document_id, room);
+        platform::write_blob_async(
+            &format!("{file_hash}.{document_id}.{attempt}.md"),
+            passages.join("\n\n").as_bytes(),
+        )
+        .await
+        .map_err(|e| format!("persist passage rendering: {e}"))?;
+        let indexed = stage_and_embed(
+            pool,
+            document_id,
+            attempt,
+            &chunks,
+            opts.vector,
+            opts.keyword,
+            title,
+        )
+        .await?;
         let _ = crate::finish_span(
             pool,
             document_id,
@@ -218,20 +288,10 @@ pub async fn run_convert(
             "{file_hash}.{document_id}.{attempt}.manifest.json"
         ))
         .map_err(|e| format!("read persisted parse manifest: {e}"))?;
-        let parsed: serde_json::Value =
-            serde_json::from_slice(&manifest).map_err(|e| e.to_string())?;
-        source_units =
-            serde_json::from_value(parsed["source_units"].clone()).map_err(|e| e.to_string())?;
-        source_contract =
-            serde_json::from_value(parsed["source_contract"].clone()).map_err(|e| e.to_string())?;
-        if let Some(contract) = &source_contract {
-            let persisted = docparser::ReadResult {
-                markdown: md.clone(),
-                structured_source_units: source_units.clone(),
-                ..Default::default()
-            };
-            contract.validate(&persisted).map_err(|e| e.0)?;
-        }
+        let parsed: ParseManifest = serde_json::from_slice(&manifest).map_err(|e| e.to_string())?;
+        parsed.verify(&md, &file_hash, !is_url_document)?;
+        source_units = parsed.source_units;
+        source_contract = parsed.source_contract;
         tracing::info!(
             document_id = %document_id,
             md_bytes = md.len(),
@@ -364,14 +424,41 @@ pub async fn run_convert(
             "parse convert done"
         );
         // D3: keep structured units before markdown is rewritten/consumed.
-        let (rewritten, contract) = persist_and_rewrite_images(&result).await?;
-        source_contract = contract;
-        source_units = std::mem::take(&mut result.structured_source_units);
+        let (rewritten, contract) = match persist_and_rewrite_images(&result).await {
+            Ok(output) => output,
+            Err(error) => {
+                return fail_stage_retryable(
+                    pool,
+                    document_id,
+                    attempt,
+                    crate::obs::SPAN_DOCREADER,
+                    &error,
+                )
+                .await;
+            }
+        };
+        if !is_url
+            && contract
+                .as_ref()
+                .is_some_and(|c| c.document_revision != file_hash)
+        {
+            return fail_stage_retryable(
+                pool,
+                document_id,
+                attempt,
+                crate::obs::SPAN_DOCREADER,
+                "source digest differs from original document",
+            )
+            .await;
+        }
+        let persisted = ParseManifest {
+            source_units: std::mem::take(&mut result.structured_source_units),
+            source_contract: contract,
+        };
+        let manifest = serde_json::to_vec(&persisted).map_err(|e| e.to_string())?;
+        source_units = persisted.source_units;
+        source_contract = persisted.source_contract;
         result.markdown = rewritten;
-        let manifest = serde_json::to_vec(
-            &serde_json::json!({"source_units":source_units,"source_contract":source_contract}),
-        )
-        .map_err(|e| e.to_string())?;
         platform::write_blob_async(
             &format!("{file_hash}.{document_id}.{attempt}.manifest.json"),
             &manifest,
@@ -406,13 +493,50 @@ pub async fn run_convert(
         }
         result.markdown
     };
-    let mut opts = version_index_opts(pool, version_id).await;
-    apply_chunking_overrides(&mut opts, overrides.as_ref());
+    if !manual
+        && markdown.trim().is_empty()
+        && source_contract.as_ref().is_none_or(|contract| {
+            contract.page_manifest.is_empty()
+                || contract
+                    .page_manifest
+                    .iter()
+                    .any(|page| page.classification != "blank")
+        })
+    {
+        return fail_stage_retryable(
+            pool,
+            document_id,
+            attempt,
+            crate::obs::SPAN_DOCREADER,
+            "parser returned no readable content or images",
+        )
+        .await;
+    }
+    let input_key = platform::sha256_hex(
+        &serde_json::to_vec(&(
+            "source-coordinates-v2",
+            platform::sha256_hex(markdown.as_bytes()),
+            &source_contract,
+            &cfg,
+            opts.parent_child,
+            opts.parent_size,
+            opts.child_size,
+            title,
+        ))
+        .map_err(|e| e.to_string())?,
+    );
     let prior_spans = document_stage_spans(pool, document_id, attempt).await;
     let existing_chunks = crate::load_document_chunks(pool, document_id)
         .await
         .unwrap_or_default();
     let chunks = if crate::obs::stage_satisfied(&prior_spans, crate::obs::SPAN_CHUNKING)
+        && prior_spans.iter().any(|span| {
+            span.name == crate::obs::SPAN_CHUNKING
+                && span
+                    .output
+                    .as_ref()
+                    .is_some_and(|out| out["input_sha256"].as_str() == Some(input_key.as_str()))
+        })
         && !existing_chunks.is_empty()
     {
         tracing::info!(
@@ -431,21 +555,14 @@ pub async fn run_convert(
             None,
         )
         .await;
-        let mut split = crate::chunker::split_from_config(
+        let mut split = crate::chunker::split_for_index(
             &markdown,
             version_id,
             document_id,
-            crate::chunker::SplitterConfig {
-                chunk_size: opts.size,
-                chunk_overlap: opts.overlap,
-                strategy: opts.strategy.clone(),
-                separators: opts.separators.clone(),
-                token_limit: opts.token_limit,
-                languages: opts.languages.clone(),
-            },
-            opts.parent_child,
-            opts.parent_size,
-            opts.child_size,
+            cfg,
+            opts.parent_child
+                .then_some((opts.parent_size, opts.child_size)),
+            room,
         );
         // D3: attach structured source locators (page/bbox/table grid) to chunks.
         crate::chunker::annotate_source_locators(
@@ -464,7 +581,7 @@ pub async fn run_convert(
             attempt,
             crate::obs::SPAN_CHUNKING,
             crate::obs::STATUS_DONE,
-            Some(serde_json::json!({"chunks": kept.len()})),
+            Some(serde_json::json!({"chunks": kept.len(),"input_sha256": input_key})),
         )
         .await;
         tracing::info!(
@@ -490,6 +607,7 @@ pub async fn run_convert(
         &chunks,
         opts.vector,
         opts.keyword,
+        title,
     )
     .await
     {
@@ -547,57 +665,6 @@ pub async fn run_convert(
         }
     }
     Ok(())
-}
-
-async fn persist_passage_index(
-    pool: &PgPool,
-    document_id: Uuid,
-    version_id: Uuid,
-    attempt: i32,
-    passages: &[String],
-) -> Result<PersistIndexResult, String> {
-    let file_hash: String = sqlx::query_scalar(
-        "SELECT COALESCE(content_sha256,'') FROM knowledge_documents WHERE id = $1",
-    )
-    .bind(document_id)
-    .fetch_one(pool)
-    .await
-    .unwrap_or_default();
-    if !file_hash.is_empty() {
-        let joined = passages.join("\n\n");
-        let _ = platform::write_blob_async(
-            format!("{file_hash}.{document_id}.{attempt}.md").as_str(),
-            joined.as_bytes(),
-        )
-        .await;
-    }
-    let chunks: Vec<crate::Chunk> = passages
-        .iter()
-        .map(|text| crate::Chunk {
-            id: Uuid::new_v4(),
-            document_id,
-            product_version_id: version_id,
-            chunk_type: "text".into(),
-            content: text.clone(),
-            context_header: String::new(),
-            start_at: 0,
-            end_at: text.chars().count() as i32,
-            parent_chunk_id: None,
-            generated_questions: Vec::new(),
-            source_locator: None,
-        })
-        .collect();
-    let opts = version_index_opts(pool, version_id).await;
-    persist_indexed_chunks(
-        pool,
-        document_id,
-        version_id,
-        attempt,
-        &chunks,
-        opts.vector,
-        opts.keyword,
-    )
-    .await
 }
 
 pub enum PersistIndexResult {
@@ -680,7 +747,10 @@ pub async fn after_index_fanout(
             document_id,
             version_id,
             attempt,
-            &crate::workflow::Work::Postprocess { clone_keep: false },
+            &crate::workflow::Work::Postprocess {
+                clone_keep: false,
+                render_source: None,
+            },
         )
         .await
         .map_err(|e| e.to_string())?;
@@ -833,6 +903,32 @@ pub async fn persist_indexed_chunks(
     vector_on: bool,
     keyword_on: bool,
 ) -> Result<PersistIndexResult, String> {
+    let title: String = sqlx::query_scalar("SELECT title FROM knowledge_documents WHERE id=$1")
+        .bind(document_id)
+        .fetch_one(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    stage_and_embed(
+        pool,
+        document_id,
+        attempt,
+        chunks,
+        vector_on,
+        keyword_on,
+        &title,
+    )
+    .await
+}
+
+async fn stage_and_embed(
+    pool: &PgPool,
+    document_id: Uuid,
+    attempt: i32,
+    chunks: &[crate::Chunk],
+    vector_on: bool,
+    keyword_on: bool,
+    title: &str,
+) -> Result<PersistIndexResult, String> {
     if crate::document_parse_status(pool, document_id)
         .await
         .map_err(|error| error.to_string())?
@@ -844,7 +940,16 @@ pub async fn persist_indexed_chunks(
     if !crate::workflow::stage_index(pool, document_id, attempt, &kept, &[], true).await? {
         return Ok(PersistIndexResult::Aborted);
     }
-    persist_document_embeddings(pool, document_id, attempt, &kept, vector_on, keyword_on).await
+    persist_document_embeddings(
+        pool,
+        document_id,
+        attempt,
+        &kept,
+        vector_on,
+        keyword_on,
+        title,
+    )
+    .await
 }
 
 async fn persist_document_embeddings(
@@ -854,6 +959,7 @@ async fn persist_document_embeddings(
     chunks: &[crate::Chunk],
     vector_on: bool,
     keyword_on: bool,
+    title: &str,
 ) -> Result<PersistIndexResult, String> {
     if crate::document_parse_status(pool, document_id)
         .await
@@ -862,11 +968,6 @@ async fn persist_document_embeddings(
     {
         return Ok(PersistIndexResult::Aborted);
     }
-    let title: String = sqlx::query_scalar("SELECT title FROM knowledge_documents WHERE id = $1")
-        .bind(document_id)
-        .fetch_one(pool)
-        .await
-        .unwrap_or_default();
     if vector_on {
         let version_id: Uuid =
             sqlx::query_scalar("SELECT product_version_id FROM knowledge_documents WHERE id = $1")
@@ -876,7 +977,7 @@ async fn persist_document_embeddings(
                 .map_err(|e| e.to_string())?;
         crate::freeze_version_embedding_model(pool, version_id).await?;
     }
-    let embeddings = crate::index::index_chunks(chunks, &title, vector_on, keyword_on)?;
+    let embeddings = crate::index::index_chunks(chunks, title, vector_on, keyword_on)?;
     if crate::document_parse_status(pool, document_id)
         .await
         .map_err(|error| error.to_string())?

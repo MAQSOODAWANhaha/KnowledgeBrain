@@ -107,7 +107,9 @@ async fn persisted_job_reads_only_its_owners_selected_live_versions_and_document
         .execute(&pool)
         .await
         .unwrap();
-    let hash = "a".repeat(64);
+    let bytes = b"original PDF";
+    let hash = platform::sha256_hex(bytes);
+    platform::write_blob_async(&hash, bytes).await.unwrap();
     let object = format!("objects/{hash}");
     sqlx::query("INSERT INTO platform_objects(object_ref,content_sha256,media_type,byte_length,state) VALUES($1,$2,'application/pdf',12,'available')")
         .bind(&object).bind(&hash).execute(&pool).await.unwrap();
@@ -182,6 +184,84 @@ async fn persisted_job_reads_only_its_owners_selected_live_versions_and_document
             .unwrap();
     assert_eq!(value["product_version_id"], version.to_string());
     assert_eq!(value["object_ref"], object);
+    let frozen = || SelectedOriginal {
+        product_id: product,
+        version_id: version,
+        document_id: document,
+        source_sha256: hash.clone(),
+    };
+    assert_eq!(
+        read_selected_original(&pool, "job", owner, frozen())
+            .await
+            .unwrap(),
+        bytes
+    );
+    assert!(
+        read_selected_original(&pool, "job", other, frozen())
+            .await
+            .is_err()
+    );
+    assert!(
+        read_selected_original(
+            &pool,
+            "job",
+            owner,
+            SelectedOriginal {
+                source_sha256: "e".repeat(64),
+                ..frozen()
+            }
+        )
+        .await
+        .is_err()
+    );
+    // This keyword-only fixture must recall a single occurrence in a parameter row.
+    sqlx::query("UPDATE knowledge_workspaces SET retrieval_config=$2 WHERE id=$1")
+        .bind(workspace)
+        .bind(json!({"keyword_threshold":0.05}))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let row = json!({"unit_id":"page:1:table:0","row_ordinal":1,"physical":{"locator_kind":"page_table","page_ordinal":1,"table_ordinal":0},
+        "markdown_sha256":"c".repeat(64),"start_byte":12,"end_byte":31});
+    let chunk = knowledge::Chunk {
+        id: Uuid::new_v4(),
+        document_id: document,
+        product_version_id: version,
+        chunk_type: "text".into(),
+        content: "| Noise | 55 | dB |".into(),
+        context_header: String::new(),
+        start_at: 12,
+        end_at: 31,
+        parent_chunk_id: None,
+        generated_questions: vec![],
+        source_locator: Some(json!([{"unit_id":"page:1:table:0","evidence_locations":[row]}])),
+    };
+    let embeddings =
+        knowledge::index::index_chunks(std::slice::from_ref(&chunk), "", false, true).unwrap();
+    knowledge::append_document_chunks(&pool, &[chunk], &embeddings)
+        .await
+        .unwrap();
+    let result = run_command(
+        &pool,
+        "job",
+        Command::Search {
+            product_id: product,
+            version_id: version,
+            query: "Noise".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let search: Value =
+        serde_json::from_slice(&to_bytes(result.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    assert_eq!(
+        search["hits"][0]["evidence"]["locations"],
+        json!([row]),
+        "{search}"
+    );
+    assert_eq!(search["hits"][0]["evidence"]["generation"], 1);
+    assert_eq!(search["hits"][0]["evidence"]["source_sha256"], hash);
+    assert_eq!(search["hits"][0]["evidence"]["usable"], true);
     for command in [
         Command::Document {
             product_id: foreign_product,
@@ -232,6 +312,11 @@ async fn persisted_job_reads_only_its_owners_selected_live_versions_and_document
             .unwrap_err()
             .0,
         StatusCode::NOT_FOUND
+    );
+    assert!(
+        read_selected_original(&pool, "job", owner, frozen())
+            .await
+            .is_err()
     );
     sqlx::query("UPDATE knowledge_product_versions SET status='active' WHERE id=$1")
         .bind(version)

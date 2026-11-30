@@ -2021,18 +2021,24 @@ async fn document_content(
         .map_err(pg_err)?
         .ok_or_else(|| not_found("document"))?;
     require_ws(ws, &actor).await?;
-    let mut chunks = knowledge::load_document_chunks(&pool, id)
-        .await
-        .map_err(pg_err)?;
-    chunks.sort_by_key(|c| (c.start_at, c.id));
-    // E1: Document.markdown removed (was write-never); converted markdown
-    // always comes from the {file_hash}.md blob.
+    let mut chunks = Vec::new();
     let mut markdown = String::new();
-    if markdown.is_empty()
-        && !meta.file_hash.is_empty()
-        && let Ok(bytes) = platform::read_blob(&format!("{}.md", meta.file_hash))
-    {
-        markdown = String::from_utf8_lossy(&bytes).into_owned();
+    let mut content_issue = None;
+    if let Some(generation) = meta.published_generation {
+        chunks = knowledge::document_chunks_at(&pool, id, Some(generation))
+            .await
+            .map_err(pg_err)?;
+        let key = format!("{}.{id}.{generation}.md", meta.file_hash);
+        match tokio::task::spawn_blocking(move || platform::read_blob(&key))
+            .await
+            .map_err(pg_err)?
+        {
+            Ok(bytes) => markdown = String::from_utf8(bytes).map_err(pg_err)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                content_issue = Some("published_markdown_unavailable");
+            }
+            Err(error) => return Err(pg_err(error)),
+        }
     }
     Ok(Json(json!({
         "id": meta.id,
@@ -2044,7 +2050,8 @@ async fn document_content(
         "index_ready": meta.index_ready,
         "error_message": meta.error_message,
         "description": meta.description,
-        "markdown": markdown,
+        "attempt": meta.attempt, "published_generation": meta.published_generation,
+        "content_issue":content_issue, "markdown": markdown,
         "chunks": chunks.iter().map(|c| json!({
             "id": c.id,
             "chunk_type": c.chunk_type,

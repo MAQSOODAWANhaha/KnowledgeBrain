@@ -60,6 +60,23 @@ async fn seed(pool: &PgPool) -> (Uuid, Uuid, Uuid, Uuid) {
     )
 }
 
+async fn publish_rendering(pool: &PgPool, document: Uuid, generation: i32, text: &str) {
+    let digest = platform::sha256_hex(document.as_bytes());
+    let prefix = format!("{digest}.{document}.{generation}");
+    platform::write_blob_async(&format!("{prefix}.md"), text.as_bytes())
+        .await
+        .unwrap();
+    platform::write_blob_async(
+        &format!("{prefix}.manifest.json"),
+        br#"{"source_units":[],"source_contract":null}"#,
+    )
+    .await
+    .unwrap();
+    workflow::publish_empty(pool, document, generation)
+        .await
+        .unwrap();
+}
+
 fn chunk(did: Uuid, vid: Uuid, content: &str) -> Chunk {
     Chunk {
         id: Uuid::new_v4(),
@@ -89,7 +106,7 @@ async fn keep_copies_only_active_generation_and_rebuilds_wiki() {
         .bind(source_version).bind(source).bind(old.id).execute(&pool).await.unwrap();
     sqlx::query("INSERT INTO knowledge_graph_relations(product_version_id,document_id,source_node_name,target_node_name,relation_type,generation) VALUES($1,$2,'current','current','old',1)")
         .bind(source_version).bind(source).execute(&pool).await.unwrap();
-    workflow::publish_empty(&pool, source, 1).await.unwrap();
+    publish_rendering(&pool, source, 1, "retained old text").await;
     workflow::retry_document(&pool, source).await.unwrap();
     knowledge::set_parse_status(&pool, source, knowledge::ParseStatus::Processing, "")
         .await
@@ -105,7 +122,7 @@ async fn keep_copies_only_active_generation_and_rebuilds_wiki() {
         .bind(source_version).bind(source).bind(current.id).execute(&pool).await.unwrap();
     sqlx::query("INSERT INTO knowledge_graph_relations(product_version_id,document_id,source_node_name,target_node_name,relation_type,generation) VALUES($1,$2,'current','current','current',2)")
         .bind(source_version).bind(source).execute(&pool).await.unwrap();
-    workflow::publish_empty(&pool, source, 2).await.unwrap();
+    publish_rendering(&pool, source, 2, "current text").await;
     sqlx::query("INSERT INTO knowledge_wiki_pages(id,product_version_id,slug,title,status,content,source_refs) VALUES($1,$2,'source-wiki','Source wiki','published','old source-set wiki',$3)")
         .bind(Uuid::new_v4()).bind(source_version).bind(serde_json::json!([source])).execute(&pool).await.unwrap();
 
@@ -217,6 +234,7 @@ async fn failed_follow_up_insert_rolls_back_clone_index_and_object_owner() {
     )
     .await
     .unwrap();
+    publish_rendering(&pool, source, 1, "source text").await;
     let suffix = Uuid::new_v4().simple().to_string();
     let trigger = format!("clone_reject_{suffix}");
     // SQL identifiers and literals below contain only generated UUIDs and integers.
@@ -274,6 +292,7 @@ async fn target_and_convert_cannot_be_observed_before_clone_initialization_commi
     )
     .await
     .unwrap();
+    publish_rendering(&pool, source, 1, "source text").await;
     let lock_key = (Uuid::new_v4().as_u128() & i32::MAX as u128) as i64;
     let suffix = Uuid::new_v4().simple().to_string();
     let trigger = format!("clone_pause_{suffix}");
@@ -392,6 +411,7 @@ async fn keep_copies_ocr_artifact_mapping_and_object_ownership() {
     ).bind(original.id).bind(source_version).bind(source).bind(artifact)
         .bind(&object_ref).bind(&digest).execute(&pool).await.unwrap();
 
+    publish_rendering(&pool, source, 1, "image evidence").await;
     let worker_pool = sqlx::postgres::PgPoolOptions::new()
         .max_connections(1)
         .connect_with(pool.connect_options().as_ref().clone())

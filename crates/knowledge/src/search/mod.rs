@@ -168,6 +168,16 @@ fn current_scope() -> String {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchEvidence {
+    pub generation: i32,
+    pub source_sha256: String,
+    pub usable: bool,
+    pub locations: Vec<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quote_start_byte: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Hit {
     pub id: Uuid,
     pub content: String,
@@ -187,6 +197,8 @@ pub struct Hit {
     pub end_at: i32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_object_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<SearchEvidence>,
 }
 
 pub fn image_key_for_hit(
@@ -492,6 +504,7 @@ fn hits_from_pg_rows(rows: Vec<crate::PgSearchHit>, vth: f64, kth: f64) -> Vec<H
             tag_slugs: row.tag_slugs,
             start_at: row.start_at,
             end_at: row.end_at,
+            evidence: Some(row.evidence),
             image_object_ref: image_key_for_hit(
                 &row.chunk_type,
                 &row.context_header,
@@ -541,6 +554,7 @@ async fn graph_hits_for_version(
             start_at: row.start_at,
             end_at: row.end_at,
             image_object_ref: None,
+            evidence: None,
         });
     }
     Ok(hits)
@@ -1137,6 +1151,7 @@ mod tests {
             start_at: 0,
             end_at: 0,
             image_object_ref: None,
+            evidence: None,
         };
         let a = Uuid::new_v4();
         let b = Uuid::new_v4();
@@ -1171,6 +1186,7 @@ mod tests {
             start_at: 0,
             end_at: 0,
             image_object_ref: None,
+            evidence: None,
         };
         let fused = fuse_by_chunk_id(vec![mk(0.2, "graph"), mk(0.8, "vector")]);
         assert_eq!(fused.len(), 1);

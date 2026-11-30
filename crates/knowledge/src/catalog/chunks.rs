@@ -43,6 +43,8 @@ pub(crate) struct PreparedImage {
     byte_length: i64,
     width: i32,
     height: i32,
+    page_ordinal: Option<i32>,
+    bounding_region: Option<serde_json::Value>,
     source_key: String,
     payload: Vec<u8>,
 }
@@ -125,10 +127,23 @@ pub(crate) async fn prepare_image_artifacts(
         id_bytes[6] = (id_bytes[6] & 0x0f) | 0x50;
         id_bytes[8] = (id_bytes[8] & 0x3f) | 0x80;
         let id = Uuid::from_bytes(id_bytes);
+        let mut locations = crate::chunker::evidence_locations(chunk.source_locator.as_ref())
+            .filter(|location| {
+                location["image_object_ref"].as_str() == Some(chunk.context_header.as_str())
+            });
+        let physical = locations
+            .next()
+            .filter(|_| locations.next().is_none())
+            .map(|point| &point["physical"]);
+        let page_ordinal = physical
+            .and_then(|p| p["page_ordinal"].as_i64())
+            .and_then(|p| i32::try_from(p).ok());
+        let bounding_region = physical.filter(|p|["left","top","right","bottom"].iter().all(|key| p[*key].is_number()))
+            .map(|p|serde_json::json!({"left":p["left"],"top":p["top"],"right":p["right"],"bottom":p["bottom"]}));
         let payload=serde_json::to_vec(&serde_json::json!({"schema_version":1,"image_artifact_revision_id":id,
             "product_version_id":chunk.product_version_id,"document_id":chunk.document_id,"revision":1,
             "object_ref":chunk.context_header,"sha256":sha256,"media_type":media_type,"width":width,"height":height,
-            "page_ordinal":null,"bounding_region":null,"source_image_key":chunk.context_header}))
+            "page_ordinal":page_ordinal,"bounding_region":bounding_region,"source_image_key":chunk.context_header}))
             .map_err(|error|sqlx::Error::Protocol(error.to_string()))?;
         prepared.push(PreparedImage {
             chunk_id: chunk.id,
@@ -141,6 +156,8 @@ pub(crate) async fn prepare_image_artifacts(
             byte_length,
             width,
             height,
+            page_ordinal,
+            bounding_region,
             source_key: chunk.context_header.clone(),
             payload,
         });
@@ -173,17 +190,17 @@ async fn register_image_artifacts_tx(
         let artifact_sha = hex::encode(Sha256::digest(&media.payload));
         sqlx::query("INSERT INTO knowledge_image_artifact_revisions(id,product_version_id,document_id,revision,
             object_ref,content_sha256,media_type,width,height,page_ordinal,bounding_region,source_image_key,canonical_payload,artifact_sha256)
-          VALUES($1,$2,$3,1,$4,$5,$6,$7,$8,NULL,NULL,$9,$10,$11) ON CONFLICT(id) DO NOTHING")
+          VALUES($1,$2,$3,1,$4,$5,$6,$7,$8,$12,$13,$9,$10,$11) ON CONFLICT(id) DO NOTHING")
             .bind(media.id).bind(media.product_version_id).bind(media.document_id).bind(&media.object_ref)
             .bind(&media.sha256).bind(&media.media_type).bind(media.width).bind(media.height).bind(&media.source_key)
-            .bind(&media.payload).bind(&artifact_sha).execute(&mut **tx).await?;
+            .bind(&media.payload).bind(&artifact_sha).bind(media.page_ordinal).bind(&media.bounding_region).execute(&mut **tx).await?;
         let artifact_matches:bool=sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM knowledge_image_artifact_revisions
             WHERE id=$1 AND product_version_id=$2 AND document_id=$3 AND revision=1 AND object_ref=$4
               AND content_sha256=$5 AND media_type=$6 AND width=$7 AND height=$8 AND source_image_key=$9
-              AND canonical_payload=$10 AND artifact_sha256=$11)")
+              AND canonical_payload=$10 AND artifact_sha256=$11 AND page_ordinal IS NOT DISTINCT FROM $12 AND bounding_region IS NOT DISTINCT FROM $13)")
             .bind(media.id).bind(media.product_version_id).bind(media.document_id).bind(&media.object_ref)
             .bind(&media.sha256).bind(&media.media_type).bind(media.width).bind(media.height).bind(&media.source_key)
-            .bind(&media.payload).bind(&artifact_sha).fetch_one(&mut **tx).await?;
+            .bind(&media.payload).bind(&artifact_sha).bind(media.page_ordinal).bind(&media.bounding_region).fetch_one(&mut **tx).await?;
         if !artifact_matches {
             return Err(sqlx::Error::Protocol(
                 "image artifact idempotency conflict".into(),
@@ -441,14 +458,24 @@ pub async fn load_document_chunks(
     pool: &PgPool,
     document_id: Uuid,
 ) -> Result<Vec<crate::Chunk>, sqlx::Error> {
+    document_chunks_at(pool, document_id, None).await
+}
+
+/// A pinned published generation for readers; workers can request their active attempt.
+pub async fn document_chunks_at(
+    pool: &PgPool,
+    document_id: Uuid,
+    generation: Option<i32>,
+) -> Result<Vec<crate::Chunk>, sqlx::Error> {
     let rows = sqlx::query(
         "SELECT id, document_id, product_version_id, chunk_type, content,
                 context_header, start_offset AS start_at, end_offset AS end_at, parent_chunk_id, generated_questions,
                 source_locator
-         FROM knowledge_chunks WHERE document_id = $1 AND generation = (SELECT attempt FROM knowledge_documents WHERE id=$1)
+         FROM knowledge_chunks WHERE document_id=$1 AND generation=COALESCE($2,(SELECT attempt FROM knowledge_documents WHERE id=$1))
          ORDER BY start_offset, id",
     )
     .bind(document_id)
+    .bind(generation)
     .fetch_all(pool)
     .await?;
     let mut out = Vec::with_capacity(rows.len());

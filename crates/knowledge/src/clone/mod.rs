@@ -61,7 +61,10 @@ pub async fn run_clone(
         "SELECT id, title, file_name, byte_length AS file_size, content_sha256 AS file_hash, object_ref,
                 COALESCE(document_kind, 'file') AS doc_type, source_passages,
                 COALESCE(description, '') AS description,
-                COALESCE(summary_status, 'none') AS summary_status
+                COALESCE(summary_status, 'none') AS summary_status, process_overrides,
+                CASE WHEN index_ready OR active_generation>1 OR EXISTS
+                    (SELECT 1 FROM knowledge_job_receipts r WHERE r.document_id=knowledge_documents.id
+                     AND r.attempt=active_generation AND r.job_key='published') THEN active_generation END AS published_generation
          FROM knowledge_documents WHERE product_version_id = $1 AND deleted_at IS NULL
            AND parse_status NOT IN ('cancelled','deleting','deleted')
          ORDER BY id FOR SHARE",
@@ -95,7 +98,16 @@ pub async fn run_clone(
             continue;
         };
         let nid = Uuid::new_v4();
-        let copy_keep = d.op == "keep" && keep_copy;
+        let source_generation = src
+            .try_get::<Option<i32>, _>("published_generation")
+            .map_err(|e| e.to_string())?;
+        let render_source = source_generation
+            .filter(|_| d.op == "keep" && keep_copy)
+            .map(|generation| RenderSource {
+                document_id: sid,
+                generation,
+            });
+        let copy_keep = render_source.is_some();
         // Keep copies start processing, bypassing the automatic Convert
         // obligation. Reparses start pending with their final source metadata
         // so the trigger captures the correct manual passages at insertion.
@@ -103,8 +115,8 @@ pub async fn run_clone(
             "INSERT INTO knowledge_documents (
                 id, product_version_id, title, parse_status, enable_status,
                 file_name, byte_length, content_sha256, object_ref, document_kind, source_passages,
-                description, summary_status
-             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)",
+                description, summary_status, process_overrides
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)",
         )
         .bind(nid)
         .bind(target_version_id)
@@ -127,6 +139,11 @@ pub async fn run_clone(
                 .map_err(|error| error.to_string())?
         } else {
             crate::SummaryStatus::None
+        })
+        .bind(if d.op == "keep" {
+            src.get::<Option<serde_json::Value>, _>("process_overrides")
+        } else {
+            None
         })
         .execute(&mut *tx)
         .await
@@ -160,7 +177,10 @@ pub async fn run_clone(
                 nid,
                 target_version_id,
                 1,
-                &crate::workflow::Work::Postprocess { clone_keep: true },
+                &crate::workflow::Work::Postprocess {
+                    clone_keep: true,
+                    render_source,
+                },
             )
             .await
             .map_err(|e| e.to_string())?;
@@ -234,6 +254,73 @@ pub async fn run_clone(
     Ok(follow)
 }
 
+/// Durable input to the clone's postprocess job, fixed in the index-copy transaction.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RenderSource {
+    pub document_id: Uuid,
+    pub generation: i32,
+}
+
+pub(crate) async fn materialize_rendering(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    document_id: Uuid,
+    attempt: i32,
+) -> Result<bool, String> {
+    let pinned: Option<(sqlx::types::Json<RenderSource>,String,String)> = sqlx::query_as(
+        "SELECT o.payload->'render_source', d.content_sha256, d.document_kind
+         FROM knowledge_job_outbox o JOIN knowledge_documents d ON d.id=o.document_id
+         WHERE o.document_id=$1 AND o.attempt=$2 AND o.job_key='postprocess' AND o.payload ? 'render_source'")
+        .bind(document_id).bind(attempt).fetch_optional(&mut **tx).await.map_err(|e|e.to_string())?;
+    let Some((source, digest, kind)) = pinned else {
+        return Ok(true);
+    };
+    tokio::task::spawn_blocking(move || {
+        copy_rendering(&digest, source.0, document_id, attempt, &kind)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Read both inputs before writing either target. A legacy missing rendering
+/// schedules conversion from the registered original instead of a partial copy.
+fn copy_rendering(
+    digest: &str,
+    source: RenderSource,
+    target: Uuid,
+    attempt: i32,
+    kind: &str,
+) -> Result<bool, String> {
+    let source = format!("{digest}.{}.{}", source.document_id, source.generation);
+    let target = format!("{digest}.{target}.{attempt}");
+    let manual = matches!(kind, "manual" | "passage");
+    let md = match platform::read_blob(&format!("{source}.md")) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.to_string()),
+    };
+    let manifest = match platform::read_blob(&format!("{source}.manifest.json")) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && manual => None,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.to_string()),
+    };
+    if let Some(bytes) = manifest {
+        let Ok(manifest) = serde_json::from_slice::<crate::ingest::ParseManifest>(&bytes) else {
+            return Ok(false);
+        };
+        let Ok(text) = std::str::from_utf8(&md) else {
+            return Ok(false);
+        };
+        if manifest.verify(text, digest, kind != "url").is_err() {
+            return Ok(false);
+        }
+        platform::write_blob(&format!("{target}.manifest.json"), &bytes)
+            .map_err(|e| e.to_string())?;
+    }
+    platform::write_blob(&format!("{target}.md"), &md).map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -301,8 +388,8 @@ mod tests {
             .unwrap();
         let follow = run_clone(&pool, src_ver, dst, &[], false).await.unwrap();
         assert_eq!(follow.len(), 1);
-        assert_eq!(follow[0].task_type, platform::TYPE_POST_PROCESS);
-        assert!(follow[0].clone_keep);
+        assert_eq!(follow[0].task_type, platform::TYPE_DOCUMENT_PROCESS);
+        assert!(!follow[0].clone_keep);
         assert_eq!(follow[0].product_version_id, dst);
         let src_count: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM knowledge_documents WHERE product_version_id = $1",
@@ -412,6 +499,21 @@ mod tests {
             tsv: String::new(),
         };
         crate::replace_document_chunks(&pool, src_doc, &[ch], &[emb])
+            .await
+            .unwrap();
+        platform::write_blob_async(&format!("{digest}.{src_doc}.1.md"), b"throughput 99")
+            .await
+            .unwrap();
+        platform::write_blob_async(
+            &format!("{digest}.{src_doc}.1.manifest.json"),
+            br#"{"source_units":[],"source_contract":null}"#,
+        )
+        .await
+        .unwrap();
+        crate::set_parse_status(&pool, src_doc, crate::ParseStatus::Processing, "")
+            .await
+            .unwrap();
+        crate::workflow::publish_empty(&pool, src_doc, 1)
             .await
             .unwrap();
         let dst = Uuid::new_v4();

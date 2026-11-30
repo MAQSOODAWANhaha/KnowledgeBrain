@@ -339,6 +339,22 @@ pub fn process_image_on_job(
     }
     let version = job.version.clone();
     let parent = parent_text_chunk_job(job, image_key);
+    let mut locations: Vec<_> = job
+        .chunks
+        .values()
+        .filter(|c| c.chunk_type == "text")
+        .flat_map(|c| crate::chunker::evidence_locations(c.source_locator.as_ref()))
+        .filter(|location| location["image_object_ref"].as_str() == Some(image_key))
+        .cloned()
+        .collect();
+    // A table-sized window may intersect the same image occurrence as its neighbor.
+    locations.sort_by_key(|loc| {
+        (
+            loc["physical"]["page_ordinal"].as_u64(),
+            loc["start_byte"].as_u64(),
+        )
+    });
+    locations.dedup_by(|a, b| a["unit_id"] == b["unit_id"] && a["start_byte"] == b["start_byte"]);
     let language = language_for_job(job);
     let base = vlm_base_url();
     let mut parts = Vec::new();
@@ -413,7 +429,7 @@ pub fn process_image_on_job(
             end_at: content.chars().count() as i32,
             parent_chunk_id: parent,
             generated_questions: Vec::new(),
-            source_locator: (ctype == "image_ocr" || ctype == "image_ocr_partial").then(|| serde_json::json!({"ocr_provenance":ocr_provenance,"completeness":if ctype=="image_ocr" {"complete"} else {"partial"}})),
+            source_locator: (ctype == "image_ocr" || ctype == "image_ocr_partial").then(|| serde_json::json!({"evidence_locations":locations,"ocr_provenance":ocr_provenance,"completeness":if ctype=="image_ocr" {"complete"} else {"partial"}})),
         };
         if ctype != "image_ocr_partial" {
             crate::index::index_one_in(
@@ -1194,6 +1210,60 @@ mod tests {
         assert_eq!(out, QuestionOutcome::Superseded);
         assert_eq!(job.document.pending_subtasks_count, 1);
         assert!(job.chunks[&cid].generated_questions.is_empty());
+    }
+
+    #[test]
+    fn cached_ocr_keeps_distinct_physical_occurrences_across_overlapping_chunks() {
+        let mut version = ProductVersion::new(Uuid::new_v4(), "v1".into());
+        version.vector_enabled = false;
+        let doc = Document::new(
+            version.id,
+            "Scans".into(),
+            "sample.pdf".into(),
+            1,
+            "h".into(),
+            "k".into(),
+        );
+        let mut job = DocJob::for_test(doc, version);
+        let key = "objects/scan";
+        let chunk = Chunk {
+            id: Uuid::new_v4(),
+            document_id: job.document.id,
+            product_version_id: job.version.id,
+            chunk_type: "image_ocr".into(),
+            content: "sample certificate".into(),
+            context_header: key.into(),
+            start_at: 0,
+            end_at: 18,
+            parent_chunk_id: None,
+            generated_questions: Vec::new(),
+            source_locator: None,
+        };
+        job.chunks.insert(chunk.id, chunk.clone());
+        for (page, image) in [(2, key), (0, key), (2, key), (1, "objects/other")] {
+            let location = serde_json::json!({
+                "unit_id":format!("page:{page}:image:0"), "image_object_ref":image,
+                "start_byte":page * 100, "physical":{"page_ordinal":page},
+            });
+            let text = Chunk {
+                id: Uuid::new_v4(),
+                chunk_type: "text".into(),
+                context_header: String::new(),
+                source_locator: Some(serde_json::json!([{"evidence_locations":[location]}])),
+                ..chunk.clone()
+            };
+            job.chunks.insert(text.id, text);
+        }
+        process_image_on_job(&mut job, key, "scanned_pdf", true, false).unwrap();
+        let ocr = job
+            .chunks
+            .values()
+            .find(|c| c.chunk_type == "image_ocr")
+            .unwrap();
+        let pages: Vec<_> = crate::chunker::evidence_locations(ocr.source_locator.as_ref())
+            .map(|loc| loc["physical"]["page_ordinal"].as_u64().unwrap())
+            .collect();
+        assert_eq!(pages, [0, 2]);
     }
 
     #[test]

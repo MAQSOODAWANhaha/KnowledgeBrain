@@ -170,9 +170,18 @@ async fn stale_span_updates_are_ignored_and_single_connection_open_does_not_dead
 async fn queue_failure_keeps_obligation_and_duplicate_summary_has_one_commit() {
     let pool = pool().await;
     let (_, vid, did) = seed(&pool).await;
-    workflow::put(&pool, did, vid, 1, Work::Postprocess { clone_keep: false })
-        .await
-        .unwrap();
+    workflow::put(
+        &pool,
+        did,
+        vid,
+        1,
+        Work::Postprocess {
+            clone_keep: false,
+            render_source: None,
+        },
+    )
+    .await
+    .unwrap();
     workflow::begin_postprocess(&pool, did, vid, 1, &[Work::Summary])
         .await
         .unwrap();

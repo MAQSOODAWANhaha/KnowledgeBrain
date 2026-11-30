@@ -8,6 +8,7 @@ mod grpc;
 mod http_engine;
 mod images;
 mod output_inventory;
+mod paddle;
 mod simple;
 mod source_contract;
 mod table_grid;
@@ -46,7 +47,7 @@ pub mod proto {
 }
 
 pub use source_contract::{
-    GlyphNormalization, RenderedSpan, SourceCompleteness, SourceContract, SourcePage,
-    SourceUnitIdentity, TableHeaderCell, parse_source_contract, physical_page, table_grid_digest,
-    validate_glyph_normalizations,
+    GlyphNormalization, PageRegion, RenderedSpan, SourceCompleteness, SourceContract, SourcePage,
+    SourceUnitIdentity, TableContinuation, TableHeaderCell, parse_source_contract, physical_page,
+    table_grid_digest, validate_glyph_normalizations,
 };

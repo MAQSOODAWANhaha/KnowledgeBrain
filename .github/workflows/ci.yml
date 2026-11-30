@@ -109,7 +109,9 @@ jobs:
           export KNOWLEDGEBRAIN_TEST_ADMIN_DATABASE_URL="postgres://${CI_SCHEMA_POSTGRES_USER}:${CI_SCHEMA_POSTGRES_PASSWORD}@${CI_POSTGRES_HOST}:${CI_POSTGRES_PORT}/${CI_APP_POSTGRES_DB}"
           # Queue failure is deliberate: durable database obligations must survive it.
           export REDIS_URL="redis://127.0.0.1:1/"
-          for test_name in $CI_KNOWLEDGE_WORKFLOW_TESTS; do
+          export OBJECT_DIR="$RUNNER_TEMP/knowledge-workflow-objects"
+          mkdir -p "$OBJECT_DIR"
+          for test_name in $CI_KNOWLEDGE_WORKFLOW_TESTS paddle_publication; do
             log="$RUNNER_TEMP/${test_name}.log"
             bash scripts/ci_run_packaged_test.sh "$test_name" "$log" -- --ignored --test-threads=1 --nocapture
           done

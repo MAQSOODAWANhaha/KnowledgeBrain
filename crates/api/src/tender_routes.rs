@@ -703,7 +703,12 @@ async fn workbench(
         && let Some(materials) = object.get_mut("materials").and_then(Value::as_array_mut)
     {
         for material in materials {
-            if material.get("original_ref").is_some_and(Value::is_object)
+            let locator = &material["locator"];
+            let selected = locator["kind"] == "search_excerpt"
+                && locator["source_sha256"].is_string()
+                && locator["source_document_id"].is_string()
+                && locator["source_document_id"] == locator["document_id"];
+            if (material.get("original_ref").is_some_and(Value::is_object) || selected)
                 && let Some(material_id) = material.get("material_id").and_then(Value::as_str)
             {
                 material["original_url"] =
@@ -1030,7 +1035,7 @@ async fn material_original(
     headers: HeaderMap,
     Path((project, execution, material)): Path<(Uuid, String, String)>,
 ) -> Result<Response, ApiErr> {
-    let (_, owner) = require_project(&headers, &state, project).await?;
+    let (pool, owner) = require_project(&headers, &state, project).await?;
     let (metadata, bytes) = bridge(
         project,
         owner,
@@ -1039,6 +1044,13 @@ async fn material_original(
         vec![],
     )
     .await?;
+    let bytes = if let Some(identity) = metadata.get("selected_original") {
+        let original = serde_json::from_value(identity.clone())
+            .map_err(|_| not_found("selected knowledge document"))?;
+        crate::tender_knowledge::read_selected_original(&pool, &execution, owner, original).await?
+    } else {
+        bytes
+    };
     let media = metadata["media_type"]
         .as_str()
         .unwrap_or("application/octet-stream");

@@ -31,7 +31,10 @@ pub async fn maybe_start_postprocess(
         document_id,
         version_id,
         attempt,
-        Work::Postprocess { clone_keep: false },
+        Work::Postprocess {
+            clone_keep: false,
+            render_source: None,
+        },
     )
     .await
     {

@@ -15,6 +15,8 @@ pub enum Work {
     },
     Postprocess {
         clone_keep: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        render_source: Option<crate::clone::RenderSource>,
     },
     Summary,
     Datatable,
@@ -175,6 +177,18 @@ pub async fn begin_postprocess(
             .await
             .map_err(|e| e.to_string())?;
     if status != crate::ParseStatus::Processing {
+        return Ok(false);
+    }
+    if !crate::clone::materialize_rendering(&mut tx, document_id, attempt).await? {
+        // Missing legacy blobs cannot be paired with this copied index. A fresh
+        // attempt reuses the target's registered original and durable Convert job.
+        sqlx::query("UPDATE knowledge_documents SET attempt=attempt+1,parse_status='pending',enable_status='disabled',
+                     index_ready=false,summary_status='none',pending_subtasks_count=0,error_message='',updated_at=now() WHERE id=$1 AND attempt=$2")
+            .bind(document_id).bind(attempt).execute(&mut *tx).await.map_err(|e|e.to_string())?;
+        record_document_change(&mut tx, document_id, before)
+            .await
+            .map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(|e| e.to_string())?;
         return Ok(false);
     }
     for w in work {
@@ -363,7 +377,7 @@ pub async fn dispatch(pool: &PgPool) -> Result<(), String> {
                     platform::enqueue_document_process_with(did, vid, attempt, passages).await
                 }
             }
-            Work::Postprocess { clone_keep } => {
+            Work::Postprocess { clone_keep, .. } => {
                 platform::enqueue_post_process(did, vid, clone_keep, attempt).await
             }
             Work::Summary => platform::enqueue_summary(did, attempt).await,

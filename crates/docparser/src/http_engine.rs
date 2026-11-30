@@ -2,6 +2,7 @@
 
 use crate::engines::EffectiveEngineConfig;
 use crate::{ConvertError, ReadResult};
+use base64::Engine;
 use tokio_util::sync::CancellationToken;
 
 async fn wait_cancel<T>(
@@ -26,7 +27,7 @@ pub async fn convert_http(
     }
     match config.engine.as_str() {
         "mineru" => mineru_parse(config, file_name, &bytes, cancel).await,
-        "paddleocr_vl" => paddle_parse(config, file_name, &bytes, cancel).await,
+        "paddleocr_vl" => paddle_parse(config, file_name, bytes, cancel).await,
         _ => Err(ConvertError("unsupported HTTP parser engine".into())),
     }
 }
@@ -74,13 +75,15 @@ async fn mineru_parse(
 async fn paddle_parse(
     config: &EffectiveEngineConfig,
     file_name: &str,
-    bytes: &[u8],
+    bytes: Vec<u8>,
     cancel: &CancellationToken,
 ) -> Result<ReadResult, ConvertError> {
     let base = &config.endpoint;
     let url = format!("{}/layout-parsing", base.trim_end_matches('/'));
     let body = serde_json::json!({
-        "file": data_encoding_base64(bytes),
+        "file": base64::engine::general_purpose::STANDARD.encode(&bytes),
+        "fileType": if file_name.to_ascii_lowercase().ends_with(".pdf") { 0 } else { 1 },
+        "restructurePages": true, "mergeTables": true, "visualize": false,
         "fileName": file_name,
     });
     let client = reqwest::Client::builder()
@@ -98,15 +101,41 @@ async fn paddle_parse(
     if !resp.status().is_success() {
         return Err(ConvertError(format!("paddle {}", resp.status())));
     }
-    let v: serde_json::Value = wait_cancel(cancel, async {
+    let mut v: serde_json::Value = wait_cancel(cancel, async {
         resp.json()
             .await
             .map_err(|_| ConvertError("parser HTTP request failed".into()))
     })
     .await?;
+    if v.get("errorCode")
+        .is_some_and(|code| code.as_i64() != Some(0))
+    {
+        return Err(ConvertError(
+            "Paddle reported a layout parsing failure".into(),
+        ));
+    }
+    if let Some(pages) = v.pointer_mut("/result/layoutParsingResults") {
+        let pages = pages.take();
+        let name = file_name.to_owned();
+        let decoder_cancel = cancel.clone();
+        return wait_cancel(cancel, async move {
+            tokio::task::spawn_blocking(move || {
+                crate::paddle::read_pages(&name, &bytes, pages, &decoder_cancel)
+            })
+            .await
+            .map_err(|e| ConvertError(format!("Paddle decode task: {e}")))?
+        })
+        .await;
+    }
+    let markdown = extract_markdown(&v);
+    if markdown.trim().is_empty() {
+        return Err(ConvertError(
+            "Paddle returned no readable pages or Markdown".into(),
+        ));
+    }
     Ok(ReadResult {
-        markdown: extract_markdown(&v),
-        ..ReadResult::default()
+        markdown,
+        ..Default::default()
     })
 }
 
@@ -137,31 +166,6 @@ fn extract_markdown(v: &serde_json::Value) -> String {
         }
     }
     String::new()
-}
-
-fn data_encoding_base64(bytes: &[u8]) -> String {
-    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        let b0 = bytes[i];
-        let b1 = if i + 1 < bytes.len() { bytes[i + 1] } else { 0 };
-        let b2 = if i + 2 < bytes.len() { bytes[i + 2] } else { 0 };
-        out.push(T[(b0 >> 2) as usize] as char);
-        out.push(T[(((b0 & 3) << 4) | (b1 >> 4)) as usize] as char);
-        if i + 1 < bytes.len() {
-            out.push(T[(((b1 & 15) << 2) | (b2 >> 6)) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if i + 2 < bytes.len() {
-            out.push(T[(b2 & 63) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        i += 3;
-    }
-    out
 }
 
 #[cfg(test)]

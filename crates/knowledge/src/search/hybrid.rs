@@ -23,13 +23,34 @@ pub struct PgSearchHit {
     pub tag_slugs: Vec<String>,
     pub context_header: String,
     pub document_object_ref: String,
+    pub evidence: super::SearchEvidence,
 }
 
 pub(crate) fn pg_hit_from_row(r: &sqlx::postgres::PgRow) -> Result<PgSearchHit, sqlx::Error> {
+    let content: String = r.try_get("content")?;
+    let chunk_type: String = r.try_get("chunk_type")?;
+    let start_at: i32 = r.try_get("start_at")?;
+    let end_at: i32 = r.try_get("end_at")?;
+    let locations = r
+        .try_get::<Option<sqlx::types::Json<Vec<serde_json::Value>>>, _>("evidence_locations")?
+        .map(|v| v.0)
+        .unwrap_or_default();
+    let quote_start_byte =
+        if !locations.is_empty() && matches!(chunk_type.as_str(), "text" | "parent_text") {
+            end_at
+                .checked_sub(start_at)
+                .and_then(|length| usize::try_from(length).ok())
+                .and_then(|length| content.chars().count().checked_sub(length))
+                .and_then(|skip| content.char_indices().nth(skip).map(|(i, _)| i))
+        } else {
+            None
+        };
+    let usable = matches!(chunk_type.as_str(), "text" | "parent_text")
+        || (chunk_type == "image_ocr" && r.try_get::<bool, _>("bound_image")?);
     Ok(PgSearchHit {
         chunk_id: r.try_get("chunk_id")?,
-        content: r.try_get("content")?,
-        chunk_type: r.try_get("chunk_type")?,
+        content,
+        chunk_type,
         document_id: r.try_get("document_id")?,
         document_title: r.try_get("title")?,
         product_id: r.try_get("product_id")?,
@@ -37,8 +58,15 @@ pub(crate) fn pg_hit_from_row(r: &sqlx::postgres::PgRow) -> Result<PgSearchHit, 
         version_id: r.try_get("version_id")?,
         version_label: r.try_get("version_label")?,
         is_current: r.try_get("is_current")?,
-        start_at: r.try_get("start_at")?,
-        end_at: r.try_get("end_at")?,
+        start_at,
+        end_at,
+        evidence: super::SearchEvidence {
+            generation: r.try_get("generation")?,
+            source_sha256: r.try_get("source_sha256")?,
+            usable,
+            locations,
+            quote_start_byte,
+        },
         vec_score: r.try_get::<f64, _>("vec_score").unwrap_or(0.0),
         kw_score: r.try_get::<f64, _>("kw_score").unwrap_or(0.0),
         tag_ids: r.try_get("tag_ids")?,
@@ -80,7 +108,11 @@ pub async fn hybrid_search_pg(
         .unwrap_or(50) as i64;
     const VEC_SQL: &str = "SELECT c.id AS chunk_id, c.content, c.chunk_type, c.document_id,
                 c.start_offset AS start_at, c.end_offset AS end_at, COALESCE(c.context_header, '') AS context_header,
-                COALESCE(d.object_ref, '') AS document_object_ref, d.title,
+                COALESCE(d.object_ref, '') AS document_object_ref, d.title, c.generation, d.content_sha256 AS source_sha256,
+                CASE WHEN jsonb_typeof(c.source_locator)='array'
+                     THEN jsonb_path_query_array(c.source_locator,'$[*].evidence_locations[*]')
+                     ELSE c.source_locator->'evidence_locations' END AS evidence_locations,
+                (c.chunk_type='image_ocr' AND EXISTS(SELECT 1 FROM knowledge_image_chunk_links l WHERE l.chunk_id=c.id AND l.object_ref=c.context_header)) AS bound_image,
                 p.id AS product_id, p.kind AS product_kind,
                 pv.id AS version_id, pv.label AS version_label,
                 (p.current_version_id = pv.id) AS is_current,
@@ -119,7 +151,11 @@ pub async fn hybrid_search_pg(
          LIMIT $6";
     const KW_SQL: &str = "SELECT c.id AS chunk_id, c.content, c.chunk_type, c.document_id,
                 c.start_offset AS start_at, c.end_offset AS end_at, COALESCE(c.context_header, '') AS context_header,
-                COALESCE(d.object_ref, '') AS document_object_ref, d.title,
+                COALESCE(d.object_ref, '') AS document_object_ref, d.title, c.generation, d.content_sha256 AS source_sha256,
+                CASE WHEN jsonb_typeof(c.source_locator)='array'
+                     THEN jsonb_path_query_array(c.source_locator,'$[*].evidence_locations[*]')
+                     ELSE c.source_locator->'evidence_locations' END AS evidence_locations,
+                (c.chunk_type='image_ocr' AND EXISTS(SELECT 1 FROM knowledge_image_chunk_links l WHERE l.chunk_id=c.id AND l.object_ref=c.context_header)) AS bound_image,
                 p.id AS product_id, p.kind AS product_kind,
                 pv.id AS version_id, pv.label AS version_label,
                 (p.current_version_id = pv.id) AS is_current,

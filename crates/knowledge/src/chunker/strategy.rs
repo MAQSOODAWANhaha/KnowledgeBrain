@@ -4,7 +4,6 @@ use crate::chunker::heading::split_by_headings;
 use crate::chunker::heuristic::split_by_heuristics;
 use crate::chunker::profiler::{DocProfile, StrategyTier, profile_document, select_strategy};
 use crate::chunker::splitter::{DEFAULT_CHUNK_OVERLAP, DEFAULT_CHUNK_SIZE, split_text};
-use crate::chunker::tokens::{LANG_MIXED, chars_for_token_limit};
 use crate::chunker::validator::validate_chunks;
 use crate::chunker::{SplitterConfig, TextChunk};
 
@@ -14,6 +13,11 @@ pub const STRATEGY_RECURSIVE: &str = "recursive";
 pub const STRATEGY_LEGACY: &str = "legacy";
 
 pub fn split(text: &str, cfg: SplitterConfig) -> Vec<TextChunk> {
+    let budget = cfg.character_budget();
+    split_with_budget(text, cfg, budget)
+}
+
+pub(super) fn split_with_budget(text: &str, cfg: SplitterConfig, budget: usize) -> Vec<TextChunk> {
     if text.is_empty() {
         return Vec::new();
     }
@@ -24,16 +28,66 @@ pub fn split(text: &str, cfg: SplitterConfig) -> Vec<TextChunk> {
     for (i, tier) in chain.iter().enumerate() {
         let out = run_tier(*tier, text, &cfg, profile.as_ref());
         if validate_chunks(&out, total, cfg.chunk_size) {
-            return out;
+            return fit_budget(out, budget);
         }
         if *tier == StrategyTier::Legacy && i + 1 == chain.len() {
             last_legacy = out;
         }
     }
     if !last_legacy.is_empty() {
-        return last_legacy;
+        return fit_budget(last_legacy, budget);
     }
-    split_text(text, cfg.chunk_size, cfg.chunk_overlap, &cfg.seps())
+    fit_budget(
+        split_text(text, cfg.chunk_size, cfg.chunk_overlap, &cfg.seps()),
+        budget,
+    )
+}
+
+/// The source occupies the suffix of the display text after any repeated header.
+pub(super) fn fit_budget(chunks: Vec<TextChunk>, budget: usize) -> Vec<TextChunk> {
+    if budget == 0 {
+        return chunks;
+    }
+    let mut out = Vec::new();
+    for mut chunk in chunks {
+        if chunk.embedding_content().chars().count() <= budget {
+            chunk.seq = out.len();
+            out.push(chunk);
+            continue;
+        }
+        let chars: Vec<_> = chunk.content.chars().collect();
+        let prefix_len = chars.len().saturating_sub(chunk.end - chunk.start);
+        let (prefix, body) = chars.split_at(prefix_len);
+        let mut overhead = if chunk.context_header.is_empty() {
+            0
+        } else {
+            chunk.context_header.chars().count() + 2
+        };
+        if overhead + prefix_len >= budget {
+            chunk.context_header.clear();
+            overhead = 0;
+        }
+        let prefix: String = if prefix_len < budget - overhead {
+            prefix.iter().collect()
+        } else {
+            String::new()
+        };
+        let room = budget - overhead - prefix.chars().count();
+        let mut start = chunk.start;
+        for part in body.chunks(room) {
+            let mut content = prefix.clone();
+            content.extend(part);
+            out.push(TextChunk {
+                content,
+                context_header: chunk.context_header.clone(),
+                seq: out.len(),
+                start,
+                end: start + part.len(),
+            });
+            start += part.len();
+        }
+    }
+    out
 }
 
 pub fn resolve_chain(strategy: &str, text: &str) -> Vec<&'static str> {
@@ -85,12 +139,7 @@ pub fn ensure_defaults(mut cfg: SplitterConfig) -> SplitterConfig {
         cfg.separators = vec!["\n\n".into(), "\n".into(), "。".into()];
     }
     if cfg.token_limit > 0 {
-        let lang = cfg
-            .languages
-            .first()
-            .map(|s| s.as_str())
-            .unwrap_or(LANG_MIXED);
-        let budget = chars_for_token_limit(cfg.token_limit, lang);
+        let budget = cfg.character_budget();
         if budget > 0 && (cfg.chunk_size == 0 || budget < cfg.chunk_size) {
             cfg.chunk_size = budget;
         }
@@ -136,6 +185,16 @@ pub fn split_parent_child(
     parent_cfg: SplitterConfig,
     child_cfg: SplitterConfig,
 ) -> ParentChildResult {
+    let budget = child_cfg.character_budget();
+    split_parent_child_with_budget(text, parent_cfg, child_cfg, budget)
+}
+
+pub(super) fn split_parent_child_with_budget(
+    text: &str,
+    parent_cfg: SplitterConfig,
+    child_cfg: SplitterConfig,
+    budget: usize,
+) -> ParentChildResult {
     if text.is_empty() {
         return ParentChildResult {
             parents: Vec::new(),
@@ -153,7 +212,19 @@ pub fn split_parent_child(
     let mut children = Vec::new();
     let mut child_seq = 0usize;
     for parent in parents {
-        let subs = split(&parent.content, child_cfg.clone());
+        let prefix = parent
+            .content
+            .chars()
+            .count()
+            .saturating_sub(parent.end - parent.start);
+        let mut subs = split_with_budget(&parent.content, child_cfg.clone(), 0);
+        subs.retain_mut(|sub| {
+            sub.start = parent.start + sub.start.saturating_sub(prefix);
+            sub.end = parent.start + sub.end.saturating_sub(prefix);
+            sub.context_header = merge_breadcrumbs(&parent.context_header, &sub.context_header);
+            sub.end > sub.start
+        });
+        let subs = fit_budget(subs, budget);
         let mut parent_index = None;
         if subs.len() > 1 || (subs.len() == 1 && subs[0].content != parent.content) {
             parent_index = Some(new_parents.len());
@@ -161,9 +232,6 @@ pub fn split_parent_child(
         }
         for mut sub in subs {
             sub.seq = child_seq;
-            sub.start += parent.start;
-            sub.end += parent.start;
-            sub.context_header = merge_breadcrumbs(&parent.context_header, &sub.context_header);
             children.push(ChildChunk {
                 chunk: sub,
                 parent_index,
@@ -180,6 +248,64 @@ pub fn split_parent_child(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn table_child_source_slice_is_the_original_suffix() {
+        for newline in ["\n", "\r\n"] {
+            let mut rows = vec![
+                "| 型号 | 值 | 单位 |".to_owned(),
+                "| --- | --- | --- |".to_owned(),
+            ];
+            rows.extend((0..180).map(|i| format!("| 噪声🍎-{i:03} | 55 | dB |")));
+            let text = rows.join(newline);
+            let chars: Vec<_> = text.chars().collect();
+            let cfg = SplitterConfig {
+                chunk_overlap: 24,
+                strategy: "legacy".into(),
+                ..Default::default()
+            };
+            let (p, c) = crate::chunker::parent_child_configs(&cfg, 200, 92);
+            let chunks = split_parent_child(&text, p, c);
+            let mut covered = vec![false; chars.len()];
+            for child in chunks.children {
+                let ch = child.chunk;
+                assert!(ch.start < ch.end && ch.end <= chars.len(), "{ch:?}");
+                let actual: String = chars[ch.start..ch.end].iter().collect();
+                assert!(ch.content.ends_with(&actual), "{ch:?} versus {actual}");
+                covered[ch.start..ch.end].fill(true);
+            }
+            assert!(covered.iter().all(|seen| *seen));
+        }
+    }
+
+    #[test]
+    fn explicit_budget_bounds_child_inputs_even_without_separators() {
+        let cfg = SplitterConfig {
+            token_limit: 10,
+            languages: vec!["zh".into()],
+            strategy: "auto".into(),
+            ..Default::default()
+        };
+        let body = "甲乙丙丁戊己庚辛壬癸".repeat(24);
+        let (parent, child) = crate::chunker::parent_child_configs(&cfg, 4096, 384);
+        assert_eq!(parent.token_limit, 0);
+        assert_eq!(child.token_limit, 10);
+        for chunks in [
+            split(&body, cfg),
+            split_parent_child(&body, parent, child)
+                .children
+                .into_iter()
+                .map(|c| c.chunk)
+                .collect(),
+        ] {
+            let mut covered = vec![false; body.chars().count()];
+            for ch in chunks {
+                assert!(ch.embedding_content().chars().count() <= 15, "{ch:?}");
+                covered[ch.start..ch.end].fill(true);
+            }
+            assert!(covered.iter().all(|seen| *seen));
+        }
+    }
 
     #[test]
     fn empty_strategy_is_legacy_only() {

@@ -7,6 +7,9 @@ license.workspace = true
 
 [dependencies]
 anydoc = "=0.1.9"
+base64.workspace = true
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+lopdf = { version = "0.42", default-features = false }
 platform = { path = "../platform" }
 prost.workspace = true
 reqwest.workspace = true

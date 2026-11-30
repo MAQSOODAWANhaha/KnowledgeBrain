@@ -150,6 +150,7 @@ mod tests {
             start_at: 1,
             end_at: 2,
             image_object_ref: None,
+            evidence: None,
         };
         let sys = render_answer_system("English", std::slice::from_ref(&h));
         assert!(sys.contains("x"));

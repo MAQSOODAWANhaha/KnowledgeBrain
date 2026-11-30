@@ -1600,7 +1600,10 @@ name = "docparser"
 version = "0.1.0"
 dependencies = [
  "anydoc",
+ "base64",
  "hex",
+ "image",
+ "lopdf",
  "platform",
  "prost",
  "protoc-bin-vendored",

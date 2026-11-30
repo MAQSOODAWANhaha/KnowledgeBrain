@@ -4,6 +4,7 @@ use uuid::Uuid;
 pub(crate) struct DocumentState {
     attempt: i32,
     parse_status: crate::ParseStatus,
+    ready: bool,
     source_state: serde_json::Value,
 }
 
@@ -13,7 +14,7 @@ pub(crate) async fn capture_document_state(
     document_id: Uuid,
 ) -> Result<Option<DocumentState>, sqlx::Error> {
     let row = sqlx::query(
-        "SELECT attempt,parse_status,jsonb_build_array(deleted_at,enable_status,index_ready,
+        "SELECT attempt,parse_status,index_ready,jsonb_build_array(deleted_at,enable_status,index_ready,
             parse_status,summary_status,active_generation) AS source_state
          FROM knowledge_documents WHERE id=$1 FOR UPDATE",
     )
@@ -24,6 +25,7 @@ pub(crate) async fn capture_document_state(
         Ok(DocumentState {
             attempt: row.get("attempt"),
             parse_status: row.try_get("parse_status")?,
+            ready: row.try_get("index_ready")?,
             source_state: row.get("source_state"),
         })
     })
@@ -40,6 +42,20 @@ pub(crate) async fn record_document_change(
     let Some(after) = capture_document_state(conn, document_id).await? else {
         return Ok(());
     };
+    // active_generation initially defaults to 1, even before any publication.
+    // Keep the successful identity across a later failed or queued reparse.
+    let published = if after.ready && after.parse_status == crate::ParseStatus::Completed {
+        Some(after.attempt)
+    } else {
+        before
+            .as_ref()
+            .filter(|old| old.ready && old.parse_status == crate::ParseStatus::Completed)
+            .map(|old| old.attempt)
+    };
+    if let Some(generation) = published {
+        sqlx::query("INSERT INTO knowledge_job_receipts(document_id,attempt,job_key) VALUES($1,$2,'published') ON CONFLICT DO NOTHING")
+            .bind(document_id).bind(generation).execute(&mut *conn).await?;
+    }
     let attempt_changed = before
         .as_ref()
         .is_some_and(|old| old.attempt != after.attempt);
