@@ -971,3 +971,87 @@ def test_bug298_host_plan_wrapped_list_heading_keeps_full_window():
         '投标人根据评标办法需要提供的其他商务及技术文件',
         '投标函',
     ]
+
+
+async def test_bug366_toc_only_format_chapters_keep_model_order_and_do_not_copy_neighbor_toc_lines(tmp_path):
+    """BUG-366: chapters chosen from a standalone format TOC page stay in logical order with heading-only body."""
+    import json
+
+    pages = [
+        '第六章 投标文件格式\n',
+        (
+            '目        录\n'
+            '附件 1 投标函\n'
+            '附件 2 投标价格表\n'
+            '附件 3 货物规格一览表\n'
+            '附件 4 商务和技术偏差表\n'
+            '附件 5 开标价格表及报价承诺函\n'
+            '附件 6 其他内容\n'
+        ),
+        '附件 1 投标函\n致：招标人\n我方响应招标文件。\n',
+        '附件 2 投标价格表\n总价：元\n',
+        '附件 4 商务和技术偏差表\n偏差内容如下。\n',
+        '附件 5 开标价格表\n开标总价：元\n',
+        '附件 6 其他内容\n其他说明。\n',
+    ]
+    documents = [{'document_id': 'tender', 'role': 'main', 'pages': pages,
+                  'line_units': [[] for _ in pages], 'unread_pages': [], 'ocr_issues': []}]
+
+    async def execute(_task, request, validate):
+        lines = json.loads(request['messages'][1]['content'][0]['text'])['lines']
+        by_text: dict[str, list[int]] = {}
+        for ref, text in lines:
+            by_text.setdefault(text.strip(), []).append(ref)
+        return validate({'chapters': [
+            {'heading_refs': [by_text['附件 1 投标函'][-1]], 'name': '投标函'},
+            {'heading_refs': [by_text['附件 2 投标价格表'][-1]], 'name': '投标价格表'},
+            {'heading_refs': [by_text['附件 3 货物规格一览表'][0]], 'name': '货物规格一览表'},
+            {'heading_refs': [by_text['附件 4 商务和技术偏差表'][-1]], 'name': '商务和技术偏差表'},
+            {'heading_refs': [by_text['附件 5 开标价格表'][-1]], 'name': '开标价格表'},
+            {'heading_refs': [by_text['附件 5 开标价格表及报价承诺函'][0]], 'name': '报价承诺函'},
+            {'heading_refs': [by_text['附件 6 其他内容'][-1]], 'name': '其他内容'},
+        ]})
+
+    _artifacts, outline = await _outline(
+        tmp_path, documents=documents, execute=execute, directory_contract='bid_format_source_outline_v1')
+    assert [chapter['title'] for chapter in outline['chapters']] == [
+        '投标函', '投标价格表', '货物规格一览表', '商务和技术偏差表', '开标价格表', '报价承诺函', '其他内容',
+    ]
+    by_title = {ch['title']: ch['targets'][0]['purpose'] for ch in outline['chapters']}
+    assert '附件 4' not in by_title['货物规格一览表']
+    assert '附件 5' not in by_title['货物规格一览表']
+    assert '附件 6' not in by_title['报价承诺函']
+    assert '附件 1' not in by_title['报价承诺函']
+    assert '致：招标人' in by_title['投标函']
+    assert '偏差内容如下。' in by_title['商务和技术偏差表']
+
+
+def test_bug366_toc_only_section_with_skipped_entries_and_wrapped_entry_bounds_body():
+    from docreader.tender.bid_format_outline import _Prepared, decode_bid_format_outline
+
+    pages = [
+        (
+            '第六章 投标文件格式\n'
+            '目录\n'
+            '一、投标函\n'
+            '二、联合体协议书（如有）\n'
+            '三、投标人根据评标办法提供的\n'
+            '其他商务文件\n'
+            '四、报价表\n'
+        ),
+    ]
+    prepared = _Prepared([{'document_id': 'tender', 'role': 'main', 'pages': pages}], _snapshot())
+    refs = {text.strip(): ref for ref, text in prepared.sections[0]['payload']['lines']}
+    plan = decode_bid_format_outline({'chapters': [
+        {'heading_refs': [refs['一、投标函']], 'name': '投标函'},
+        {'heading_refs': [refs['三、投标人根据评标办法提供的'], refs['其他商务文件']],
+         'name': '投标人根据评标办法提供的其他商务文件'},
+        {'heading_refs': [refs['四、报价表']], 'name': '报价表'},
+    ]}, prepared)
+    by_name = {node['name']: node['body_windows'] for node in plan['nodes']}
+    # Skipping 二、联合体协议书 must not leak it into 一、投标函.
+    assert by_name['投标函'] == [{'document_id': 'tender', 'page': 0, 'start_line': 2, 'end_line': 2}]
+    assert by_name['投标人根据评标办法提供的其他商务文件'] == [
+        {'document_id': 'tender', 'page': 0, 'start_line': 4, 'end_line': 5},
+    ]
+    assert by_name['报价表'] == [{'document_id': 'tender', 'page': 0, 'start_line': 6, 'end_line': 6}]

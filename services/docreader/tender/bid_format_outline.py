@@ -1,7 +1,7 @@
 """The model selects bid-format chapters. The host copies the tender lines."""
 
 import re
-from typing import Annotated
+from typing import Annotated, Any
 
 from pydantic import Field, ValidationError
 
@@ -17,6 +17,9 @@ BID_FORMAT_OPERATION = 'select_bid_format_outline_v1'
 HeadingRefs = Annotated[list[NonnegativeInt], Field(min_length=1, max_length=4)]
 BodyRange = Annotated[list[NonnegativeInt], Field(min_length=2, max_length=2)]
 _COVER_TITLES = {'投标文件', '投标文件封面', '封面'}
+_TOC_TITLES = {'目录', '投标文件目录', '格式目录', '投标文件格式目录'}
+_TOC_BODY_CUES = ('致：', '致:', '投标人名称：', '投标人名称:', '投标人：', '投标人:',
+                  '法定代表人：', '法定代表人:', '日期：', '日期:', '我方')
 _ROLE_NAMES = {'main': '主件', 'attachment': '附件', **_ROLE_LABEL}
 _SUBFORM_NUMBER = re.compile(r'^(?P<number>[0-9０-９]+(?:\s*[-－]\s*[0-9０-９]+)+)\s*(?P<name>[^0-9０-９\s－-].*)$')
 _NOT_APPLICABLE = re.compile(r'[（(]\s*(?:本次|本项目)?\s*不适用\s*[）)]\s*[；;]?$')
@@ -57,6 +60,7 @@ class _Prepared:
         self.visible = set()
         self.page_edges = set()
         self.grid_rows = {}
+        self.toc_pages = set()
         self.order, self.sections = [], []
         if not found:
             return
@@ -72,6 +76,11 @@ class _Prepared:
             self.sections.append({'role': role, 'first': order[0], 'last': order[-1], 'payload': {
                 'operation': BID_FORMAT_OPERATION, 'source_ref_format': 'host_bound_line_refs_v1',
                 'lines': _heading_candidates(section, self.refs), 'section_refs': [order[0], order[-1]]}})
+        self.toc_pages = _toc_pages(self)
+
+    def is_toc_ref(self, reference):
+        point = self.refs.point(reference)
+        return (point['document_id'], point['page']) in self.toc_pages
 
     def section(self, reference):
         return next(section for section in self.sections if section['first'] <= reference <= section['last'])
@@ -137,6 +146,38 @@ def _grid_owners(documents, refs):
                 if unit_id in parts and reference is not None:
                     owners[reference] = (identity, unit_id)
     return owners
+
+
+def _toc_pages(prepared):
+    """BUG-366: standalone bid-format TOC pages list chapter names without form bodies."""
+    by_page: dict[tuple[str, int], list[int]] = {}
+    for reference in prepared.order:
+        point = prepared.refs.point(reference)
+        by_page.setdefault((point['document_id'], point['page']), []).append(reference)
+    found = set()
+    for page_key, refs in by_page.items():
+        if any(ref in prepared.grid_rows for ref in refs):
+            continue
+        content = [ref for ref in refs if ref not in prepared.page_edges and prepared.refs.text(ref).strip()]
+        if len(content) < 3:
+            continue
+        toc_idx = next((idx for idx, ref in enumerate(content[:2])
+                        if _compact(prepared.refs.text(ref)) in _TOC_TITLES), None)
+        if toc_idx is None:
+            continue
+        entries = [prepared.refs.text(ref).strip() for ref in content[toc_idx + 1:]]
+        if len(entries) < 2:
+            continue
+        list_like = sum(1 for text in entries
+                        if _FORMAT_ITEM.match(text) or _annex_code(text) or _FORMAT_TOC.search(text))
+        if list_like < 2:
+            continue
+        if any(text.startswith(_TOC_BODY_CUES) for text in entries):
+            continue
+        if any('。' in text and not text.startswith('注') for text in entries):
+            continue
+        found.add(page_key)
+    return found
 
 
 def _cover_window(prepared, chapters):
@@ -273,8 +314,9 @@ def decode_bid_format_outline(raw, prepared, *, allowed_parent_refs=None):
         parent_ref = chapter.get('parent_heading_ref')
         if parent_ref is not None and parent_ref >= heads[0]:
             raise ModelContractError([_issue('上级章行号 parent_heading_ref 必须位于当前章之前', [*path, 'parent_heading_ref'])])
+        is_toc = all(prepared.is_toc_ref(ref) for ref in heads)
         if chapter['body'] is None:
-            chapters.append((heads, name, label, parent_ref, None, None))
+            chapters.append((heads, name, label, parent_ref, None, None, is_toc))
             continue
         start, end = chapter['body']
         if end < start or end > prepared.end(start) or any(reference not in prepared.visible
@@ -286,20 +328,29 @@ def decode_bid_format_outline(raw, prepared, *, allowed_parent_refs=None):
             raise ModelContractError([_issue('the file name line must sit inside its template', [*path, 'body'])])
         span = set(range(start, end + 1))
         if shared and shared_spans.get(tuple(heads)) == (start, end):
-            chapters.append((heads, name, label, parent_ref, start, end))
+            chapters.append((heads, name, label, parent_ref, start, end, is_toc))
             continue
         if span & used:
             raise ModelContractError([_issue('each tender line belongs to one form', [*path, 'body'])])
         used.update(span)
         shared_spans[tuple(heads)] = (start, end)
-        chapters.append((heads, name, label, parent_ref, start, end))
-    chapters.sort(key=lambda item: item[0][0])
-    cover, cover_pending = _cover_window(prepared, [(h, n, s, e) for h, n, _l, _p, s, e in chapters])
+        chapters.append((heads, name, label, parent_ref, start, end, is_toc))
+    cover, cover_pending = _cover_window(prepared, [(h, n, s, e) for h, n, _l, _p, s, e, _t in chapters])
     if cover:
         chapters = [chapter for chapter in chapters if cover[0] not in chapter[0]]
+    # BUG-366: keep body chapters in source order while holding TOC-only chapters in the model's logical slot.
+    body_indexed = sorted(((idx, item) for idx, item in enumerate(chapters) if not item[6]),
+                          key=lambda pair: pair[1][0][0])
+    after_body: dict[int, list[Any]] = {}
+    last_body_orig = -1
+    for idx, item in enumerate(chapters):
+        if not item[6]:
+            last_body_orig = idx
+        else:
+            after_body.setdefault(last_body_orig, []).append(item)
     # Validate parent_heading_ref references exist in the same document (or slice context) and are non-cover.
     known_heads: dict[int, str] = {}
-    for heads, _name, _label, _parent_ref, _s, _e in chapters:
+    for heads, _name, _label, _parent_ref, _s, _e, _t in chapters:
         known_heads.setdefault(heads[0], prepared.refs.point(heads[0])['document_id'])
     extra_heads = {
         ref: prepared.refs.point(ref)['document_id']
@@ -307,7 +358,7 @@ def decode_bid_format_outline(raw, prepared, *, allowed_parent_refs=None):
         if ref in prepared.visible
     }
     valid_parents = {**extra_heads, **known_heads}
-    for index, (heads, _name, _label, parent_ref, _s, _e) in enumerate(chapters):
+    for index, (heads, _name, _label, parent_ref, _s, _e, _t) in enumerate(chapters):
         if parent_ref is None:
             continue
         if cover and parent_ref == cover[0]:
@@ -319,24 +370,35 @@ def decode_bid_format_outline(raw, prepared, *, allowed_parent_refs=None):
     if any(item[4] is None for item in chapters):
         if any(item[4] is not None for item in chapters):
             raise ModelContractError([_issue('either every chapter names its body range, or none do')])
-        for index, (heads, name, label, parent_ref, _start, _end) in enumerate(chapters):
+        resolved_bodies = []
+        for pos, (orig_idx, (heads, name, label, parent_ref, _start, _end, is_toc)) in enumerate(body_indexed):
             start = heads[0]
-            # Chapters sharing one listed line copy the same template up to the next other heading.
-            following = next((item[0][0] for item in chapters[index + 1:]
+            # Chapters sharing one listed line copy the same template up to the next other body heading.
+            following = next((item[0][0] for _, item in body_indexed[pos + 1:]
                               if item[0][0] != start and item[0][0] <= prepared.end(start)), None)
             cutoff = next((boundary for boundary, _ in skipped if start < boundary <= prepared.end(start)),
                           prepared.end(start) + 1)
             end = min(following, cutoff) - 1 if following is not None else cutoff - 1
             if end < start:
-                raise ModelContractError([_issue('chapter order leaves an empty template', ['chapters', index])])
-            chapters[index] = (heads, name, label, parent_ref, start, end)
+                raise ModelContractError([_issue('chapter order leaves an empty template', ['chapters', orig_idx])])
+            resolved_bodies.append((orig_idx, (heads, name, label, parent_ref, start, end, is_toc)))
+        body_indexed = resolved_bodies
+        for key, items_list in after_body.items():
+            # TOC-only entries copy strictly their own heading line(s), never neighbor TOC entries.
+            after_body[key] = [(h, n, lbl, p, h[0], h[-1], t) for h, n, lbl, p, _s, _e, t in items_list]
+    ordered: list[Any] = list(after_body.get(-1, []))
+    for orig_idx, body_item in body_indexed:
+        ordered.append(body_item)
+        ordered.extend(after_body.get(orig_idx, ()))
     if cover:
         heading, start, end = cover
-        chapters.insert(0, ([heading], prepared.refs.text(heading).strip(), None, None, start, end))
+        ordered.insert(0, ([heading], prepared.refs.text(heading).strip(), None, None, start, end, False))
     nodes, entries, adopted = [], [], []
     copied = set()
     ref_to_id: dict[int, str] = {}
-    for number, (heads, name, label, parent_ref, start, end) in enumerate(chapters, start=1):
+    for number, (heads, _n, _l, _p, _s, _e, _t) in enumerate(ordered, start=1):
+        ref_to_id.setdefault(heads[0], f'format-{number}')
+    for number, (heads, name, label, parent_ref, start, end, is_toc) in enumerate(ordered, start=1):
         heading = prepared.refs.point(heads[0])
         identity = f'format-{number}'
         # One tender line has one owner; later files listed on it keep their own chapter without a copy.
@@ -344,25 +406,30 @@ def decode_bid_format_outline(raw, prepared, *, allowed_parent_refs=None):
         copied.add(tuple(heads))
         is_cover = bool(cover and heads == [cover[0]])
         parent_id = None if is_cover or parent_ref is None else ref_to_id.get(parent_ref)
-        ref_to_id.setdefault(heads[0], identity)
         node = {'id': identity, 'heading': heading, 'parent_id': parent_id, 'response_kind': 'form',
                 'name': name if is_cover else (label or name), 'body_windows': windows}
-        entry = {'name': heading}
         if len(heads) > 1:
             # BUG-298: the selected wrapped title lines, not a parenthesis guess.
-            node['heading_lines'] = entry['heading_lines'] = len(heads)
+            node['heading_lines'] = len(heads)
         nodes.append(node)
-        entries.append(entry)
+        if is_toc and not is_cover:
+            entry_idx = None
+        else:
+            entry = {'name': heading}
+            if len(heads) > 1:
+                entry['heading_lines'] = len(heads)
+            entry_idx = len(entries)
+            entries.append(entry)
         presentation = 'cover' if is_cover else 'section'
-        adopted.append({'node_id': identity, 'entry': number - 1, 'depth': 'self',
+        adopted.append({'node_id': identity, 'entry': entry_idx, 'depth': 'self',
                         'presentation': presentation, 'clause': []})
-    first = nodes[0]['heading']
+    first = entries[0]['name'] if entries else nodes[0]['heading']
     result = {'nodes': nodes,
               'composition': {'priority_basis': [{'document_id': first['document_id'], 'page': first['page'],
                                                    'start_line': first['line'], 'end_line': first['line']}],
                               'entries': entries},
               'scopes': [{'items': adopted}], 'excluded': [], 'source_only': []}
-    issues = _source_issues(prepared, [(h, n, s, e) for h, n, _l, _p, s, e in chapters])
+    issues = _source_issues(prepared, [(h, n, s, e) for h, n, _l, _p, s, e, _t in ordered])
     if cover_pending:
         issues.insert(0, {'code': 'outline_directory_literal_pending',
                           'detail': '格式章节中的封面标题缺少可核对的同页字段网格，原式待核。'})
