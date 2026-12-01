@@ -96,14 +96,30 @@ pub struct ReviseChunkResult {
     pub revision: ChunkRevisionRecord,
 }
 
-pub async fn revise_chunk_content(
+struct PreparedChunkRevision {
+    owner_user_id: Uuid,
+    document_id: Uuid,
+    chunk_id: Uuid,
+    product_version_id: Uuid,
+    previous_content: String,
+    revised: String,
+    index_text: String,
+    vector_on: bool,
+    keyword_on: bool,
+    /// `Err` is recorded on the revision. The live chunk content stays unchanged.
+    embedded_vector: Result<Vec<f32>, String>,
+}
+
+/// Authorize one editable chunk and embed its revised index text.
+/// A model-freeze conflict fails this step. An embedding failure stays inside
+/// the prepared value so the revision row can still record it.
+async fn prepare_chunk_revision(
     pool: &PgPool,
     owner_user_id: Uuid,
     document_id: Uuid,
     chunk_id: Uuid,
     revised_content: &str,
-    reason: &str,
-) -> Result<ReviseChunkResult, MaintenanceError> {
+) -> Result<PreparedChunkRevision, MaintenanceError> {
     let revised = revised_content.trim();
     if revised.is_empty() {
         return Err(MaintenanceError::validation(
@@ -156,7 +172,7 @@ pub async fn revise_chunk_content(
         id: chunk_id,
         document_id,
         product_version_id,
-        chunk_type: chunk_type.clone(),
+        chunk_type,
         content: revised.to_string(),
         context_header,
         start_at: row.try_get("start_offset")?,
@@ -181,6 +197,41 @@ pub async fn revise_chunk_content(
     } else {
         Ok(Vec::new())
     };
+
+    Ok(PreparedChunkRevision {
+        owner_user_id,
+        document_id,
+        chunk_id,
+        product_version_id,
+        previous_content,
+        revised: revised.to_string(),
+        index_text,
+        vector_on,
+        keyword_on,
+        embedded_vector,
+    })
+}
+
+/// Write one revision. A successful embedding also updates that chunk and its
+/// index row; a failed embedding leaves the live chunk content as it was.
+async fn write_chunk_revision(
+    pool: &PgPool,
+    prepared: PreparedChunkRevision,
+    reason: &str,
+) -> Result<ReviseChunkResult, MaintenanceError> {
+    let PreparedChunkRevision {
+        owner_user_id,
+        document_id,
+        chunk_id,
+        product_version_id,
+        previous_content,
+        revised,
+        index_text,
+        vector_on,
+        keyword_on,
+        embedded_vector,
+    } = prepared;
+    let reason = reason.trim();
 
     let mut tx = pool.begin().await?;
     let prev_rev = sqlx::query(
@@ -207,7 +258,7 @@ pub async fn revise_chunk_content(
         Ok(vec_data) => {
             sqlx::query("UPDATE knowledge_chunks SET content = $2 WHERE id = $1")
                 .bind(chunk_id)
-                .bind(revised)
+                .bind(&revised)
                 .execute(&mut *tx)
                 .await?;
             if vector_on || keyword_on {
@@ -229,9 +280,13 @@ pub async fn revise_chunk_content(
                 .execute(&mut *tx)
                 .await?;
             }
-            ("refreshed".to_string(), None, revised.to_string())
+            ("refreshed".to_string(), None, revised.clone())
         }
-        Err(err_msg) => ("failed".to_string(), Some(err_msg), previous_content.clone()),
+        Err(err_msg) => (
+            "failed".to_string(),
+            Some(err_msg),
+            previous_content.clone(),
+        ),
     };
 
     let created_at: DateTime<Utc> = sqlx::query_scalar(
@@ -249,8 +304,8 @@ pub async fn revise_chunk_content(
     .bind(revision_no)
     .bind(&original_content)
     .bind(&previous_content)
-    .bind(revised)
-    .bind(reason.trim())
+    .bind(&revised)
+    .bind(reason)
     .bind(owner_user_id)
     .bind(&refresh_status)
     .bind(&refresh_error)
@@ -270,14 +325,27 @@ pub async fn revise_chunk_content(
             revision_no,
             original_content,
             previous_content,
-            revised_content: revised.to_string(),
-            reason: reason.trim().to_string(),
+            revised_content: revised,
+            reason: reason.to_string(),
             editor_user_id: owner_user_id,
             index_refresh_status: refresh_status,
             refresh_error,
             created_at,
         },
     })
+}
+
+pub async fn revise_chunk_content(
+    pool: &PgPool,
+    owner_user_id: Uuid,
+    document_id: Uuid,
+    chunk_id: Uuid,
+    revised_content: &str,
+    reason: &str,
+) -> Result<ReviseChunkResult, MaintenanceError> {
+    let prepared =
+        prepare_chunk_revision(pool, owner_user_id, document_id, chunk_id, revised_content).await?;
+    write_chunk_revision(pool, prepared, reason).await
 }
 
 pub async fn list_chunk_revisions(
