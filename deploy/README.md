@@ -215,12 +215,19 @@ OnlyOffice 的浏览器 origin。
 
 以下列出已有的健康接口和验证入口，不代表实际运行验收。
 
+填好最少配置后，在仓库根目录检查运行栈的 Compose 配置。
+
+```bash
+docker compose -f deploy/docker-compose.yml --env-file deploy/.env --profile runtime config -q
+```
+
 `schema-contract` 验证全新 DDL 与重复初始化行为，旧 catalog/receipt 漂移测试已删除。对象清理验收区分交接、实际消费和最终回收；不得削弱引用保护、幂等和失败恢复断言。
 
 - `GET /live`：进程存活；
 - `GET /ready`：PostgreSQL、维护门和 queue registry 可用；
+- DocReader Compose 探针调用 gRPC Health 的 `docreader.DocReader` 和 `docreader.TenderBridge`。解析服务报告自身就绪，招标桥接另核对显式鉴权和工作流数据库结构。
 - `GET /api/v1/ops/queues`：共享平台队列（不是招投标 V1 API）；
 - `crates/platform/tests/fresh_database_postgres.rs`：显式隔离空库验证当前业务表、无数据库业务授权函数与重复初始化。
 - Python workflow/acceptance：隔离 PostgreSQL 验证租约、回执、归属和编制流程，合成模型测试不等于真实模型质量验收。
 
-Release 必须由 named required jobs `schema-contract`, `queue-faults`, `outline-scripted-e2e`, `web-export-e2e`, `release-descriptor` 执行。依赖缺失、测试为零、ignored/skipped suite 或 cleanup 失败均使 job 失败；目前 CI 已接入 `schema-contract` 与 `queue-faults`，其余 required jobs 尚未齐备；只能称 development checks，不得称 release accepted。
+发布候选依赖 `schema-contract`、`queue-faults`、`outline-scripted-e2e` 和 `web-export-e2e`。大纲用隔离数据库和脚本模型执行，Web 检查版本化出件与显式导入的浏览器行为。依赖缺失、测试为零、跳过或清理失败均使门禁失败。默认分支通过后构建五个按提交标记的候选镜像。 `release-descriptor` 核对候选的注册表摘要并产出描述符；镜像发布按该组摘要更新 `latest`。

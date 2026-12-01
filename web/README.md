@@ -1,14 +1,14 @@
 # 投标台
 
-企业级外壳（见 [DESIGN.md](../DESIGN.md)），栈为 Vite + React 19 + Astryx。项目内入口为 **项目资料 → 招标解读 → 标书编制 → 交付文件**，在左侧导航当前项目下，不在顶栏。编制目标是 ONLYOFFICE Docs 直接编辑真实 DOCX；标题和结构以 DOCX 为准，不由外部树强制回写。
+投标台使用 Vite、React 和 Astryx。外壳样式见 [DESIGN.md](../DESIGN.md)，项目导航和 DOCX 编辑流程见[工作台文档](../docs/tender/workbench.md)。
 
-[产品](../PRODUCT.md)、[外壳视觉](../DESIGN.md)、[招标工作流](../docs/tender/README.md)、[ONLYOFFICE 与 Word 导出](../docs/tender/workbench.md)。用户在解析完成后点击生成大纲，不因解析就绪自动启动任务。
-
-当前编制入口使用 ONLYOFFICE DOCX 编辑会话和显式新轮发布，旧大纲/Tiptap 编辑链已删除。保存状态以服务端确认为准；完整冻结招标输入驱动的自动模板生成与同稿 PDF 出件仍按接入计划验收。`npm run dev`/`build` 只构建 SPA。全栈由 `deploy/deploy.sh create` 启动。本地浏览器入口是 **HTTPS**（Caddy 自签，见 [deploy/README.md](../deploy/README.md)）：`https://127.0.0.1:${API_HOST_PORT}/` 或 `https://<本机IPv4>:${API_HOST_PORT}/`。Document Server 浏览器 origin 为 `https://<同一主机>:${ONLYOFFICE_HOST_PORT}/`（`KB_ONLYOFFICE_*`）。首次需信任自签证书。编辑、保存和出件要求见 [ONLYOFFICE](../docs/tender/workbench.md)。
+## 本地开发
 
 ```bash
-cd web && npm install && npm run dev
-# http://127.0.0.1:5174 代理到本机 API；全栈请用 https://127.0.0.1:28080/
-npm run build
-export KNOWLEDGEBRAIN_WEB_ROOT=/opt/workspace/KnowledgeBrain/web/dist
+npm ci --prefix web
+npm --prefix web run dev
 ```
+
+开发服务器通过 [Vite 配置](vite.config.ts)代理 API。用 `KB_LIVE_API_URL` 指定代理目标，使用 Caddy 时填它的 HTTPS 地址。宿主端口与浏览器入口见[本地部署指南](../deploy/README.md#本地入口与可选网络覆盖)。
+
+`npm --prefix web run build` 生成 `web/dist`。从宿主 API 提供构建产物时，将 `KNOWLEDGEBRAIN_WEB_ROOT` 指向该目录。测试和发布检查见[工程与验收标准](../docs/code-standards.md#5-四级验收矩阵全项目适用严禁互相替代)。
