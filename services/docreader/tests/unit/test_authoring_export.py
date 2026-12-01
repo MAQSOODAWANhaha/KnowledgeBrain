@@ -13,7 +13,7 @@ from PIL import Image
 
 from docreader.integrations.artifacts import ArtifactStore
 from docreader.tender.authoring_excerpts import whole_source_excerpts
-from docreader.tender.authoring_export import export_authoring_document
+from docreader.tender.authoring.export import export_authoring_document
 from docreader.tender.evidence.references import SourceIndex, fragment, selector
 
 _T = TypeVar("_T")
@@ -224,7 +224,7 @@ def test_pdf_form_keeps_repeated_body_parts_but_omits_identified_running_edges(t
 
 def test_pdf_table_keeps_each_source_row_height(tmp_path, monkeypatch):
     from docx.enum.table import WD_ROW_HEIGHT_RULE
-    import docreader.tender.authoring_export as export
+    import docreader.tender.authoring.export as export
 
     monkeypatch.setattr(export, '_pdf_row_heights', lambda *_args: [30.0, 50.0, 70.0])
     artifacts = ArtifactStore(tmp_path)
@@ -241,7 +241,7 @@ def test_pdf_table_keeps_each_source_row_height(tmp_path, monkeypatch):
 def test_single_row_pdf_form_keeps_the_source_box_height(tmp_path, monkeypatch):
     from docx.enum.table import WD_CELL_VERTICAL_ALIGNMENT, WD_ROW_HEIGHT_RULE
     from docx.enum.text import WD_ALIGN_PARAGRAPH
-    import docreader.tender.authoring_export as export
+    import docreader.tender.authoring.export as export
 
     monkeypatch.setattr(export, '_single_cell_centering', lambda *_args: (True, True))
 
@@ -595,7 +595,7 @@ def test_pdf_table_export_preserves_measured_border_widths(tmp_path):
         "top": "12", "left": "12", "bottom": "12", "right": "12", "insideH": "6", "insideV": "6",
     }
 
-    from docreader.tender.authoring_export import _pdf_table_borders
+    from docreader.tender.authoring.export import _pdf_table_borders
 
     assert _pdf_table_borders(artifacts, {"original_ref": pdf_ref}, locator) == {
         "top": 12, "bottom": 12, "left": 12, "right": 12, "insideH": 6, "insideV": 6,

@@ -10,8 +10,8 @@ from docreader.proto import docreader_pb2, docreader_pb2_grpc
 
 
 def test_tender_bridge_authenticates_and_returns_the_real_handler_result(monkeypatch):
-    from docreader.integrations import web
-    from docreader.main import TenderBridgeServicer
+    from docreader.integrations.tender_bridge import commands
+    from docreader.integrations.tender_bridge.rpc import TenderBridgeServicer
 
     monkeypatch.setenv("GRPC_AUTH_TOKEN", "isolated-tender-transport-token")
     calls = []
@@ -20,7 +20,7 @@ def test_tender_bridge_authenticates_and_returns_the_real_handler_result(monkeyp
         calls.append((payload, blob))
         return {"status": "saved", "size": len(blob)}, blob
 
-    monkeypatch.setattr(web, "handle_command", handle)
+    monkeypatch.setattr(commands, "handle_command", handle)
     server = grpc.server(futures.ThreadPoolExecutor(max_workers=2), interceptors=[AuthInterceptor()])
     docreader_pb2_grpc.add_TenderBridgeServicer_to_server(TenderBridgeServicer(), server)
     port = server.add_insecure_port("127.0.0.1:0")
@@ -42,7 +42,7 @@ def test_tender_bridge_authenticates_and_returns_the_real_handler_result(monkeyp
 
 
 def test_command_bridge_requires_explicit_service_authentication(monkeypatch):
-    from docreader.main import TenderBridgeServicer
+    from docreader.integrations.tender_bridge.rpc import TenderBridgeServicer
 
     monkeypatch.delenv("GRPC_AUTH_TOKEN", raising=False)
 
@@ -59,14 +59,14 @@ def test_command_bridge_requires_explicit_service_authentication(monkeypatch):
 
 
 def test_command_bridge_preserves_conflict_status_without_exposing_internal_detail(monkeypatch):
-    from docreader.integrations import web
+    from docreader.integrations.tender_bridge import commands
     from docreader.integrations.store import Conflict
-    from docreader.main import TenderBridgeServicer
+    from docreader.integrations.tender_bridge.rpc import TenderBridgeServicer
 
     monkeypatch.setenv("GRPC_AUTH_TOKEN", "isolated-tender-transport-token")
     async def conflict(payload, blob):
         raise Conflict("private request digest and source details")
-    monkeypatch.setattr(web, "handle_command", conflict)
+    monkeypatch.setattr(commands, "handle_command", conflict)
     reply = TenderBridgeServicer().Command(docreader_pb2.TenderCommandRequest(json_payload=b'{}'), object())
     error = json.loads(reply.json_payload)["error"]
     assert error["status"] == 409 and error["code"] == "REQUEST_CONFLICT"

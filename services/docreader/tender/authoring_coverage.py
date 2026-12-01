@@ -384,7 +384,7 @@ def knowledge_answer(target, rules, *, kind="narrative", purpose=None):
 
 
 def open_proposal_title(form):
-    from docreader.tender.directory_compile import _FORMAT_ITEM
+    from docreader.tender.directory.compiler import _FORMAT_ITEM
 
     if (form.get("kind") != "form" or not form.get("manual_fill") or form.get("support_origins") != ["tender"]
             or any(form.get(k) for k in ("template_refs", "response_table", "response_form_pending"))):
@@ -399,7 +399,7 @@ def open_proposal_title(form):
 
 def attach_w2_proposal_answers(outline):
     """Give an explicit proposal instruction a separate knowledge-backed response after placement."""
-    from docreader.tender.directory_compile import _FORMAT_ITEM
+    from docreader.tender.directory.compiler import _FORMAT_ITEM
 
     def attach(chapter):
         for child in chapter["children"]:

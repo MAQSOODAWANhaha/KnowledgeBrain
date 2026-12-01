@@ -5,7 +5,7 @@ from docreader.tender.authoring_coverage import (
     attach_knowledge_answer_slots, blank_knowledge_answer, build_ledger,
     exclude_tender_materials, plan_queries,
 )
-from docreader.tender.directory_compile import compile_directory, outline_from_compiled, reading_payload
+from docreader.tender.directory.compiler import compile_directory, outline_from_compiled, reading_payload
 from test_directory_compile import docs, item, node, plan
 
 
@@ -56,7 +56,7 @@ def test_answer_slot_is_separate_and_queries_only_the_clause():
 async def test_generate_document_leaves_the_answer_blank_when_knowledge_is_the_tender(tmp_path):
     from docreader.integrations.artifacts import ArtifactStore
     from docreader.llm.budget import RequestBudget
-    from docreader.tender.authoring_pipeline import generate_document
+    from docreader.tender.authoring.pipeline import generate_document
     from docreader.tender.schema import AuthoringInput
 
     artifacts = ArtifactStore(tmp_path)

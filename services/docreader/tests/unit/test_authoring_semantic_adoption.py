@@ -11,7 +11,7 @@ import pytest
 from docreader.integrations.artifacts import ArtifactStore
 from docreader.llm.budget import RequestBudget
 from docreader.llm.request import ModelContractError, ModelWorkUnitExhausted, build_request
-from docreader.tender.authoring_pipeline import _adopt_reviewed, generate_document
+from docreader.tender.authoring.pipeline import _adopt_reviewed, generate_document
 from docreader.tender.authoring_revision import revise_units
 from docreader.tender.schema import AuthoringReviewResponse
 from docreader.tests.submission_responses import assemble_independent_candidates

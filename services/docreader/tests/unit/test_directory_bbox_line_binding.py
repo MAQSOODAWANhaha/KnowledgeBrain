@@ -5,7 +5,7 @@ from xml.sax.saxutils import escape
 
 import pytest
 
-from docreader.tender import directory_compile as compiler
+from docreader.tender.directory import layout as compiler
 
 
 def bind(monkeypatch, lines, boxes, rectangles=None):

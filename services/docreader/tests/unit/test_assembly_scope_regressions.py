@@ -2,7 +2,7 @@
 
 import pytest
 
-from docreader.tender import authoring_pipeline as pipeline
+from docreader.tender.authoring import pipeline as pipeline
 from docreader.tender.authoring import _OutlineContext
 import test_assembly_candidate_scope as scope_fixture
 from test_assembly_candidate_scope import organize, split, text_of

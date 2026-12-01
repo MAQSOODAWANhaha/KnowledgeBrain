@@ -164,11 +164,7 @@ services:
       python-tender-init:
         condition: service_completed_successfully
     healthcheck:
-      test:
-        [
-          "CMD-SHELL",
-          "python -c \"import socket;s=socket.create_connection(('127.0.0.1',int(__import__('os').environ['DOCREADER_GRPC_PORT'])),2);s.close()\"",
-        ]
+      test: ["CMD", "uv", "run", "--frozen", "--no-dev", "--no-sync", "python", "-m", "docreader.service_health"]
       interval: 10s
       timeout: 5s
       retries: 12

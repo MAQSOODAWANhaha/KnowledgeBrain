@@ -31,6 +31,10 @@ KnowledgeBrain Python 解析与招标桥接进程。协议 **仅 gRPC**（`servi
 
 Worker 通过 `DOCREADER_ADDR` 拨号。MinerU / Paddle HTTP 引擎配置在 Rust `docparser`，不在本进程。
 
+## 开发检查
+
+标准验证命令见[工程与验收标准](../../docs/code-standards.md#5-四级验收矩阵全项目适用严禁互相替代)。本地类型诊断使用 [Pyright 基线工具](scripts/pyright_baseline.py)。
+
 ## Source contract V2
 
 The public `Parser` / `BaseParser.parse` path publishes `metadata.source_contract`

@@ -8,7 +8,7 @@ from docx import Document
 import pytest
 
 from docreader.integrations.artifacts import ArtifactStore
-from docreader.tender.authoring_export import export_authoring_document
+from docreader.tender.authoring.export import export_authoring_document
 
 
 @pytest.mark.parametrize("volume_count", [1, 2])

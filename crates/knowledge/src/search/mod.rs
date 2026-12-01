@@ -1517,7 +1517,9 @@ mod tests {
         assert_eq!(noise.hits[0].match_type, "keyword");
         assert!(noise.hits[0].score >= 0.49);
 
-        let zh = assembly_pg(&pool, &mk_req("供气压力 千帕"), owner).await.unwrap();
+        let zh = assembly_pg(&pool, &mk_req("供气压力 千帕"), owner)
+            .await
+            .unwrap();
         assert_eq!(zh.hits.len(), 1);
         assert_eq!(zh.hits[0].id, c2);
         assert!(zh.hits[0].score >= 0.33);

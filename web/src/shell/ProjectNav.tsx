@@ -81,7 +81,7 @@ function ProjectCard({ project, step }: { project: BidProjectView; step: Authori
 type Stage = { pill?: string; tone?: Tone; done: boolean };
 function stages(view: WorkbenchView | null): Record<AuthoringStep, Stage> {
   const analysis = view?.analysis;
-  const latest = view?.versions.reduce((max, item) => Math.max(max, item.revision), 0) ?? 0;
+  const latest = view?.latest_word_revision;
   const gaps = view?.gaps.length ?? 0;
   return {
     files: { pill: view ? `${view.documents.length} 份` : undefined, done: !!view?.documents.length },

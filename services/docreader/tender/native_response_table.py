@@ -34,7 +34,7 @@ def _source_clause_number(excerpt, repository):
 
 
 def prepare_native_response_table(artifacts, target, parts, *, repository):
-    from docreader.tender.directory_compile import _native_header_count
+    from docreader.tender.evidence.table_grid import native_header_count
 
     table = ResponseTable.model_validate(target['response_table']).model_dump()
     layout = table.get('native_layout')
@@ -53,7 +53,7 @@ def prepare_native_response_table(artifacts, target, parts, *, repository):
         raise NativeResponseTableRejected('重复填写区域超出原表。')
     header_count = part.get('header_row_count')
     if header_count is None:
-        header_count = _native_header_count(loaded['unit']) or 0
+        header_count = native_header_count(loaded['unit']) or 0
     if header_count > start:
         raise NativeResponseTableRejected('重复填写区域与已绑定的标题行重叠。')
     columns = [layout[key] for key in ('sequence_column', 'source_column', 'response_column', 'proof_column')]

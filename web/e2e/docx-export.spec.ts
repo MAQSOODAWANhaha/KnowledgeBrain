@@ -1,6 +1,27 @@
 import { expect, test } from "@playwright/test";
 import { draft, fixture, path, project } from "./tender.fixture";
 
+test("Word history loads on the delivery page and retries independently", async ({ page }) => {
+  const f = await fixture(page);
+  let reads = 0;
+  await page.route(`${path}/docx/versions`, async route => {
+    reads++;
+    if (reads === 1) {
+      await route.fulfill({ status: 503, json: { error: { message: "历史版本暂不可读" } } });
+      return;
+    }
+    await route.fulfill({ json: f.view.versions });
+  });
+  await f.ready();
+  expect(reads).toBe(0);
+  await page.getByTestId("wizard-export").click();
+  await expect(page.getByText(/历史版本暂不可读/)).toBeVisible();
+  await expect(page.getByText("尚无已保存稿件。")).toHaveCount(0);
+  await page.getByRole("button", { name: "重试读取历史" }).click();
+  await expect(page.getByRole("button", { name: "下载 DOCX v1" })).toBeVisible();
+  expect(reads).toBe(2);
+});
+
 test("generated, manual and recovered drafts download their own immutable Word version", async ({ page }) => {
   const f = await fixture(page);
   f.view.versions = [draft(), { ...draft("word-manual", 2), source: "manual" }, { ...draft("word-recovered", 3), source: "recovered" }];

@@ -6,7 +6,7 @@ from typing import Annotated, Any
 from pydantic import Field, ValidationError
 
 from docreader.llm.request import ModelBudgetError, ModelContractError, ModelWorkUnitExhausted
-from docreader.tender.directory_compile import _FORMAT_ITEM, _FORMAT_TOC, _ROLE_LABEL, bid_format_sections
+from docreader.tender.directory.compiler import _FORMAT_ITEM, _FORMAT_TOC, _ROLE_LABEL, bid_format_sections
 from docreader.tender.directory_sources import SourceRefs
 from docreader.tender.schema import Contract, NonnegativeInt, Text
 from docreader.tender.status import AuthoringTask
@@ -256,7 +256,7 @@ def _copy_windows(prepared, start, end):
 
 
 def _bare_annex(text):
-    from docreader.tender.directory_compile import _ANNEX_ONLY
+    from docreader.tender.directory.compiler import _ANNEX_ONLY
     return _ANNEX_ONLY.match(text) is not None
 
 
@@ -469,7 +469,7 @@ async def select_bid_format_plan(documents, budget, execute, identity):
     """
     import asyncio
 
-    from docreader.tender.authoring_pipeline import _ask, _fits, _plan
+    from docreader.tender.authoring.pipeline import _ask, _fits, _plan
 
     prepared = _Prepared(documents, identity)
     if not prepared.found:
@@ -581,7 +581,7 @@ def compile_bid_format_plan(plan, documents):
     """
     import json
 
-    from docreader.tender.directory_compile import compile_plans
+    from docreader.tender.directory.compiler import compile_plans
 
     order = [document['document_id'] for document in documents]
     entries = plan['composition']['entries']

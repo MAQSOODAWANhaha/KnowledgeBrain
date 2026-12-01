@@ -7,7 +7,7 @@ from docx.oxml.ns import qn
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from docreader.integrations.artifacts import ArtifactStore
-from docreader.tender.authoring_export import export_authoring_document
+from docreader.tender.authoring.export import export_authoring_document
 from docreader.tender.word_navigation import add_bookmark, bookmark_name, read_docx_outline
 
 _T = TypeVar("_T")

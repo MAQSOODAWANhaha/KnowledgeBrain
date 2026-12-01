@@ -80,6 +80,30 @@ class CiCheckDocsTest(unittest.TestCase):
             self.assertTrue(any("orphan doc" in e for e in errors), errors)
             self.assertTrue(any("reviewed-through" in e for e in errors), errors)
 
+    def test_lessons_line_limit_is_150(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            _make_minimal_valid_repo(root)
+            lessons = root / "LESSONS.md"
+            text = lessons.read_text(encoding="utf-8") + "Detail\n" * 148
+            lessons.write_text(text, encoding="utf-8")
+            self.assertEqual(ci_check_docs.check_repo(root), [])
+            lessons.write_text(text + "One more line\n", encoding="utf-8")
+            self.assertTrue(any("151 lines (limit 150)" in e for e in ci_check_docs.check_repo(root)))
+
+    def test_lessons_rule_limit_is_10(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            _make_minimal_valid_repo(root)
+            lessons = root / "LESSONS.md"
+            text = lessons.read_text(encoding="utf-8") + "\n## 活跃规则\n\n"
+            text += "".join(f"{number}. Rule\n" for number in range(1, 11))
+            text += "\n```text\n1. Quoted example\n```\n"
+            lessons.write_text(text, encoding="utf-8")
+            self.assertEqual(ci_check_docs.check_repo(root), [])
+            lessons.write_text(text + "\n11. One more rule\n", encoding="utf-8")
+            self.assertTrue(any("11 rules (limit 10)" in e for e in ci_check_docs.check_repo(root)))
+
     def test_catches_obsolete_docreader_port_and_patch_phrases(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)

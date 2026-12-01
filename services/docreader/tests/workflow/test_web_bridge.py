@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from types import SimpleNamespace
+from threading import Event
 from uuid import uuid4
 
 from docx import Document
@@ -18,7 +19,10 @@ from docreader.tests.database import initialize_schema
 
 from docreader.integrations.authoring import read_authoring_input
 from docreader.integrations.store import Conflict, InvalidConfirmation
-from docreader.integrations.web import WebBridge, WebError, _request_key, dispatch_authoring, execute_authoring_job, handle_command
+from docreader.integrations.web import WebBridge, WebError, _request_key
+from docreader.integrations.tender_bridge.commands import handle_command
+from docreader.jobs.authoring import execute_authoring_job
+from docreader.jobs.dispatcher import dispatch_authoring
 from docreader.jobs.settings import Settings
 from docreader.llm.config import ModelConfig, ModelEndpoint
 
@@ -93,6 +97,29 @@ async def test_upload_rejects_bytes_not_matching_registered_identity(runtime):
         await runtime.bridge.put_document(request, b"different bytes")
     with pytest.raises(WebError, match="尚未登记"):
         await runtime.bridge.put_document({**request, "project_id": runtime.other}, data)
+
+
+async def test_manifest_keeps_unlinked_catalog_document_until_handoff_recovers(runtime):
+    pending = str(uuid4())
+    contents = b"pending attachment"
+    async with runtime.bridge.store.transaction() as conn:
+        await conn.execute("INSERT INTO tender_documents VALUES(%s,%s,%s,%s,%s,%s)",
+                           (pending, runtime.project, "附件.txt", "text/plain",
+                            hashlib.sha256(contents).hexdigest(), len(contents)))
+    with pytest.raises(WebError) as unavailable:
+        await runtime.bridge.manifest(runtime.project)
+    assert unavailable.value.code == "TENDER_SOURCE_HANDOFF_REQUIRED"
+    ready, _ = await upload(runtime)
+    registered = await runtime.bridge.manifest(runtime.project)
+    documents = {row["document_id"]: row for row in registered["documents"]}
+    assert set(documents) == {ready["document_id"], pending}
+    assert not documents[pending].get("original_ref")
+    assert any(issue["code"] == "tender_source_handoff_incomplete" and issue["document_id"] == pending
+               and issue["blocking"] for issue in registered["issues"])
+    await runtime.bridge.put_document(payload(runtime, "document.put", document_id=pending), contents)
+    recovered = await runtime.bridge.manifest(runtime.project)
+    assert recovered["issues"] == []
+    assert all(doc.get("original_ref") for doc in recovered["documents"])
 
 
 async def test_source_and_job_relations_cannot_cross_projects(runtime):
@@ -716,6 +743,36 @@ async def test_dispatch_failure_is_recoverable_and_preserves_execution_id(runtim
     assert await dispatch_authoring(runtime.bridge.store, sent.append) == 1
     assert sent == [execution_id]
     assert await dispatch_authoring(runtime.bridge.store, sent.append) == 0
+
+
+@pytest.mark.parametrize("new_status", ["published", "succeeded", "cancelled"])
+async def test_stale_dispatch_failure_cannot_revoke_newer_state(runtime, monkeypatch, new_status):
+    configured(monkeypatch)
+    await upload(runtime)
+    result = await runtime.bridge.start_authoring(payload(runtime, request_key="dispatch-fence"))
+    execution_id = result["authoring"]["execution_id"]
+    started, release = Event(), Event()
+
+    def old_send(_execution_id):
+        started.set()
+        release.wait(timeout=10)
+        raise ConnectionError("old publish failed")
+
+    old_dispatch = asyncio.create_task(dispatch_authoring(runtime.bridge.store, old_send))
+    try:
+        assert await asyncio.to_thread(started.wait, 5)
+        async with runtime.bridge.store.transaction() as conn:
+            await conn.execute("UPDATE tender_authoring_jobs SET claim_until = now() - interval '1 second' "
+                               "WHERE execution_id = %s", (execution_id,))
+        assert await dispatch_authoring(runtime.bridge.store, lambda _: None) == 1
+        if new_status != "published":
+            async with runtime.bridge.store.transaction() as conn:
+                await conn.execute("UPDATE tender_authoring_jobs SET status = %s WHERE execution_id = %s",
+                                   (new_status, execution_id))
+    finally:
+        release.set()
+        await old_dispatch
+    assert (await runtime.bridge.job(runtime.project, execution_id))["status"] == new_status
 
 
 async def test_resume_uses_same_job_and_replaying_resume_does_not_requeue_again(runtime, monkeypatch):

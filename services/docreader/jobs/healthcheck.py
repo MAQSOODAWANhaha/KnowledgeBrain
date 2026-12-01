@@ -31,7 +31,7 @@ _CORE_QUERIES = (
     "SELECT request_id,execution_id,status,metadata,usage FROM tender_authoring_model_requests LIMIT 0",
     "SELECT document_id,project_id,original_ref FROM tender_document_sources LIMIT 0",
     "SELECT run_id,project_id,request_key,source_only FROM tender_project_analyses LIMIT 0",
-    "SELECT execution_id,project_id,run_id,payload,status,claim_until,resume_keys,created_at FROM tender_authoring_jobs LIMIT 0",
+    "SELECT execution_id,project_id,run_id,payload,status,claim_token,claim_until,resume_keys,created_at FROM tender_authoring_jobs LIMIT 0",
     "SELECT revision_id,project_id,revision,parent_id,execution_id,outline_ref,request_key,request_digest FROM tender_outline_revisions LIMIT 0",
     "SELECT id,project_id,execution_id,revision,parent_version_id,source,object_ref,content_sha256,outline FROM tender_draft_versions LIMIT 0",
     "SELECT id,project_id,base_version_id,owner_user_id,mode,request_key,request_sha256,closed_at FROM tender_editor_sessions LIMIT 0",

@@ -7,8 +7,8 @@ from docx import Document
 import lxml.etree as etree
 
 from docreader.integrations.artifacts import ArtifactStore
-from docreader.tender.authoring_export import export_authoring_document
-from docreader.tender.directory_compile import compile_directory, outline_from_compiled
+from docreader.tender.authoring.export import export_authoring_document
+from docreader.tender.directory.compiler import compile_directory, outline_from_compiled
 from docreader.tender.evidence.references import SourceIndex
 from test_directory_compile import item, node, plan
 
@@ -152,7 +152,7 @@ def test_only_the_selected_later_table_repeats_its_header_in_the_docx(tmp_path):
 
 
 def _exported_text(tmp_path, monkeypatch, evidence):
-    from docreader.tender import directory_compile as module
+    from docreader.tender.directory import layout as module
 
     pages = ['投标函\n\uf052已核对\n']
     raw = {'source_contract': {'glyph_normalizations': evidence}, 'units': []}
@@ -274,7 +274,7 @@ def _mixed_private_pdf():
 
 
 async def test_word_keeps_an_unverified_copy_of_a_verified_private_character(tmp_path):
-    from docreader.tender.directory_compile import documents_from_frozen
+    from docreader.tender.directory.compiler import documents_from_frozen
     from docreader.tender.evidence import freeze_sources
 
     artifacts = ArtifactStore(tmp_path)
@@ -316,7 +316,7 @@ def _checkbox_glyph(index, box, verified=True):
 
 
 def test_symbol_edits_follow_the_lower_glyph_when_the_stream_starts_there():
-    from docreader.tender.directory_compile import bind_symbol_edits
+    from docreader.tender.directory.layout import bind_symbol_edits
 
     lines = ['upper       \uf052', 'lower   \uf052']
     words = [
@@ -332,7 +332,7 @@ def test_symbol_edits_follow_the_lower_glyph_when_the_stream_starts_there():
 
 
 def test_symbol_edits_keep_layout_spaces_and_drop_ambiguous_boxes():
-    from docreader.tender.directory_compile import bind_symbol_edits
+    from docreader.tender.directory.layout import bind_symbol_edits
 
     line = 'name    \uf052'
     words = [(10, 10, 40, 22, 'name'), (90, 10, 102, 22, '\uf052')]
@@ -428,7 +428,7 @@ def _cid_symbol_font(writer, base, payload):
 
 async def test_word_binds_the_verified_symbol_when_the_content_stream_is_reversed(tmp_path):
     from subprocess import run
-    from docreader.tender.directory_compile import documents_from_frozen
+    from docreader.tender.directory.compiler import documents_from_frozen
     from docreader.tender.evidence import freeze_sources
 
     artifacts = ArtifactStore(tmp_path)

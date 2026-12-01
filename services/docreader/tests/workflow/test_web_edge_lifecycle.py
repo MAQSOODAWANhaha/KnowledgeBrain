@@ -5,7 +5,9 @@ from uuid import uuid4
 import pytest
 
 from docreader.integrations.store import Conflict
-from docreader.integrations.web import WebError, dispatch_authoring, handle_command
+from docreader.integrations.web import WebError
+from docreader.integrations.tender_bridge.commands import handle_command
+from docreader.jobs.dispatcher import dispatch_authoring
 from docreader.jobs.settings import Settings
 from docreader.tests.workflow.test_web_bridge import (
     configured, finish_outline, outline_tree, payload, runtime as runtime, upload,

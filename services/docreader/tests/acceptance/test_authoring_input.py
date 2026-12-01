@@ -11,7 +11,7 @@ from docreader.integrations.authoring import read_authoring_input
 from docreader.integrations.cli import run as cli_run
 from docreader.integrations.store import InvalidConfirmation
 from docreader.tender.authoring import _OutlineContext
-from docreader.tender.authoring_export import export_authoring_document
+from docreader.tender.authoring.export import export_authoring_document
 from docreader.tender.authoring_requirements import preserve_requirements
 
 from test_analysis import analysis_runtime as analysis_runtime, execute_analysis, result

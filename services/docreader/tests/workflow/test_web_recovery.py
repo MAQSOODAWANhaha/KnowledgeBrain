@@ -7,7 +7,8 @@ from uuid import uuid4
 import pytest
 from psycopg.types.json import Jsonb
 
-from docreader.integrations.web import WebError, handle_command
+from docreader.integrations.web import WebError
+from docreader.integrations.tender_bridge.commands import handle_command
 from docreader.integrations.web_recovery import analysis_recovery, retry_analysis
 from docreader.jobs.settings import Settings
 from docreader.tests.workflow.test_web_bridge import runtime as runtime

@@ -43,7 +43,7 @@ from docreader.llm.request import (
 from docreader.llm.usage import reported_usage
 from docreader.tender.authoring_execution import _OutlineModel
 from docreader.tender.authoring import OUTLINE_SOURCE_BINDING_CONTRACT
-from docreader.tender.authoring_pipeline import generate_document
+from docreader.tender.authoring.pipeline import generate_document
 from docreader.tender.bid_format_outline import BID_FORMAT_OUTLINE_CONTRACT
 from docreader.tender.item_placement import REQUIREMENT_CHAIN_CONTRACT
 from docreader.tender.schema import (

@@ -9,9 +9,9 @@ from docx import Document
 import pytest
 
 from docreader.integrations.artifacts import ArtifactStore
-from docreader.tender.authoring_pipeline import generate_document
-from docreader.tender.authoring_export import export_authoring_document
-from docreader.tender.directory_compile import (
+from docreader.tender.authoring.pipeline import generate_document
+from docreader.tender.authoring.export import export_authoring_document
+from docreader.tender.directory.compiler import (
     apply_requirements, compile_directory, DirectoryPlanRejected, note_missing_requirements, outline_from_compiled,
 )
 
@@ -51,7 +51,7 @@ async def test_source_cover_fields_survive_real_word_before_directory_without_fa
         calls.append(task)
         return validate({"findings": []})
 
-    from docreader.tender.directory_compile import documents_from_frozen
+    from docreader.tender.directory.compiler import documents_from_frozen
     frozen = artifacts.read_json(fixed["frozen_ref"])
     directory_documents = documents_from_frozen(artifacts, frozen)
     outline = artifacts.read_json(await generate_document(

@@ -7,7 +7,7 @@ from pypdf import PdfReader, PdfWriter
 from pypdf.generic import NameObject, create_string_object
 
 from docreader.integrations.artifacts import ArtifactStore
-from docreader.tender.directory_compile import compile_directory, documents_from_frozen, group_unread_images
+from docreader.tender.directory.compiler import compile_directory, documents_from_frozen, group_unread_images
 from docreader.tender.evidence import freeze_sources
 from test_directory_compile import item, node, plan
 from test_pdf_literal_freeze import pdf_bytes

@@ -201,7 +201,7 @@ async def test_material_identity_depends_on_content_and_source_not_query(tmp_pat
 
 
 async def test_scoped_hit_freezes_physical_row_and_derived_question_stays_a_lead(tmp_path):
-    from docreader.tender.authoring_pipeline import _task_materials
+    from docreader.tender.authoring.pipeline import _task_materials
 
     location = {"unit_id": "page:1:table:0", "physical": {"locator_kind": "page_table", "page_ordinal": 1,
                 "table_ordinal": 0}, "row_ordinal": 2, "start_byte": 100, "end_byte": 119}

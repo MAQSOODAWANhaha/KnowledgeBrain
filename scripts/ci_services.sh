@@ -32,10 +32,16 @@ stop_recorded() {
   if [[ ! -f "$names_file" ]]; then
     return 0
   fi
+  local failed=0
   while IFS= read -r name; do
     [[ -n "$name" ]] || continue
-    docker rm -f "$name" >/dev/null 2>&1 || true
+    if ! docker rm -f "$name" >/dev/null; then
+      failed=1
+    fi
   done < "$names_file"
+  if ((failed)); then
+    return 1
+  fi
   rm -f "$names_file"
 }
 

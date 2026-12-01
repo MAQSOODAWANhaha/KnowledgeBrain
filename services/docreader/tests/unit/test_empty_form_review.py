@@ -4,7 +4,7 @@ from copy import deepcopy
 
 import pytest
 
-from docreader.tender.authoring_pipeline import _review_record
+from docreader.tender.authoring.pipeline import _review_record
 
 
 @pytest.mark.parametrize('kind,knowledge,text,reviewed', [

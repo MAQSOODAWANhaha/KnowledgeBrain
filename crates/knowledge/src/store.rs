@@ -415,11 +415,4 @@ pub struct Span {
     pub duration_ms: Option<i64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ApiKey {
-    pub id: Uuid,
-    pub name: String,
-    pub key_hash: String,
-    pub prefix: String,
-    pub owner_user_id: Uuid,
-}
+pub use platform::ApiKey;

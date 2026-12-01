@@ -125,3 +125,15 @@ def test_checkpoint_write_probe_columns_match_the_installed_official_schema():
     columns = query.removeprefix("SELECT ").split(" FROM ", 1)[0].split(",")
     for column in columns:
         assert re.search(rf"\b{re.escape(column)}\s+(TEXT|INTEGER|BYTEA|JSONB)\b", definition, re.IGNORECASE), column
+def test_parser_and_tender_readiness_are_independent(monkeypatch):
+    from docreader import service_health
+    from grpc_health.v1 import health_pb2
+
+    health = service_health.DocReaderHealth()
+    parser = health_pb2.HealthCheckRequest(service=service_health.PARSER)
+    tender = health_pb2.HealthCheckRequest(service=service_health.TENDER)
+    monkeypatch.delenv("GRPC_AUTH_TOKEN", raising=False)
+    assert health.Check(parser, None).status == health_pb2.HealthCheckResponse.SERVING
+    assert health.Check(tender, None).status == health_pb2.HealthCheckResponse.NOT_SERVING
+    monkeypatch.setattr(service_health, "_check_tender", lambda: None)
+    assert health.Check(tender, None).status == health_pb2.HealthCheckResponse.SERVING

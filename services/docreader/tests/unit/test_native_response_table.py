@@ -12,7 +12,7 @@ from pydantic import ValidationError
 
 from docreader.integrations.artifacts import ArtifactStore
 from docreader.tender.authoring_excerpts import response_row_id
-from docreader.tender.authoring_export import export_authoring_document
+from docreader.tender.authoring.export import export_authoring_document
 from docreader.tender.evidence.references import SourceIndex, fragment, selector
 from docreader.tender.schema import ResponseTable, SourceExcerptRef
 
@@ -260,7 +260,7 @@ def test_manual_form_omits_both_row_fills_and_native_cell_fills_after_expansion(
 
 
 def test_native_expansion_reuses_pdf_row_heights_typography_widths_and_header(tmp_path, monkeypatch):
-    import docreader.tender.authoring_export as export
+    import docreader.tender.authoring.export as export
 
     artifacts = ArtifactStore(tmp_path)
     target, _, _ = case(artifacts)

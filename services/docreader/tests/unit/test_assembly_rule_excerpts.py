@@ -8,9 +8,9 @@ from docx import Document
 import pytest
 
 from docreader.llm.budget import RequestBudget
-from docreader.tender import authoring_pipeline as pipeline
+from docreader.tender.authoring import pipeline as pipeline
 from docreader.tender.authoring import _OutlineContext
-from docreader.tender.authoring_export import export_authoring_document
+from docreader.tender.authoring.export import export_authoring_document
 from docreader.tender.authoring_excerpts import load_source_excerpt
 from docreader.tests.submission_responses import assemble_independent_candidates
 from test_assembly_source_handoff import CONDITION, QUOTES, UNBOUND, UNRELATED

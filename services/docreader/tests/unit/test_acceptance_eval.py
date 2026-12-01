@@ -8,7 +8,7 @@ from docx import Document
 
 from docreader.integrations.artifacts import ArtifactStore
 from docreader.tender.acceptance_eval import evaluate_acceptance, main
-from docreader.tender.authoring_export import export_authoring_document
+from docreader.tender.authoring.export import export_authoring_document
 from docreader.tender.evidence.references import SourceIndex
 from docreader.tender.word_navigation import add_bookmark
 

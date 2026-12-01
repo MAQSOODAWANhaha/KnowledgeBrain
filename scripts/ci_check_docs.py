@@ -6,6 +6,8 @@ import argparse
 import pathlib
 import re
 import sys
+from fnmatch import fnmatch
+from os import walk
 
 IGNORED_DIRS = frozenset({
     ".git",
@@ -50,19 +52,25 @@ BACKTICK_REPO_PATH_RE = re.compile(
 TMP_PATH_RE = re.compile(r"/tmp/[A-Za-z0-9._/\-]+")
 PATCH_PHRASE_RE = re.compile(r"若旧句|本轮尚未|架构草案")
 LESSONS_CURSOR_RE = re.compile(r"<!--\s*reviewed-through:\s*\S+.*?-->")
+LESSONS_NUMBERED_RULE_RE = re.compile(r"^[0-9]+[.)][ \t]+", re.MULTILINE)
 RETIRED_LINE_RE = re.compile(r"已删除|已废止|retired|removed", re.IGNORECASE)
 KEBAB_DIR_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 KEBAB_FILE_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*\.[a-z0-9]+$")
 FORBIDDEN_DOC_NAME_RE = re.compile(r"(?:^python-|-phase\d+|\d{8})", re.IGNORECASE)
-LESSONS_MAX_LINES = 180
+LESSONS_MAX_LINES = 150
+LESSONS_MAX_RULES = 10
 
 
 def iter_markdown_files(root: pathlib.Path) -> list[pathlib.Path]:
-    return sorted(
-        p
-        for p in root.rglob("*.md")
-        if not any(part in IGNORED_DIRS for part in p.relative_to(root).parts)
-    )
+    matches: list[pathlib.Path] = []
+    for directory, subdirectories, filenames in walk(root):
+        subdirectories[:] = [name for name in subdirectories if name not in IGNORED_DIRS]
+        matches.extend(
+            pathlib.Path(directory, name)
+            for name in subdirectories + filenames
+            if fnmatch(name, "*.md")
+        )
+    return sorted(matches)
 
 
 def strip_fenced_code(text: str) -> str:
@@ -149,6 +157,9 @@ def check_repo(root: pathlib.Path) -> list[str]:
                 f"LESSONS.md has {len(lessons_lines)} lines (limit {LESSONS_MAX_LINES}); "
                 "promote recurring lessons to docs/code-standards.md or guard tests"
             )
+        rule_count = len(LESSONS_NUMBERED_RULE_RE.findall(strip_fenced_code(lessons_text)))
+        if rule_count > LESSONS_MAX_RULES:
+            errors.append(f"LESSONS.md has {rule_count} rules (limit {LESSONS_MAX_RULES})")
 
     if docs_readme.is_file():
         docs_readme_text = docs_readme.read_text(encoding="utf-8")

@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { ApiError, api, setToken, token } from "./api";
 import { Assets } from "./assets/Assets";
 import { ProjectList } from "./bid/ProjectList";
-import { Workbench } from "./bid/Workbench";
+import { Workbench } from "./bid/workbench/Workbench";
 import { Button } from "@astryxdesign/core/Button";
 import { Card } from "@astryxdesign/core/Card";
 import { Center } from "@astryxdesign/core/Center";

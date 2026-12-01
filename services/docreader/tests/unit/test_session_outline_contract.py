@@ -8,10 +8,10 @@ from docx import Document
 
 from docreader.integrations.artifacts import ArtifactStore
 from docreader.llm.budget import RequestBudget
-from docreader.tender import authoring_pipeline as pipeline
+from docreader.tender.authoring import pipeline as pipeline
 from docreader.tender.authoring_excerpts import load_source_excerpt
-from docreader.tender.authoring_export import export_authoring_document
-from docreader.tender.authoring_pipeline import generate_document
+from docreader.tender.authoring.export import export_authoring_document
+from docreader.tender.authoring.pipeline import generate_document
 
 from test_assembly_fallback_hierarchy import organize as failed_organize
 from test_authoring_pipeline_boundaries import snapshot

@@ -12,7 +12,7 @@ from pypdf import PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
 from docreader.integrations.artifacts import ArtifactStore
-from docreader.tender.authoring_export import export_authoring_document
+from docreader.tender.authoring.export import export_authoring_document
 from docreader.tender.evidence.references import SourceIndex
 from docreader.tender.word_navigation import bookmark_name
 

@@ -40,7 +40,7 @@ Python 初始化和 dispatcher 仅接收各自需要的存储、队列或数据�
 Unix socket 管理，TCP 使用 SCRAM；用户提供的应用账号无 superuser/建库/建角色权限，拥有应用
 schema，所有应用进程共享此账号。`migrate` 统一初始化业务表，API/Worker
 不执行 DDL。共享账号意味着不再有运行角色级权限隔离；业务授权、租约和引用保护仍保留。
-只支持全新数据库，不提供旧库兼容或升级；不接管、清库或重置旧账号。数据库不承担用户资源授权，不检查应用账号的固定权限布局。
+首次安装从空库初始化，已采用当前迁移链的实例按 [SQLx 版本迁移](../docs/platform/README.md#sqlx-版本迁移)升级。初始化不接管历史数据库或重置既有账号。用户资源授权由应用执行。
 
 Rust 从 `POSTGRES_HOST/PORT/DB/USER/PASSWORD` 安全组装一个连接；无需用户 URL 编码密码。
 完整 `DATABASE_URL` 属于外部/宿主高级覆盖，若同时设置 split 字段必须一致，否则拒绝。
@@ -74,14 +74,9 @@ ONLYOFFICE 不是招标分析和大纲生成的前置条件。需要编辑时显
 
 ## 数据库初始化与升级
 
-Python运行及Word版本映射统一在初始迁移 `20261028000003_tender.sql`，后续结构变化新增时间戳SQL。
-本次重建从全新数据库开始，不兼容此前未登记迁移的历史结构；采用新迁移链后支持正常增量升级。
+部署从空库初始化，后续由 `migrate` job 执行待应用版本。基线清单、SQLx 台账与文件维护规则见
+[SQLx 版本迁移](../docs/platform/README.md#sqlx-版本迁移)。
 修改迁移文件不授权对运行库执行迁移、清库或部署。
-
-`migrate` job 使用 SQLx按时间戳顺序执行 `migrations/`：初始三个版本依次建立平台、知识库和招标表，
-后续仅应用未执行版本。`_sqlx_migrations`保留版本和校验和；已执行文件不可改写。
-每份SQL独立事务，失败后从未完成版本重试。数据库不创建自定义业务函数或触发器。
-业务表由migrator统一拥有建表入口，API、Worker、Retention和Python请求不执行业务DDL或在线修复。
 
 ```bash
 cp deploy/.env.example deploy/.env
@@ -214,18 +209,25 @@ OnlyOffice 的浏览器 origin。
 
 失败任务通过现有重试/恢复接口继续，保留租约围栏、模型调用回执和已完成产物。Word 保存保留版本并发检查，缺少资料的响应位置继续留空。上传暂存与对象引用由业务事务登记，retention 负责无引用对象回收。
 
-当前流程与真实验收状态见 [Python 交接文档](../docs/tender/README.md#当前状态交接)。数据库变更仅支持全新初始化，不操作或清空已有业务库。
+当前流程与真实验收状态见 [Python 交接文档](../docs/tender/README.md#当前状态交接)。
 
 ## 健康与验收
 
 以下列出已有的健康接口和验证入口，不代表实际运行验收。
 
+填好最少配置后，在仓库根目录检查运行栈的 Compose 配置。
+
+```bash
+docker compose -f deploy/docker-compose.yml --env-file deploy/.env --profile runtime config -q
+```
+
 `schema-contract` 验证全新 DDL 与重复初始化行为，旧 catalog/receipt 漂移测试已删除。对象清理验收区分交接、实际消费和最终回收；不得削弱引用保护、幂等和失败恢复断言。
 
 - `GET /live`：进程存活；
 - `GET /ready`：PostgreSQL、维护门和 queue registry 可用；
+- DocReader Compose 探针调用 gRPC Health 的 `docreader.DocReader` 和 `docreader.TenderBridge`。解析服务报告自身就绪，招标桥接另核对显式鉴权和工作流数据库结构。
 - `GET /api/v1/ops/queues`：共享平台队列（不是招投标 V1 API）；
 - `crates/platform/tests/fresh_database_postgres.rs`：显式隔离空库验证当前业务表、无数据库业务授权函数与重复初始化。
 - Python workflow/acceptance：隔离 PostgreSQL 验证租约、回执、归属和编制流程，合成模型测试不等于真实模型质量验收。
 
-Release 必须由 named required jobs `schema-contract`, `queue-faults`, `outline-scripted-e2e`, `web-export-e2e`, `release-descriptor` 执行。依赖缺失、测试为零、ignored/skipped suite 或 cleanup 失败均使 job 失败；目前 CI 已接入 `schema-contract` 与 `queue-faults`，其余 required jobs 尚未齐备；只能称 development checks，不得称 release accepted。
+发布候选依赖 `schema-contract`、`queue-faults`、`outline-scripted-e2e` 和 `web-export-e2e`。大纲用隔离数据库和脚本模型执行，Web 检查版本化出件与显式导入的浏览器行为。依赖缺失、测试为零、跳过或清理失败均使门禁失败。默认分支通过后构建五个按提交标记的候选镜像。 `release-descriptor` 核对候选的注册表摘要并产出描述符；镜像发布按该组摘要更新 `latest`。

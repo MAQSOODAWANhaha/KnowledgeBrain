@@ -11,7 +11,7 @@ import pytest
 from docreader.integrations.artifacts import ArtifactStore
 from docreader.llm.budget import RequestBudget
 from docreader.llm.request import ModelWorkUnitExhausted
-from docreader.tender.authoring_pipeline import _adopt_reviewed, generate_document
+from docreader.tender.authoring.pipeline import _adopt_reviewed, generate_document
 from docreader.tests.submission_responses import assemble_independent_candidates, provided_template_ids
 
 from test_authoring_pipeline_boundaries import snapshot as source_snapshot
@@ -171,7 +171,7 @@ async def test_source_only_retrieval_and_semantic_empty_result_can_be_corrected(
 
 @pytest.mark.parametrize('text', ['', '冻结图片的可读OCR正文'])
 def test_ocr_support_uses_actual_text_once_instead_of_the_status_dictionary(tmp_path, monkeypatch, text):
-    from docreader.tender import authoring_pipeline as pipeline
+    from docreader.tender.authoring import pipeline as pipeline
     artifacts = ArtifactStore(tmp_path)
     ref = {'source_index_ref': artifacts.put_json({'fixture': 'image'}), 'unit_id': 'image1'}
     context = SimpleNamespace(payload={'rules': [], 'issues': []}, rules={}, sources={'range': [ref]}, input={'issues': []})
@@ -189,7 +189,7 @@ def test_ocr_support_uses_actual_text_once_instead_of_the_status_dictionary(tmp_
 
 
 async def test_basis_batches_never_resend_previous_batches_original_materials(tmp_path, monkeypatch):
-    from docreader.tender import authoring_pipeline as pipeline
+    from docreader.tender.authoring import pipeline as pipeline
     artifacts = ArtifactStore(tmp_path)
     original_batches = pipeline._batches
     observed = []

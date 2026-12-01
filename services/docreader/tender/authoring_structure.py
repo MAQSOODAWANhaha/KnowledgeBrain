@@ -65,7 +65,7 @@ _RULE_FIELDS = (
 
 
 def _rule_dispositions(context, issues):
-    from docreader.tender.authoring_pipeline import _json
+    from docreader.tender.authoring.pipeline import _json
 
     views = {rule["rule_id"]: rule for rule in context.payload["rules"]}
     by_ref = {
@@ -119,7 +119,7 @@ def _rule_dispositions(context, issues):
 def _structure_payload(artifacts, outline, units, *, outline_phase=False, template_bindings=None):
     from docreader.tender.source_body import validate_outline_source_bodies
     validate_outline_source_bodies(artifacts, outline)
-    from docreader.tender.authoring_pipeline import _constraint_context, _json
+    from docreader.tender.authoring.pipeline import _constraint_context, _json
     from docreader.tender.authoring_templates import (
         load_template_part,
         template_part_key,
@@ -635,7 +635,7 @@ async def review_structure(artifacts, outline, units, budget, execute, *, outlin
     request = build_request(budget.model, prompt, payload, task="authoring_structure",
                             reasoning_effort=budget.reasoning_effort)
     try:
-        from docreader.tender.authoring_pipeline import _plan, _replay
+        from docreader.tender.authoring.pipeline import _plan, _replay
 
         await _plan(execute, "authoring_structure", 1, "structure")
         hit, value = await _replay(execute, "authoring_structure", request, validate)

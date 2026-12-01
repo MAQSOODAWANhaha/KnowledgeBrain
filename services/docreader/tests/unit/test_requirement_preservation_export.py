@@ -11,7 +11,7 @@ from docx.oxml.ns import qn
 import pytest
 
 from docreader.integrations.artifacts import ArtifactStore
-from docreader.tender.authoring_export import export_authoring_document
+from docreader.tender.authoring.export import export_authoring_document
 
 from test_submission_export import chapter, grid, part, source, target, writing
 

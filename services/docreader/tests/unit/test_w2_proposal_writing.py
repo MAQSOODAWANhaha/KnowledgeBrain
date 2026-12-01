@@ -10,7 +10,7 @@ import pytest
 from docreader.llm.budget import RequestBudget
 from docreader.tender import authoring_coverage
 from docreader.tender.authoring_excerpts import load_source_excerpt
-from docreader.tender.authoring_pipeline import generate_document
+from docreader.tender.authoring.pipeline import generate_document
 from docreader.tender.bid_format_outline import BID_FORMAT_OUTLINE_CONTRACT
 from docreader.tender.item_placement import REQUIREMENT_CHAIN_CONTRACT
 from docreader.tender.outline_edit import apply_outline_edit

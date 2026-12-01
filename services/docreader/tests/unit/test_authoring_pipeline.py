@@ -6,7 +6,7 @@ import json
 from docreader.integrations.artifacts import ArtifactStore
 from docreader.llm.budget import RequestBudget
 from docreader.llm.request import ModelWorkUnitExhausted
-from docreader.tender.authoring_pipeline import (
+from docreader.tender.authoring.pipeline import (
     bind_writing_response, plan_writing_tasks, prepare_materials, generate_document,
 )
 from docreader.tests.submission_responses import assemble_independent_candidates
@@ -122,7 +122,7 @@ async def test_run_limit_refusal_leaves_named_placeholders_after_stage_plans(tmp
 
 async def test_cross_batch_assembly_merges_targets_and_preserves_manual_instance(monkeypatch, tmp_path):
     from types import SimpleNamespace
-    import docreader.tender.authoring_pipeline as pipeline
+    import docreader.tender.authoring.pipeline as pipeline
     from docreader.tender.evidence.references import EvidenceRepository
 
     artifacts = ArtifactStore(tmp_path)

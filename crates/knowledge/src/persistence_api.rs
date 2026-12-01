@@ -164,36 +164,4 @@ pub async fn load_wiki_page(
     row.as_ref().map(wiki_page_from_row).transpose()
 }
 
-fn api_key_from_row(r: sqlx::postgres::PgRow) -> Result<crate::ApiKey, sqlx::Error> {
-    Ok(crate::ApiKey {
-        id: r.try_get("id")?,
-        name: r.try_get("name")?,
-        key_hash: r.try_get("key_hash")?,
-        prefix: r.try_get("prefix")?,
-        owner_user_id: r.try_get("owner_user_id")?,
-    })
-}
-
-pub async fn load_api_key(pool: &PgPool, id: Uuid) -> Result<Option<crate::ApiKey>, sqlx::Error> {
-    let row = sqlx::query(
-        "SELECT id, name, key_hash, prefix, owner_user_id FROM platform_api_keys WHERE id = $1",
-    )
-    .bind(id)
-    .fetch_optional(pool)
-    .await?;
-    row.map(api_key_from_row).transpose()
-}
-
-pub async fn list_api_keys_for_user(
-    pool: &PgPool,
-    owner_user_id: Uuid,
-) -> Result<Vec<crate::ApiKey>, sqlx::Error> {
-    let rows = sqlx::query(
-        "SELECT id, name, key_hash, prefix, owner_user_id
-         FROM platform_api_keys WHERE owner_user_id = $1 ORDER BY created_at",
-    )
-    .bind(owner_user_id)
-    .fetch_all(pool)
-    .await?;
-    rows.into_iter().map(api_key_from_row).collect()
-}
+pub use platform::{list_api_keys_for_user, load_api_key};

@@ -12,11 +12,11 @@ from docreader.llm.budget import RequestBudget
 from docreader.llm.request import ModelContractError
 from docreader.llm.wire import WirePayload
 from docreader.tender.authoring import validate_outline_references
-from docreader.tender.authoring_export import export_authoring_document
+from docreader.tender.authoring.export import export_authoring_document
 from docreader.tender.authoring_excerpts import bind_source_excerpts, load_source_excerpt
 from docreader.tender.authoring_fragments import split_writing_task
-from docreader.tender import authoring_pipeline as pipeline
-from docreader.tender.authoring_pipeline import generate_document
+from docreader.tender.authoring import pipeline as pipeline
+from docreader.tender.authoring.pipeline import generate_document
 from docreader.tender.authoring_templates import prepare_template_parts
 from docreader.tender.authoring_view import compact_assembly_payload, compact_structure_payload
 from docreader.tender.schema import OutlineResponse

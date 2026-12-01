@@ -6,7 +6,8 @@ import json
 import pytest
 
 from docreader.llm.budget import RequestBudget
-from docreader.tender import authoring_pipeline as pipeline, authoring_structure
+from docreader.tender import authoring_structure
+from docreader.tender.authoring import pipeline as pipeline
 from docreader.tender.authoring_view import compact_assembly_payload
 from test_authoring_compact_view import native_grid, payload as assembly_payload
 from test_structure_compact_view import PROMPT, payload as structure_payload

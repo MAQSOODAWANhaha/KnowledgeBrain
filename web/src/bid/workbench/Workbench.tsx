@@ -4,18 +4,18 @@ import { Toolbar } from "@astryxdesign/core/Toolbar";
 import { Link } from "@astryxdesign/core/Link";
 import { Code } from "@astryxdesign/core/Code";
 import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
-import { ApiError, createMutationAttempt, type MutationAttempt } from "../api";
-import { PageHeader } from "../shell/PageHeader";
-import { projectPanel } from "../shell/ProjectNav";
-import { guardHashNavigation, parseBidRoute, useHash } from "../hash";
-import { Shell } from "../Shell";
-import { authoringHref, type AuthoringStep } from "./authoring/routes";
-import { DocxEditor, type DocxEditorHandle } from "./authoring/DocxEditor";
-import { OutlinePlanner } from "./authoring/OutlinePlanner";
-import type { WordNavigationRequest, WordNavigationResult } from "./authoring/wordNavigation";
-import { TENDER_INPUT_ACCEPT } from "./authoring/media";
-import type { DocxCurrent, DocxIdentity } from "./api/docx";
-import { downloadTenderFile, downloadTenderPdf, executionError, tenderApi, tenderDocxApi, type DocumentStart, type TenderChapter, type TenderDocxCurrent, type TenderDraft, type WorkbenchView, type TenderDocument } from "./api/workbench";
+import { ApiError, createMutationAttempt, type MutationAttempt } from "../../api";
+import { PageHeader } from "../../shell/PageHeader";
+import { projectPanel } from "../../shell/ProjectNav";
+import { guardHashNavigation, parseBidRoute, useHash } from "../../hash";
+import { Shell } from "../../Shell";
+import { authoringHref, type AuthoringStep } from "../authoring/routes";
+import { DocxEditor, type DocxEditorHandle } from "../authoring/DocxEditor";
+import { OutlinePlanner } from "../authoring/OutlinePlanner";
+import type { WordNavigationRequest, WordNavigationResult } from "../authoring/wordNavigation";
+import { TENDER_INPUT_ACCEPT } from "../authoring/media";
+import type { DocxCurrent, DocxIdentity } from "../api/docx";
+import { downloadTenderFile, downloadTenderPdf, executionError, tenderApi, tenderDocxApi, type DocumentStart, type TenderChapter, type TenderDocxCurrent, type TenderDraft, type TenderDocument } from "../api/workbench";
 import { Badge } from "@astryxdesign/core/Badge";
 import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
@@ -36,17 +36,18 @@ import { VStack } from "@astryxdesign/core/VStack";
 import { PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen } from "lucide-react";
 import { FileInput } from "@astryxdesign/core/FileInput";
 import { pixel, Table } from "@astryxdesign/core/Table";
-import { GuideScreen } from "../guide/GuideScreen";
+import { GuideScreen } from "../../guide/GuideScreen";
 import { AnalysisPane, analysisTabs, ChapterInspector, ChapterTree, flattenChapters, ItemDetail, itemKey, itemPlacements, type Placement } from "./WorkbenchPanels";
-import { AnalysisReview } from "./AnalysisReview";
-import { AnalysisRecovery } from "./AnalysisRecovery";
-import { ChapterRevision } from "./authoring/ChapterRevision";
-import { PendingQueue } from "./authoring/PendingQueue";
-import { SavedWordReview } from "./authoring/SavedWordReview";
-import { KnowledgeSelection, type KnowledgeSelection as KnowledgeChoice } from "./KnowledgeSelection";
-import { analysisBadge, inProgress, executionStatus } from "./executionStatus";
-import { ExecutionReport } from "./ExecutionReport";
-import { TaskProgress } from "./TaskProgress";
+import { AnalysisReview } from "../AnalysisReview";
+import { AnalysisRecovery } from "../AnalysisRecovery";
+import { ChapterRevision } from "../authoring/ChapterRevision";
+import { PendingQueue } from "../authoring/PendingQueue";
+import { SavedWordReview } from "../authoring/SavedWordReview";
+import { KnowledgeSelection, type KnowledgeSelection as KnowledgeChoice } from "../KnowledgeSelection";
+import { analysisBadge, inProgress, executionStatus } from "../executionStatus";
+import { ExecutionReport } from "../ExecutionReport";
+import { useWorkbenchSnapshot } from "./useWorkbenchSnapshot";
+import { TaskProgress } from "../TaskProgress";
 
 const fileKind = (document: TenderDocument) => {
   const name = document.file_name.toLowerCase();
@@ -56,9 +57,14 @@ const fileKind = (document: TenderDocument) => {
   return name.split(".").pop()?.toUpperCase() ?? "文件";
 };
 const fileSize = (bytes: number) => bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)} MB` : `${Math.ceil(bytes / 1024)} KB`;
-const readStatus = (document: TenderDocument) => document.parse_status
-  ? <Badge variant={/fail|error/.test(document.parse_status) ? "error" : /ready|complete|succeed/.test(document.parse_status) ? "success" : "neutral"} label={document.parse_status} />
-  : <Badge variant="info" label="已上传，执行时读取" />;
+const canRetrySource = (document: TenderDocument) => document.source_status === "pending" || document.source_status === "failed";
+function readStatus(document: TenderDocument) {
+  if (document.source_status === "pending") return <Badge variant="warning" label="待交接" />;
+  if (document.source_status === "failed") return <Badge variant="error" label="交接失败" />;
+  return document.parse_status
+    ? <Badge variant={/fail|error/.test(document.parse_status) ? "error" : /ready|complete|succeed/.test(document.parse_status) ? "success" : "neutral"} label={document.parse_status} />
+    : <Badge variant="info" label="已上传，执行时读取" />;
+}
 
 function ProjectFiles({ documents, selectedId, onSelect }: { documents: TenderDocument[]; selectedId?: string; onSelect(id: string): void }) {
   return <Table hasHover idKey="id" data={documents} columns={[
@@ -70,7 +76,10 @@ function ProjectFiles({ documents, selectedId, onSelect }: { documents: TenderDo
   ]} />;
 }
 
-function FileDetail({ document, download }: { document: TenderDocument; download(url: string, name: string): Promise<void> }) {
+function FileDetail({ document, download, onRetry, busy }: {
+  document: TenderDocument; download(url: string, name: string): Promise<void>; onRetry?: () => void; busy: boolean;
+}) {
+  const digest = document.sha256 ?? document.content_sha256;
   return <Card padding={0} role="region" aria-label="文件详情">
     <VStack gap={0}>
       <Toolbar label="文件详情标题" dividers={["bottom"]} startContent={<Text weight="semibold" maxLines={1}>{document.file_name}</Text>} />
@@ -79,10 +88,11 @@ function FileDetail({ document, download }: { document: TenderDocument; download
           <MetadataListItem label="类型">{fileKind(document)}</MetadataListItem>
           <MetadataListItem label="大小">{fileSize(document.byte_length)}</MetadataListItem>
           <MetadataListItem label="状态">{readStatus(document)}</MetadataListItem>
-          {document.content_sha256 && <MetadataListItem label="指纹"><Code>{document.content_sha256.slice(0, 16)}</Code></MetadataListItem>}
+          {digest && <MetadataListItem label="指纹"><Code>{digest.slice(0, 16)}</Code></MetadataListItem>}
         </MetadataList>
         <HStack gap={2}>
           {document.download_url && <Button variant="secondary" label="下载原件" onClick={() => void download(document.download_url!, document.file_name)} />}
+          {onRetry && <Button variant="secondary" label="重试交接" isDisabled={busy} onClick={onRetry} />}
         </HStack>
       </VStack>
     </VStack>
@@ -112,19 +122,39 @@ function SavedPdfDownload({ projectId, version }: { projectId: string; version: 
   </>;
 }
 
-function SavedVersions({ projectId, versions, currentId, busy, unsafe, ended, download, select }: {
-  projectId: string; versions: WorkbenchView["versions"]; currentId?: string; busy: boolean; unsafe: boolean; ended: boolean;
-  download(url: string, name: string): Promise<void>; select(version: WorkbenchView["versions"][number]): void;
+function SavedVersions({ projectId, latestRevision, currentId, busy, unsafe, ended, download, select }: {
+  projectId: string; latestRevision: number | null; currentId?: string; busy: boolean; unsafe: boolean; ended: boolean;
+  download(url: string, name: string): Promise<void>; select(version: TenderDraft): void;
 }) {
-  return <Table data={versions} idKey="id" columns={[
-    { key: "revision", header: "版本", width: pixel(150), renderCell: (version) => <HStack gap={2} vAlign="center"><Text weight="semibold">v{version.revision}</Text>{version.id === currentId && <Badge variant="info" label="当前稿" />}</HStack> },
-    { key: "source", header: "来源", renderCell: (version) => version.source === "manual" ? "人工保存稿" : version.source === "recovered" ? "会话恢复稿（待核对）" : "编制生成稿" },
-    { key: "download_url", header: "文件", renderCell: (version) => <HStack gap={2} wrap="wrap" vAlign="center">
-      <Button size="sm" variant="ghost" label={`下载 DOCX v${version.revision}`} onClick={() => void download(version.download_url, `投标文件-v${version.revision}.docx`)} />
-      <SavedPdfDownload projectId={projectId} version={version} />
-      {version.id !== currentId && <Button size="sm" variant="ghost" label={`选为当前稿 v${version.revision}`} isDisabled={busy || unsafe || ended} onClick={() => select(version)} />}
-    </HStack> },
-  ]} />;
+  const [versions, setVersions] = useState<TenderDraft[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [retry, setRetry] = useState(0);
+  useEffect(() => {
+    const controller = new AbortController();
+    setError(null);
+    tenderApi.wordHistory(projectId, controller.signal).then(history => {
+      if (!controller.signal.aborted) setVersions(history);
+    }).catch(ex => {
+      if (!controller.signal.aborted) setError(ex instanceof Error ? ex.message : "历史版本读取失败");
+    });
+    return () => controller.abort();
+  }, [projectId, latestRevision, retry]);
+
+  return <>
+    {error && <Banner role="alert" status="error" title={error}
+      endContent={<Button label="重试读取历史" size="sm" onClick={() => setRetry(value => value + 1)} />} />}
+    {versions === null && !error && <Center minHeight={120}><Spinner label="正在读取历史版本" /></Center>}
+    {versions?.length === 0 && !error && <EmptyState title="尚无已保存稿件。" description="在标书编制中生成正文后，已保存版本会列在这里。" />}
+    {!!versions?.length && <Table data={versions} idKey="id" columns={[
+      { key: "revision", header: "版本", width: pixel(150), renderCell: (version) => <HStack gap={2} vAlign="center"><Text weight="semibold">v{version.revision}</Text>{version.id === currentId && <Badge variant="info" label="当前稿" />}</HStack> },
+      { key: "source", header: "来源", renderCell: (version) => version.source === "manual" ? "人工保存稿" : version.source === "recovered" ? "会话恢复稿（待核对）" : "编制生成稿" },
+      { key: "download_url", header: "文件", renderCell: (version) => <HStack gap={2} wrap="wrap" vAlign="center">
+        <Button size="sm" variant="ghost" label={`下载 DOCX v${version.revision}`} onClick={() => void download(version.download_url, `投标文件-v${version.revision}.docx`)} />
+        <SavedPdfDownload projectId={projectId} version={version} />
+        {version.id !== currentId && <Button size="sm" variant="ghost" label={`选为当前稿 v${version.revision}`} isDisabled={busy || unsafe || ended} onClick={() => select(version)} />}
+      </HStack> },
+    ]} />}
+  </>;
 }
 
 type PendingAction = { kind: "analysis" | "authoring"; attempt: MutationAttempt; body?: DocumentStart | Record<string, never> };
@@ -136,11 +166,9 @@ export function Workbench({ email }: { email: string }) {
 }
 
 function ProjectWorkbench({ email, projectId, step }: { email: string; projectId: string; step: AuthoringStep }) {
-  const [view, setView] = useState<WorkbenchView | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const { view, fileCatalog, error, reload, retryRead, invalidate } = useWorkbenchSnapshot(projectId, step);
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [retry, setRetry] = useState(0);
   const [wordUnsafe, setWordUnsafe] = useState(false);
   const [outlineUnsafe, setOutlineUnsafe] = useState(false);
   const [analysisUnsafe, setAnalysisUnsafe] = useState(false);
@@ -215,32 +243,15 @@ function ProjectWorkbench({ email, projectId, step }: { email: string; projectId
       return item && ["analysis", "authoring"].includes(item.kind) && typeof item.attempt?.idempotencyKey === "string" ? item : null;
     } catch { return null; }
   });
-  const mounted = useRef(true);
-  const readRequest = useRef(0);
-  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
-  const reload = useCallback(async (signal?: AbortSignal) => {
-    const request = ++readRequest.current;
-    try {
-      const result = await tenderApi.workbench(projectId, signal);
-      if (signal?.aborted || !mounted.current || request !== readRequest.current) return;
-      setView(result); setError(null);
-      setAuthoringMode(current => current ?? (result.current_docx ? "body" : "outline"));
-      if (result.current_docx) {
-        const draft = result.current_docx;
-        setOpenRequest(current => current ?? { id: draft.id, mode: "view", expected: { version_id: draft.id, docx_sha256: draft.sha256 } });
-      }
-      setSelectedId(current => current ?? flattenChapters(result.current_docx?.outline?.chapters ?? result.outline?.chapters ?? [])[0]?.chapter_id ?? null);
-    } catch (ex) {
-      if (!signal?.aborted && mounted.current && request === readRequest.current) setError(ex instanceof Error ? ex.message : "工作台读取失败，请重试。");
-    }
-  }, [projectId]);
   useEffect(() => {
-    const abort = new AbortController();
-    let timer: ReturnType<typeof setTimeout>;
-    const read = async () => { await reload(abort.signal); if (!abort.signal.aborted) timer = setTimeout(() => void read(), 5000); };
-    void read();
-    return () => { abort.abort(); clearTimeout(timer); };
-  }, [reload, retry]);
+    if (!view) return;
+    setAuthoringMode(current => current ?? (view.current_docx ? "body" : "outline"));
+    if (view.current_docx) {
+      const draft = view.current_docx;
+      setOpenRequest(current => current ?? { id: draft.id, mode: "view", expected: { version_id: draft.id, docx_sha256: draft.sha256 } });
+    }
+    setSelectedId(current => current ?? flattenChapters(view.current_docx?.outline?.chapters ?? view.outline?.chapters ?? [])[0]?.chapter_id ?? null);
+  }, [view]);
   useEffect(() => {
     const hasPendingDirty = pendingQueueUnsafe || pendingNotesDirty;
     if (!outlineUnsafe && !analysisUnsafe && !recoveryUnsafe && !revisionUnsafe && !savedReviewUnsafe && !hasPendingDirty) return;
@@ -282,7 +293,7 @@ function ProjectWorkbench({ email, projectId, step }: { email: string; projectId
     const action = pending ?? { kind, attempt: createMutationAttempt(), body: requestBody };
     try { sessionStorage.setItem(actionKey, JSON.stringify(action)); }
     catch { setNotice("无法保存任务恢复信息，本次尚未发送。请检查浏览器存储后重试。"); return false; }
-    readRequest.current++; setPending(action); setBusy(true); setNotice(null);
+    invalidate(); setPending(action); setBusy(true); setNotice(null);
     try {
       await tenderApi.start(projectId, kind, action.attempt, action.body ?? {});
       sessionStorage.removeItem(actionKey); setPending(null); await reload();
@@ -295,20 +306,39 @@ function ProjectWorkbench({ email, projectId, step }: { email: string; projectId
     } finally { setBusy(false); }
   }
   async function upload(files: File[]) {
-    if (!files.length || busy || view?.project.status === "ended") return;
-    readRequest.current++; setBusy(true); setNotice(null); setUploading(files.map(file => file.name));
+    if (!files.length || busy || !view || error || view.project.status === "ended") return;
+    invalidate(); setBusy(true); setNotice(null); setUploading(files.map(file => file.name));
     try {
       for (const file of files) {
-        await tenderApi.upload(projectId, file, createMutationAttempt());
+        await tenderApi.upload(projectId, file);
         setUploading(current => current.filter(name => name !== file.name));
       }
-    } catch (ex) { setNotice(`上传未全部确认，请核对文件列表。${ex instanceof Error ? ex.message : ""}`); }
-    finally { setBusy(false); setUploading([]); await reload(); }
+    } catch (ex) { setNotice(`上传未全部确认，请核对文件列表。可重新选择尚未确认的文件继续上传。${ex instanceof Error ? ex.message : ""}`); }
+    finally { await reload(); setBusy(false); setUploading([]); }
+  }
+  async function retrySource(id: string) {
+    if (busy) return;
+    invalidate(); setBusy(true); setNotice(null);
+    try { await tenderApi.retryDocumentSource(projectId, id); }
+    catch (ex) { setNotice(ex instanceof Error ? ex.message : "交接结果尚未确认，请重试。"); }
+    finally { await reload(); setBusy(false); }
+  }
+  async function importGenerated() {
+    if (busy || !view?.generated_docx || view.project.status === "ended") return;
+    invalidate(); setBusy(true); setNotice(null);
+    try {
+      await tenderApi.importGenerated(projectId, view.generated_docx);
+      await reload();
+    } catch (ex) {
+      setNotice(ex instanceof Error ? ex.message : "生成稿导入尚未确认，请重试。");
+    } finally {
+      setBusy(false);
+    }
   }
   async function selectDraft(draft: TenderDraft) {
     if (busy || view?.project.status === "ended") return;
     if (unsafe) { setNotice("请先保存并确认当前修改，再查看另一份稿件。"); return; }
-    readRequest.current++; setBusy(true); setNotice(null);
+    invalidate(); setBusy(true); setNotice(null);
     try {
       if (editorRef.current && !await editorRef.current.close()) {
         setNotice("当前文档会话尚未安全关闭，请确认保存状态后重试。");
@@ -330,7 +360,7 @@ function ProjectWorkbench({ email, projectId, step }: { email: string; projectId
     const key = `${execution}:${action}`;
     const attempt = executionAttempts.current.get(key) ?? createMutationAttempt();
     executionAttempts.current.set(key, attempt);
-    readRequest.current++; setBusy(true); setNotice(null);
+    invalidate(); setBusy(true); setNotice(null);
     try {
       await tenderApi.execution(projectId, execution, action, attempt);
       executionAttempts.current.delete(key); await reload();
@@ -344,21 +374,24 @@ function ProjectWorkbench({ email, projectId, step }: { email: string; projectId
   const savedReviewVersion = displayedDraft ? { version_id: "version_id" in displayedDraft ? displayedDraft.version_id : displayedDraft.id,
     docx_sha256: "docx_sha256" in displayedDraft ? displayedDraft.docx_sha256 : displayedDraft.sha256,
     revision: displayedDraft.revision } : null;
-  const displayedSource = displayedDraft?.source ?? view?.versions.find(version => version.id === savedReviewVersion?.version_id)?.source;
+  const displayedSource = displayedDraft?.source
+    ?? (view?.current_docx?.id === savedReviewVersion?.version_id ? view?.current_docx?.source : undefined);
   const contextMatches = !displayedDraft || !!displayedDraft.execution_id && displayedDraft.execution_id === view?.context_execution_id;
-  const reviewGeneratedVersion = view?.versions.find(version => version.source === "generated" && version.execution_id === view.context_execution_id);
+  const reviewGeneratedVersion = view?.context_word;
   const reviewSourceLabel = reviewGeneratedVersion ? `生成稿 v${reviewGeneratedVersion.revision}` : "当前稿对应的生成稿";
-  const candidate = view?.versions.find(version => ["generated", "recovered"].includes(version.source) && version.id !== draftId && version.id !== dismissedDraft && version.revision > (pinned?.revision ?? view.current_docx?.revision ?? 0));
-  const packageVersion = view?.versions.find(version => version.source === "generated" && version.execution_id === view.artifacts?.execution_id);
+  const candidate = view?.word_candidates.find(version => version.id !== draftId && version.id !== dismissedDraft && version.revision > (pinned?.revision ?? view.current_docx?.revision ?? 0));
+  const packageRevision = view?.artifacts?.package_word_revision;
   const coverageIdentity = view?.coverage?.applies_to;
-  const coverageVersion = coverageIdentity && view?.versions.find(version => version.source === "generated"
-    && version.id === coverageIdentity.version_id && version.sha256 === coverageIdentity.docx_sha256
-    && version.execution_id === coverageIdentity.execution_id);
+  const contextWord = view?.context_word;
+  const coverageVersion = contextWord && coverageIdentity && contextWord.source === "generated"
+    && contextWord.id === coverageIdentity.version_id && contextWord.sha256 === coverageIdentity.docx_sha256
+    && contextWord.execution_id === coverageIdentity.execution_id ? contextWord : null;
   const coverageMatches = !!coverageVersion && displayedSource === "generated"
     && savedReviewVersion?.version_id === coverageIdentity?.version_id
     && savedReviewVersion?.docx_sha256 === coverageIdentity?.docx_sha256
     && displayedDraft?.execution_id === coverageIdentity?.execution_id;
   const ended = view?.project.status === "ended";
+  const filesView = fileCatalog ?? view;
   const sectionLabel = step === "files" ? "项目资料" : step === "analysis" ? "招标解读" : step === "authoring" ? "标书编制" : "交付文件";
   const locate = (bookmark?: string | null) => {
     if (!draftId) return;
@@ -407,26 +440,29 @@ function ProjectWorkbench({ email, projectId, step }: { email: string; projectId
   const closeTool = (open: boolean) => { if (!open) setTool(null); };
   const authoringStatus = view?.authoring?.status;
   const authoringAttention = !!authoringStatus && (inProgress(authoringStatus) || authoringStatus === "failed" || authoringStatus === "blocked" || !!view?.authoring?.progress?.request_states.uncertain);
-  const latestVersion = view?.versions.reduce<TenderDraft | null>((best, item) => !best || item.revision > best.revision ? item : best, null) ?? null;
+  const latestRevision = view?.latest_word_revision;
   const headerStatus = !view ? undefined
     : step === "analysis" ? (({ label, tone }) => <Badge variant={tone} label={label} />)(analysisBadge(view.analysis))
     : step === "authoring" ? (view.current_docx ? <Badge variant="success" label={`已保存 v${view.current_docx.revision}`} /> : <Badge variant="neutral" label="尚无稿件" />)
-    : step === "export" ? (latestVersion ? <Badge variant="success" label={`最新 v${latestVersion.revision}`} /> : <Badge variant="neutral" label="尚无稿件" />)
+    : step === "export" ? (latestRevision ? <Badge variant="success" label={`最新 v${latestRevision}`} /> : <Badge variant="neutral" label="尚无稿件" />)
     : undefined;
-  const headerMeta: Array<[string, ReactNode]> | undefined = !view ? undefined
-    : step === "files" ? [["原件", `${view.documents.length} 份`], ["合计", fileSize(view.documents.reduce((sum, document) => sum + document.byte_length, 0))]]
+  const headerMeta: Array<[string, ReactNode]> | undefined = step === "files"
+    ? filesView ? [["原件", `${filesView.documents.length} 份`], ["合计", fileSize(filesView.documents.reduce((sum, document) => sum + document.byte_length, 0))]] : undefined
+    : !view ? undefined
     : step === "analysis" ? (view.analysis ? [["来源版本", view.analysis.source_version], ["分析修订", view.analysis.domain_revision], ["招标事项", `${view.analysis.items?.length ?? 0} 条`]] : undefined)
     : step === "authoring" ? [["大纲章节", `${flattenChapters(view.outline?.chapters ?? []).length} 个`], ["待补资料", `${view.gaps.length} 条`], ["当前稿", view.current_docx ? `Word v${view.current_docx.revision}` : "—"]]
-    : [["已保存版本", `${view.versions.length} 个`], ["当前稿", view.current_docx ? `v${view.current_docx.revision}` : "—"]];
-  const projectTitle = view?.project.title ?? "投标项目";
+    : [["当前稿", view.current_docx ? `v${view.current_docx.revision}` : "—"]];
+  const projectTitle = (step === "files" ? filesView : view)?.project.title ?? "投标项目";
   return <Shell root="bids" email={email} onBeforeLeave={() => !unsafe}
     header={<PageHeader crumbs={[{ label: "投标项目", href: "/" }, { label: projectTitle, href: authoringHref(projectId, "files") }, { label: sectionLabel }]}
       title={sectionLabel} status={headerStatus} meta={headerMeta} actions={pageActions} tabs={authoringTabs ?? analysisTabList} />}
     panel={projectPanel({ projectId, step, view })}>
     <VStack gap={0} height="100%" minHeight={0}>
-      {(error || notice || !view || pending || candidate || step === "authoring" && (authoringMode === "outline" && !bodyOpened && view?.current_docx || authoringAttention)) && <VStack gap={2} paddingInline={6} paddingBlockStart={4}>
-        {error && <Banner role="alert" status="error" title={`${view ? "暂时无法更新工作台，已读取内容保持可用。" : "工作台读取失败："}${error}`} endContent={<Button size="sm" label="重试" onClick={() => setRetry(value => value + 1)} />} />}
+      {(error || notice || !view || pending || candidate || view.generated_docx || step === "authoring" && (authoringMode === "outline" && !bodyOpened && view?.current_docx || authoringAttention)) && <VStack gap={2} paddingInline={6} paddingBlockStart={4}>
+        {error && <Banner role="alert" status="error" title={`${step === "files" && fileCatalog ? "暂时无法读取完整工作台。" : view ? "暂时无法更新工作台，已读取内容保持可用。" : "工作台读取失败："}${error}`} endContent={<Button size="sm" label="重试" onClick={retryRead} />} />}
         {notice && <Banner role="alert" status="error" title={notice} endContent={<Button size="sm" label="关闭提示" onClick={() => setNotice(null)} />} />}
+        {view?.generated_docx && !ended && <Banner role="status" status="info" title="生成稿可导入"
+          endContent={<Button label="导入生成稿" isDisabled={busy} onClick={() => void importGenerated()} />} />}
         {!view && !error && <Center minHeight={240}><Spinner label="正在读取项目、稿件和任务…" /></Center>}
         {view && pending && <Banner role="status" status="warning" title="存在尚未确认的提交，请确认同一次请求。刷新页面不会自动创建新任务。" />}
         {view && candidate && <Banner role="status" status="info" title={`${candidate.source === "recovered" ? "发现会话恢复稿" : "新稿"} v${candidate.revision} ${candidate.source === "recovered" ? "待核对" : "已生成"}`} description="当前稿件及人工修改保留，查看新稿前请确认当前修改已经保存。"
@@ -434,26 +470,30 @@ function ProjectWorkbench({ email, projectId, step }: { email: string; projectId
         {view && step === "authoring" && authoringMode === "outline" && !bodyOpened && view.current_docx && <Banner role="status" status="success" title="正文已生成" description={`可查看已保存的 Word v${view.current_docx.revision}，当前大纲调整继续保留。`} endContent={<Button label="正文已生成，查看Word" onClick={() => setAuthoringMode("body")} />} />}
         {view && step === "authoring" && view.authoring && <TaskProgress label={view.authoring.operation === "outline" ? "大纲任务" : "正文任务"} status={view.authoring.status} progress={view.authoring.progress} />}
       </VStack>}
-      {view && <>
-        {step === "files" && (() => {
-          const selectedFile = view.documents.find(document => document.id === selectedFileId) ?? view.documents[0];
+        {step === "files" && filesView && (() => {
+          const { documents, project } = filesView;
+          const selectedFile = documents.find(document => document.id === selectedFileId) ?? documents[0];
+          const writable = !!view && !error && project.status !== "ended";
+          const retryAllowed = project.status !== "ended" && (!error || !!fileCatalog);
           const main = <Card padding={0}><VStack gap={0}>
-            <Toolbar label="项目文件" dividers={["bottom"]} startContent={<Text weight="semibold">项目文件</Text>} endContent={<Text type="supporting" hasTabularNumbers>共 {view.documents.length} 份</Text>} />
-            {view.documents.length ? <ProjectFiles documents={view.documents} selectedId={selectedFile?.id} onSelect={setSelectedFileId} /> : <EmptyState isCompact title="尚未上传项目文件" description="上传招标文件后即可分析招标事项。" />}
-            {!ended && <VStack gap={2} padding={4}>
+            <Toolbar label="项目文件" dividers={["bottom"]} startContent={<Text weight="semibold">项目文件</Text>} endContent={<Text type="supporting" hasTabularNumbers>共 {documents.length} 份</Text>} />
+            {documents.length ? <ProjectFiles documents={documents} selectedId={selectedFile?.id} onSelect={setSelectedFileId} /> : <EmptyState isCompact title="尚未上传项目文件" description="上传招标文件后即可分析招标事项。" />}
+            {writable && <VStack gap={2} padding={4}>
               <FileInput label="选择项目文件" isLabelHidden mode="dropzone" description="拖入招标文件、附件、补遗或澄清，或点击选择文件" isMultiple accept={TENDER_INPUT_ACCEPT} value={null} isDisabled={busy} isLoading={uploading.length > 0} onChange={(files) => { const list = Array.isArray(files) ? files : files ? [files] : []; if (list.length) void upload(list); }} />
               <Text type="supporting">招标文件、附件、补遗和澄清都放在这里。分析会自行读取结构和内容，新资料用于后续编制快照，已有稿件保留。</Text>
               {uploading.map(name => <Text key={name} role="status">正在上传：{name}</Text>)}
             </VStack>}
           </VStack></Card>;
           const side = <VStack gap={4} width={stacked ? undefined : 340}>
-            {selectedFile && <FileDetail document={selectedFile} download={download} />}
-            <Card><KnowledgeSelection value={knowledgeSelections} onChange={changeKnowledge} disabled={!!ended || busy || !!pending} /></Card>
+            {selectedFile && <FileDetail document={selectedFile} download={download} busy={busy}
+              onRetry={retryAllowed && canRetrySource(selectedFile) ? () => void retrySource(selectedFile.id) : undefined} />}
+            {view && <Card><KnowledgeSelection value={knowledgeSelections} onChange={changeKnowledge} disabled={!writable || busy || !!pending} /></Card>}
           </VStack>;
           return <VStack isScrollable height="100%" paddingInline={6} paddingBlock={4} role="region" aria-label="项目资料">
             {stacked ? <VStack gap={4}>{main}{side}</VStack> : <HStack gap={4} vAlign="start"><VStack style={{ flex: 1, minWidth: 0 }}>{main}</VStack>{side}</HStack>}
           </VStack>;
         })()}
+      {view && <>
         <Panel isShown={step === "analysis"} fill>
           {stacked
             ? <VStack isScrollable height="100%" gap={4}><AnalysisPane analysis={view.analysis} placements={placements} kind={analysisKind} selected={selectedItem} onSelect={setSelectedItem} /><VStack padding={4} role="complementary" aria-label="分析处理"><VStack gap={4}>
@@ -524,11 +564,12 @@ function ProjectWorkbench({ email, projectId, step }: { email: string; projectId
                 {displayedDraft && <Text type="supporting" data-testid="word-coverage">当前查看稿 v{displayedDraft.revision}：{coverageMatches ? view.coverage?.headline : "覆盖待核"}</Text>}
                 {coverageVersion && view.coverage?.headline && <Text type="supporting" data-testid="generated-coverage">生成稿 v{coverageVersion.revision}的覆盖统计：{view.coverage.headline}</Text>}
               </VStack>} />
-            {!view.versions.length ? <EmptyState title="尚无已保存稿件。" description="在标书编制中生成正文后，已保存版本会列在这里。" /> : <SavedVersions projectId={projectId} versions={[...view.versions].sort((a, b) => b.revision - a.revision)} currentId={view.current_docx?.id} busy={busy} unsafe={unsafe} ended={!!ended} download={download} select={version => void selectDraft(version)} />}
+            <SavedVersions projectId={projectId} latestRevision={view.latest_word_revision} currentId={view.current_docx?.id}
+              busy={busy} unsafe={unsafe} ended={!!ended} download={download} select={version => void selectDraft(version)} />
             <VStack padding={3}><Text type="supporting">下载明确版本的已保存稿件。资料待补及复核问题随稿保留，文件生成不代表内容全部满足要求。</Text></VStack>
           </VStack></Card>
           {view.artifacts?.package_url && <Card padding={3}><Item label="编制交付包"
-            description={<VStack gap={0}><Text type="supporting">{packageVersion ? `交付包来源：生成稿 v${packageVersion.revision}。` : "交付包来源：最近一次成功编制。"}</Text><Text type="supporting">交付包对应原编制产物，不包含后续人工修改；人工保存稿请按上方版本下载。</Text></VStack>}
+            description={<VStack gap={0}><Text type="supporting">{packageRevision ? `交付包来源：生成稿 v${packageRevision}。` : "交付包来源：最近一次成功编制。"}</Text><Text type="supporting">交付包对应原编制产物，不包含后续人工修改；人工保存稿请按上方版本下载。</Text></VStack>}
             endContent={<Button variant="secondary" label="下载编制交付包（包含待补清单）" onClick={() => void download(view.artifacts!.package_url!, "投标文件及附件.zip")} />} /></Card>}
           {view.gaps.length > 0 && <Card padding={0}><VStack gap={0}>
             <Toolbar label="编制时的待补记录" dividers={["bottom"]} startContent={<HStack gap={2} vAlign="center"><Text weight="semibold">编制时的待补记录</Text><Badge variant="warning" label={String(view.gaps.length)} /></HStack>} />

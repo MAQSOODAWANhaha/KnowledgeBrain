@@ -2,7 +2,7 @@ from copy import deepcopy
 
 import pytest
 
-from docreader.tender.directory_compile import _outline_chapter
+from docreader.tender.directory.compiler import _outline_chapter
 from docreader.tender.source_presentation import collect_source_renderings
 
 

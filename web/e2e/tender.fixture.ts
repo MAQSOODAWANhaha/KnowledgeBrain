@@ -1,6 +1,6 @@
 import { expect, type Page } from "@playwright/test";
 import type { DocxCurrent } from "../src/bid/api/docx";
-import type { ExecutionReportView, OutlineNode, OutlineSave, OutlineView, PendingGapStatus, PendingQueueItem, TenderChapter, TenderDocxCurrent, TenderDraft, WorkbenchView } from "../src/bid/api/workbench";
+import type { ExecutionReportView, OutlineNode, OutlineSave, OutlineView, PendingGapStatus, PendingQueueItem, TenderChapter, TenderDocument, TenderDocxCurrent, TenderDraft, WorkbenchView } from "../src/bid/api/workbench";
 import { summarizePendingItems } from "../src/bid/authoring/pendingQueue";
 
 const project = "11111111-1111-4111-8111-111111111111";
@@ -58,14 +58,14 @@ async function fixture(page: Page) {
       if (event.data.type === "navigate" && binding) send({type:"result",id:event.data.id,ok:true});
     }); send({type:"hello"});
   </script></body></html>` }));
-  const view: WorkbenchView = {
+  const view: WorkbenchView & { versions: TenderDraft[] } = {
     project: { id: project, title: "编制工作台专项", status: "open", ended_at: null, workspace_id: project },
-    documents: [{ id: "tender", file_name: "合成招标.pdf", media_type: "application/pdf", byte_length: 4096 }],
+    documents: [{ id: "tender", file_name: "合成招标.pdf", media_type: "application/pdf", byte_length: 4096, source_status: "ready" }],
     analysis: { run_id: "analysis", status: "waiting-confirmation", confirmed: false,
       source_version: 1, domain_revision: 0, issues: [], items: [{ item_id: "rule-1", kind: "requirement", text: "应提交实施安排。" }] },
     authoring: { execution_id: "execution-word-v1", status: "succeeded" },
     context_execution_id: "execution-word-v1", outline: { version_id: "word-v1", chapters },
-    current_docx: draft(), versions: [draft()], gaps: [{ code: "missing_material", detail: "项目人员资料待补。", chapter_id: "chapter-2" }],
+    current_docx: draft(), versions: [draft()], latest_word_revision: 1, context_word: draft(), word_candidates: [], gaps: [{ code: "missing_material", detail: "项目人员资料待补。", chapter_id: "chapter-2" }],
     pending_queue: [{
       gap_id: "gap-staff-1",
       code: "missing_material",
@@ -175,7 +175,19 @@ async function fixture(page: Page) {
     }
     if (url.pathname === `${path}/workbench`) {
       state.reads++;
-      return state.failRead ? json({ error: { code: "OFFLINE", message: "项目读取暂时不可用" } }, 503) : json(view);
+      if (state.failRead) return json({ error: { code: "OFFLINE", message: "项目读取暂时不可用" } }, 503);
+      const { versions, ...snapshot } = view;
+      const ordered = [...versions].sort((first, second) => second.revision - first.revision);
+      return json({
+        ...snapshot,
+        latest_word_revision: ordered[0]?.revision ?? null,
+        word_candidates: ordered.filter(item => item.source !== "manual").slice(0, 3),
+        context_word: ordered.find(item => item.source === "generated" && item.execution_id === view.context_execution_id) ?? null,
+        artifacts: view.artifacts && { ...view.artifacts, package_word_revision: ordered.find(item => item.source === "generated" && item.execution_id === view.artifacts?.execution_id)?.revision },
+      });
+    }
+    if (url.pathname === `${path}/docx/versions` && request.method() === "GET") {
+      return json([...view.versions].sort((first, second) => second.revision - first.revision));
     }
     if (url.pathname === `${path}/authoring` || url.pathname === `${path}/analysis`) {
       state.starts.push({ body: request.postDataJSON(), key: request.headers()["idempotency-key"], kind: url.pathname.split("/").at(-1)! });
@@ -184,7 +196,7 @@ async function fixture(page: Page) {
     }
     if (url.pathname === `${path}/documents` && method === "POST") {
       state.uploads.push(request.postData() ?? "");
-      const document = { id: "company-proof", file_name: "合成企业证明.pdf", media_type: "application/pdf", byte_length: 30 };
+      const document: TenderDocument = { id: "company-proof", file_name: "合成企业证明.pdf", media_type: "application/pdf", byte_length: 30, source_status: "ready" };
       view.documents.push(document);
       return json(document, 201);
     }

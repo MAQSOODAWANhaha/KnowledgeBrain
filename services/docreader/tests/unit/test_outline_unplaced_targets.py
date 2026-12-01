@@ -12,7 +12,7 @@ import pytest
 from docreader.integrations.artifacts import ArtifactStore
 from docreader.integrations.web import WebError, _outline_request
 from docreader.tender.authoring_coverage import build_ledger, coverage_headline, settle_coverage
-from docreader.tender.authoring_export import export_authoring_document
+from docreader.tender.authoring.export import export_authoring_document
 from docreader.tender.authoring_requirements import preserve_requirements
 from docreader.tender.outline_edit import apply_outline_edit
 from docreader.tender.schema import AuthoringOutline

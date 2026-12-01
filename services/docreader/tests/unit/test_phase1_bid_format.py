@@ -9,8 +9,8 @@ import pytest
 
 from docreader.integrations.artifacts import ArtifactStore
 from docreader.llm.budget import RequestBudget
-from docreader.tender.authoring_export import export_authoring_document
-from docreader.tender.authoring_pipeline import generate_document
+from docreader.tender.authoring.export import export_authoring_document
+from docreader.tender.authoring.pipeline import generate_document
 from docreader.tender.schema import AuthoringInput
 
 W = '{http://schemas.openxmlformats.org/wordprocessingml/2006/main}'
@@ -431,7 +431,7 @@ async def test_phase1_model_copy_skips_running_headers_and_page_numbers(tmp_path
     """BUG-302: a form copied across pages keeps its text, not the page edges."""
     import json
 
-    from docreader.tender.directory_compile import _layout_decoration
+    from docreader.tender.directory.layout import _layout_decoration
 
     documents = [{'document_id': 'tender', 'role': 'main', 'pages': RUNNING,
                   'line_units': [[] for _ in RUNNING], 'layout_decoration': _layout_decoration(RUNNING)}]
@@ -892,7 +892,7 @@ async def test_bug337_bid_format_outline_preserves_cross_slice_parent_context(tm
 
 async def test_bug298_host_plan_preserves_wrapped_headings_and_dedups_word_body(tmp_path):
     """BUG-298: host bid_format_plan joins wrapped titles, passes heading_lines, and rejects wrapped prose."""
-    from docreader.tender.directory_compile import bid_format_plan
+    from docreader.tender.directory.compiler import bid_format_plan
 
     pages = [
         '第六章 投标文件格式\n'
@@ -949,7 +949,7 @@ async def test_bug298_host_plan_preserves_wrapped_headings_and_dedups_word_body(
 
 def test_bug298_host_plan_wrapped_list_heading_keeps_full_window():
     """BUG-298: a wrapped list-entry heading retains all its lines in body_windows."""
-    from docreader.tender.directory_compile import bid_format_plan, compile_directory
+    from docreader.tender.directory.compiler import bid_format_plan, compile_directory
 
     pages = [
         '第六章 投标文件格式\n'

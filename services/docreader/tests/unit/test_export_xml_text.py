@@ -2,7 +2,7 @@ from io import BytesIO
 
 from docx import Document
 
-from docreader.tender.authoring_export import _prepare_document, xml_text
+from docreader.tender.authoring.export import _prepare_document, xml_text
 
 
 def test_xml_text_drops_pdfium_noncharacter_without_changing_other_glyphs():

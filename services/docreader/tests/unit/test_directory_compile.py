@@ -1,8 +1,8 @@
 from typing import TypeVar
 from docreader.integrations.artifacts import ArtifactStore
 from docreader.llm.budget import RequestBudget
-from docreader.tender.authoring_pipeline import generate_document
-from docreader.tender.directory_compile import (
+from docreader.tender.authoring.pipeline import generate_document
+from docreader.tender.directory.compiler import (
     DirectoryPlanRejected, compile_directory, compile_plans, documents_from_frozen, outline_from_compiled,
 )
 import pytest
@@ -26,7 +26,7 @@ def fixture_titles(payload, names=None):
 
 def test_layout_reading_uses_frozen_verified_checkbox_evidence(monkeypatch):
     from copy import deepcopy
-    from docreader.tender import directory_compile as module
+    from docreader.tender.directory import layout as module
 
     pages = ['条款\n    \uf052不要求  \uf0a3要求\n', '保留空白\n']
     evidence = [{'page_ordinal': 0, 'char_index': index, 'raw_symbol': char, 'normalized_symbol': symbol,
@@ -48,7 +48,7 @@ def test_layout_reading_uses_frozen_verified_checkbox_evidence(monkeypatch):
 
 
 def test_verified_symbol_proofs_allow_equivalent_embedded_font_names(monkeypatch):
-    from docreader.tender import directory_compile as module
+    from docreader.tender.directory import layout as module
 
     proofs = [{'page_ordinal': 0, 'char_index': index, 'raw_symbol': '\uf052', 'normalized_symbol': '☑',
                'font_name': name, 'glyph_name': 'boxcheck', 'font_sha256': 'a' * 64}
@@ -65,7 +65,7 @@ def test_verified_symbol_proofs_allow_equivalent_embedded_font_names(monkeypatch
     'duplicate_index', 'missing_font_sha', 'bad_font_sha', 'unknown',
     'font_none', 'font_int', 'glyph_list', 'boolean_page', 'non_dict'])
 def test_unverified_layout_symbol_is_preserved_with_a_manual_review_exit(monkeypatch, problem):
-    from docreader.tender import directory_compile as module
+    from docreader.tender.directory import layout as module
 
     proof = {'page_ordinal': 0, 'char_index': 1, 'raw_symbol': '\uf052', 'normalized_symbol': '☑',
              'font_name': 'Wingdings2', 'glyph_name': 'boxcheck', 'font_sha256': 'a' * 64}
@@ -228,7 +228,7 @@ def test_scope_title_becomes_one_shared_volume_and_does_not_rename_the_chapter()
 def test_content_presentation_keeps_source_order_without_a_numbered_heading(tmp_path):
     from io import BytesIO
     from docx import Document
-    from docreader.tender.authoring_export import export_authoring_document
+    from docreader.tender.authoring.export import export_authoring_document
 
     pages = ['封面\n某某项目\n', '投标函\n正文\n']
     compiled = compile_directory(plan(
@@ -520,7 +520,7 @@ def test_table_numbers_and_repeated_page_headers_stay_inside_chapter():
 
 def test_export_places_table_between_original_introduction_and_note(tmp_path):
     from docx.oxml.ns import qn
-    from docreader.tender.authoring_export import export_authoring_document
+    from docreader.tender.authoring.export import export_authoring_document
     from test_authoring_export import document, grid, source_ref
 
     artifacts = ArtifactStore(tmp_path)
@@ -562,7 +562,7 @@ def test_cleared_grid_text_is_still_readable_by_row(tmp_path):
     assert refs[0]['selectors'] == []
     from io import BytesIO
     from docx import Document
-    from docreader.tender.authoring_export import export_authoring_document
+    from docreader.tender.authoring.export import export_authoring_document
 
     exported = export_authoring_document(artifacts, outline, [{
         'schema_version': 2, 'task_id': 'task', 'chapter_id': outline['chapters'][0]['chapter_id'],
@@ -607,14 +607,14 @@ def test_a_table_outside_the_adopted_chapters_is_still_kept():
                                                'selectors': []}},
                   'grids': [{'unit_id': unit_id, 'page': 0, 'rows': [['条款号', '条款名称'], ['1.1.2', '招标人']]}]}]
     compiled = compile_plans([plan([node('letter', 1, 0)], [item('letter')])], documents)
-    from docreader.tender.directory_compile import unplaced_tables
+    from docreader.tender.directory.compiler import unplaced_tables
 
     assert [chapter['title'] for chapter in compiled['chapters']] == ['投标函']
     assert unplaced_tables(compiled, documents)[0]['page'] == 0
 
 
 def test_a_table_between_two_chapters_stays_with_the_preceding_one():
-    from docreader.tender.directory_compile import apply_materials
+    from docreader.tender.directory.compiler import apply_materials
 
     unit_id = 'page:0:table:0'
     pages = ['防病毒软件技术要求\n产品类别 产品名称\n桌面 防病毒\n威胁行为防护软件技术要求\n',
@@ -635,7 +635,7 @@ def test_a_table_between_two_chapters_stays_with_the_preceding_one():
 
 
 def test_a_shared_table_keeps_one_parent_whichever_child_the_model_names():
-    from docreader.tender.directory_compile import apply_materials
+    from docreader.tender.directory.compiler import apply_materials
 
     unit_id = 'page:0:table:0'
     pages = ['产品清单\n产品类别 产品名称\n桌面 防病毒\n防病毒软件技术要求\n指标\n',
@@ -658,7 +658,7 @@ def test_a_shared_table_keeps_one_parent_whichever_child_the_model_names():
 
 
 def test_partial_material_table_is_not_exported_as_a_complete_grid():
-    from docreader.tender.directory_compile import apply_materials
+    from docreader.tender.directory.compiler import apply_materials
 
     unit_id = 'page:0:table:0'
     documents = [{'document_id': 'tender', 'role': 'main',
@@ -676,8 +676,8 @@ def test_partial_material_table_is_not_exported_as_a_complete_grid():
 
 
 def test_material_assignment_moves_complete_source_table_into_existing_chapter(tmp_path):
-    from docreader.tender.authoring_export import export_authoring_document
-    from docreader.tender.directory_compile import apply_materials
+    from docreader.tender.authoring.export import export_authoring_document
+    from docreader.tender.directory.compiler import apply_materials
     from test_authoring_export import document, grid, source_ref
 
     artifacts = ArtifactStore(tmp_path)
@@ -712,7 +712,7 @@ def test_two_documents_can_have_the_same_table_unit_id():
                           'grids': [{'unit_id': unit, 'page': 0, 'rows': [['字段', '内容']]}]})
     selected = plan([node('form', 0, 0, document_id='main')], [item('form')])
     compiled = compile_plans([selected], documents)
-    from docreader.tender.directory_compile import unplaced_tables
+    from docreader.tender.directory.compiler import unplaced_tables
 
     refs = [part for chapter in compiled['chapters'] for part in chapter.get('template_parts', [])]
     assert {part['source_ref']['source_index_ref']['key'] for part in refs} == {'main'}
@@ -763,7 +763,7 @@ def test_a_wrapped_header_still_attaches_the_native_table():
 
 
 def test_scanned_text_uses_vision_ocr_before_tesseract(tmp_path, monkeypatch):
-    import docreader.tender.directory_compile as directory_compile
+    import docreader.tender.directory.layout as directory_compile
 
     calls = []
     monkeypatch.setattr(directory_compile, '_tesseract', lambda data: calls.append(data) or '本地识别')
@@ -787,8 +787,8 @@ def test_scanned_text_uses_vision_ocr_before_tesseract(tmp_path, monkeypatch):
 
 
 def test_direct_text_is_not_replaced_by_ocr_and_a_short_heading_is_not_a_scan(tmp_path, monkeypatch):
-    import docreader.tender.directory_compile as directory_compile
-    from docreader.tender.directory_compile import sparse_page_issues
+    import docreader.tender.directory.layout as directory_compile
+    from docreader.tender.directory.compiler import sparse_page_issues
     from docreader.tender.evidence.references import SourceIndex
     from test_structural_packing import source
 
@@ -818,7 +818,7 @@ def test_direct_text_is_not_replaced_by_ocr_and_a_short_heading_is_not_a_scan(tm
 def test_pdf_layout_keeps_toc_indent_and_a_short_title_is_not_recognized(tmp_path, monkeypatch):
     from pypdf import PdfWriter
     from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
-    import docreader.tender.directory_compile as directory_compile
+    import docreader.tender.directory.layout as directory_compile
     from test_structural_packing import source
 
     writer = PdfWriter()
@@ -888,7 +888,7 @@ def test_a_table_row_split_across_layout_lines_is_kept_by_page_rules(tmp_path):
 
 def test_a_physical_page_without_usable_text_is_recognized(tmp_path, monkeypatch):
     from pypdf import PdfWriter
-    import docreader.tender.directory_compile as directory_compile
+    import docreader.tender.directory.layout as directory_compile
     from test_structural_packing import source
 
     monkeypatch.setattr(directory_compile, '_tesseract', lambda data: '扫描到的投标函' if data else '')
@@ -932,7 +932,7 @@ def test_frozen_documents_stay_separate_and_keep_registered_order(tmp_path):
 
 
 def test_materials_do_not_repeat_template_lines_and_classification_quotes_source():
-    from docreader.tender.directory_compile import apply_classification, apply_materials, reading_payload
+    from docreader.tender.directory.compiler import apply_classification, apply_materials, reading_payload
 
     documents = [{'document_id': 'tender', 'role': 'main', 'pages': ['投标函\n须提供授权']}]
     compiled = {'chapters': [{'id': 'letter', 'title': '投标函', 'parent_id': None, 'presentation': 'section',
@@ -950,7 +950,7 @@ def test_materials_do_not_repeat_template_lines_and_classification_quotes_source
 def test_directory_decisions_are_listed_for_confirmation(tmp_path):
     from io import BytesIO
     from zipfile import ZipFile
-    from docreader.tender.authoring_export import export_authoring_document
+    from docreader.tender.authoring.export import export_authoring_document
 
     artifacts = ArtifactStore(tmp_path)
     outline = {'chapters': [{'chapter_id': 'chapter-1', 'title': '投标函', 'targets': [], 'children': [],
@@ -963,7 +963,7 @@ def test_directory_decisions_are_listed_for_confirmation(tmp_path):
 
 
 def test_requirement_blocks_keep_pages_intact_and_host_copies_only_new_lines():
-    from docreader.tender.directory_compile import apply_requirements, note_missing_requirements, requirement_blocks
+    from docreader.tender.directory.compiler import apply_requirements, note_missing_requirements, requirement_blocks
 
     long_page = '\n'.join('行' for _ in range(6))
     separate = [{'document_id': 'tender', 'role': 'main', 'pages': [long_page, 'a\nb\nc\nd']}]
@@ -989,7 +989,7 @@ def test_requirement_blocks_keep_pages_intact_and_host_copies_only_new_lines():
 
 
 def test_parameter_view_shows_the_source_line_text():
-    from docreader.tender.directory_compile import parameter_view
+    from docreader.tender.directory.compiler import parameter_view
     documents = [{'document_id': 'tender', 'pages': ['指标项\n防病毒软件技术要求']}]
     chapter = {'lines': [{'document_id': 'tender', 'page': 0, 'line': 1}]}
     assert parameter_view(chapter, documents) == [
@@ -997,7 +997,7 @@ def test_parameter_view_shows_the_source_line_text():
 
 
 def test_parameter_expansion_starts_at_the_content_line_and_short_chapters_stay_whole():
-    from docreader.tender.directory_compile import apply_parameters
+    from docreader.tender.directory.compiler import apply_parameters
 
     body = '\n'.join(f'行{number}' for number in range(25))
     documents = [{'document_id': 'tender', 'role': 'main', 'pages': [body]}]

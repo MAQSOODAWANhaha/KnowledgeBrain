@@ -128,7 +128,7 @@
 ## BUG-332：新链格式章节只读主件，补遗与澄清的格式表不进结构
 
 - 状态：已修待实测；离线单测通过。本地没有真实补遗或澄清样本，三种形态都用合成文档验证。
-- 现象与影响：`_format_lines`（`services/docreader/tender/directory_compile.py`）跳过 `role` 不是主件的文档，`_format_anchor` 只选一个锚点。补遗或澄清新增、替换的投标文件格式不进大纲，格式只在附件文件里时大纲为空。编译层只记一条笼统的 `outline_directory_revision_unreviewed`，不指出是哪张格式表。这与 W2 试点场景 3「未确认分析下的跨文档补遗隔离」冲突。
+- 现象与影响：`_format_lines`（`services/docreader/tender/directory/compiler.py`）跳过 `role` 不是主件的文档，`_format_anchor` 只选一个锚点。补遗或澄清新增、替换的投标文件格式不进大纲，格式只在附件文件里时大纲为空。编译层只记一条笼统的 `outline_directory_revision_unreviewed`，不指出是哪张格式表。这与 W2 试点场景 3「未确认分析下的跨文档补遗隔离」冲突。
 - 根因：格式章节识别只为单一主件设计。另外，编译层要求一份目录计划的组成清单只在一份文档内，两份计划之间是择一表决而不是合并，所以多文档的格式章节无法放进同一份计划编译。
 - 改法：规则写在[业务工作流 · 新链格式补位与事项归属](workflow.md#新链格式补位与事项归属)。覆盖三种形态：（1）补遗或澄清自带格式章节；（2）格式章节只在附件文件里；（3）补遗或澄清不带格式章节、内联替换某张已有原式，经分析台账里证据在补遗或澄清的提交类事项发现。每份文档各找格式章节，各自发请求，复制窗口不跨文档；补遗和澄清的章节记来源，不同文档的同名格式各章都保留并记冲突。合并后的计划在编译前按文档拆开，各自编译后按登记顺序合并，重复的宿主问题只留一条，已被引用的补遗或澄清不再报未审。
 - 验证：`test_bug332_*` 共 4 条 Red→Green（形态 1、形态 2、形态 3 的补位单测和端到端新链各一条）：回退改动时补遗格式不进大纲、附件格式不发请求、内联替换不补章；修复后全部出现，冲突和来源问题可见。只有主件时，请求与修复前逐字相同。未做：真实补遗或澄清文件（L3）。
@@ -193,7 +193,7 @@
 
 - 状态：已修，离线回归与安服多级大纲重导通过；待真实工作台全链路复验。
 - 现象与影响：父章节首个 `form` 目标的 `purpose` 与章节标题相同时，导出器抑制重复正文及占位行，未在该章节生成额外段落，致使该 `target_id` 的 Word 书签未被写入；工作台位置跳转无法定位这些目标，`acceptance_eval` 报告 `docx_missing_targets` 并连带把已归属到这些目标的事项判为 `target_missing_in_docx`。
-- 根因：`services/docreader/tender/authoring_export.py` 仅在目标循环新增 body 节点或渲染写作单元时写入 `target` 书签，`heading_only` 路径两者皆无且未回落挂载到章节标题段落 `heading_paragraph`。
+- 根因：`services/docreader/tender/authoring/export.py` 仅在目标循环新增 body 节点或渲染写作单元时写入 `target` 书签，`heading_only` 路径两者皆无且未回落挂载到章节标题段落 `heading_paragraph`。
 - 改法：在 `_Assembler.chapter` 记录当前章节的标题段落 `heading_paragraph`，当 `heading_only` 目标未在正文新增节点且未挂接写作单元书签时，将 `target` 书签锚定到 `heading_paragraph`。
 - 验证：`services/docreader/tests/unit/test_toc_pagination.py` 新增 Red→Green 用例验证 `read_docx_outline` 书签绑定与 `acceptance_eval` 零缺失；安服多级大纲样本离线重导验证 `missing_target_ids` 归零、已放置规则零缺失且原式表全匹配。待隔离环境重建并由真实工作台与 ONLYOFFICE 全链路复验。
 
@@ -210,10 +210,10 @@
 - 状态：已修待 CI 复验。
 - 现象与影响：`main` 自 `bcc1ded` 起 python job 连续失败，后续提交的回归都被掩盖。
 - 根因：
-  1. `d9812dc` 新增的 `tender_authoring_gap_dispositions` 只写在迁移 `migrations/20261125000001_tender_gap_dispositions.sql`，`services/docreader/tests/database.py` 只按基线建表；`WebBridge.setup()` 和 CLI 编制报表读这张表，依赖它们的工作流与验收测试报 `UndefinedTable`。
+  1. `d9812dc` 新增的 `tender_authoring_gap_dispositions` 当时位于独立迁移，`services/docreader/tests/database.py` 只按基线建表；`WebBridge.setup()` 和 CLI 编制报表读这张表，依赖它们的工作流与验收测试报 `UndefinedTable`。
   2. `40d80ae` 修改 `services/docreader/parser/pdf_parser.py`，未重生成 `crates/docparser/tests/fixtures/python-excel-wire.pb`，解析器版本哈希失配（LESSONS 第 7 条）。
   3. `c74bd51` 把工作流默认并发从 2 改为 6，`tests/acceptance/test_analysis_retry.py` 仍断言用尽额度时最多 2 个工作单元在途。
-- 改法：测试初始化 `web` 分区时执行该迁移，只去掉隔离库无法满足的 `platform_users` 外键；没有 `web` 分区的分析验收夹具用 `initialize_gap_dispositions` 建无外键的同名表，基线 `authoring` 分区的表清单不变。重生成 Excel 跨语言夹具。重试测试的在途上限改为 `TenderNodes.DEFAULT_CONCURRENCY`。
+- 改法：测试初始化 `web` 分区时从招标基线加载缺口处置表，只去掉隔离库无法满足的 `platform_users` 外键；没有 `web` 分区的分析验收夹具用 `initialize_gap_dispositions` 建无外键的同名表。重生成 Excel 跨语言夹具。重试测试的在途上限改为 `TenderNodes.DEFAULT_CONCURRENCY`。
 - 验证：本机隔离 PostgreSQL 与 Redis 上按 CI 路径跑 `tests/`；以 CI 结果为准。
 
 ## BUG-344：招标解读页把分析中、分析失败显示为「待人工确认」，并显示内部输入缺失提示
@@ -283,7 +283,7 @@
 
 - **状态。** 已修，已用模拟资料在工作台复验。
 - **现象与影响。** 自动大纲把“技术响应”和“制造商服务资质证明”两条已归属的有效要求都挂到人工填写的原式位置。用户在工作台选择的型号版本和公司资料版本均已就绪，正文任务仍交付只有格式说明的稿件，参数和证明附件留空。
-- **根因。** 目录编译保留只读原式位置。此样本的两条有效规则通过事项归属绑定到这些位置。追加知识应答位置的条件没有覆盖两段带响应指令的格式正文。检索计划跳过人工位置，写作任务随即产生占位。证明位置已有证号文字时，旧的覆盖结算也可在没有附件的情况下接受完整支持。独立附件位置统一写作“附企业证明原件”还会把供核对的样件误称为正式举证。附件位置仅取得可读字段片段时，写作入口还会在绑定这些字段前跳过整项。 [目录编译](../../services/docreader/tender/directory_compile.py) · [事项归属](../../services/docreader/tender/item_placement.py) · [应答位置和查询计划](../../services/docreader/tender/authoring_coverage.py)
+- **根因。** 目录编译保留只读原式位置。此样本的两条有效规则通过事项归属绑定到这些位置。追加知识应答位置的条件没有覆盖两段带响应指令的格式正文。检索计划跳过人工位置，写作任务随即产生占位。证明位置已有证号文字时，旧的覆盖结算也可在没有附件的情况下接受完整支持。独立附件位置统一写作“附企业证明原件”还会把供核对的样件误称为正式举证。附件位置仅取得可读字段片段时，写作入口还会在绑定这些字段前跳过整项。 [目录编译](../../services/docreader/tender/directory/compiler.py) · [事项归属](../../services/docreader/tender/item_placement.py) · [应答位置和查询计划](../../services/docreader/tender/authoring_coverage.py)
 - **改法与验证。** 在同一格式章节分别绑定书面响应、附件和原式人工事项。附件说明沿用关联条款规定的用途，全文及附件按各自证据结算。离线回归覆盖混合格式、固定报价表、缺原件与样件用途，工作台复验见[知识资料融合验证](README.md#知识资料融合验证)。
 
 ## BUG-364 已选择的非当前资料版本在成稿中被误报为待确认
@@ -314,3 +314,66 @@
 - **现象与影响。** P1 模拟召回评测短词对照中，7 条精确短查询有 6 条在 PostgreSQL 产生词面命中（原始 `ts_rank_cd` 为 `0.05`–`0.20`），全部被默认 `keyword_threshold=0.3` 丢弃；纯关键词版本查询原文中明确存在的字段（如 `Noise`）返回空命中（`knowledge_no_hits`），且混合检索在双路同时命中时仅取 `max(vec, kw)` 丢失双路一致的排序增益。
 - **根因。** `knowledge_workspaces.retrieval_config` 默认 `keyword_threshold=0.3` 面向 `[0, 1]` 词面覆盖量纲，而 `crates/knowledge/src/search/hybrid.rs` 直接把 PostgreSQL 默认权重 `D=0.1` 的原始 `ts_rank_cd` 当作 `kw_score` 返回（单次精确命中为 `0.10`、两次为 `0.20`），同时 `hybrid_search_pg` 预截断与 `crates/knowledge/src/search/mod.rs` 的 `hits_from_pg_rows` 均只取单路最大值。
 - **改法与验证。** 在 `hybrid_search_pg` 对正 `ts_rank_cd` 施加单调饱和校准 `r / (r + 0.1)` 映射到 `[0, 1)`（保留 0 分不误报，单次命中 `0.10 → 0.50`、隔词双字命中 `0.05 → 0.333` 均可过默认 `0.3` 门槛，无需迁移既有 `retrieval_config`），并在预截断与 `hits_from_pg_rows` 中对同时过阈值的向量/关键词命中施加有界 Noisy-OR 融合 `1 - (1 - v)(1 - k)`（单路命中保持原分与原 `match_type` 不变）。规则并入 [知识库领域文档](../knowledge-base/README.md#3-产品问答web-编制检索与严格证据检索)；单测与隔离 PostgreSQL 测试覆盖默认阈值下的纯关键词精确召回、负例空回包及双路融合排序增益。
+
+## BUG-368：同步条目的组合外键阻止文档硬删除
+
+- **状态。** 已修，隔离 PostgreSQL 回归通过，待 CI 复验。
+- **现象与影响。** 存在关联同步条目时，[产品清理](../../crates/knowledge/src/catalog/product.rs) 无法硬删除已归档版本的文档。
+- **根因。** [知识库基线](../../migrations/20261028000002_knowledge_base.sql) 的 `knowledge_sync_items` 用 `(document_id, product_version_id)` 引用文档。`ON DELETE SET NULL` 会同时清空两列，`product_version_id NOT NULL` 触发 SQLSTATE `23502`。
+- **改法与验证。** 外键删除行为见[关联约束边界](../platform/README.md#关联约束边界)。`bound_version_hard_delete_preserves_references_and_cascades_indexes` 在修复前于文档删除时报 `23502`，修复后通过，覆盖文档解绑后来源及版本保留、跨版本引用拒绝，以及归档版本和空产品清理。
+
+## BUG-369：知识库维护与检索代码阻断 Rust 静态门禁
+
+- **状态。** 已修，本地门禁和隔离回归通过，待 CI 复验。
+- **现象与影响。** 整仓 `cargo fmt --check` 和 `cargo clippy -D warnings` 失败，阻断本地门禁和 CI 的 Rust 构建。
+- **根因。** API 路由、知识库维护与检索各有格式差异。FAQ 更新和批量同步分别传入 9 个和 8 个参数，超过 Clippy 的参数数量限制。
+- **改法与验证。** 使用仓库工具链格式化，按[知识库维护边界](../knowledge-base/README.md#5-cratesknowledge-真源与目录边界)传递版本归属范围。原实现触发 `rustfmt` 差异和 `clippy::too_many_arguments`，修复后 `scripts/pre_push_check.sh`、Rust 全仓测试及隔离库的维护、归属与迁移回归通过。
+
+## BUG-370：文档守卫放行超出错题本上限的变更
+
+- **状态。** 已修，本地文档守卫回归通过，待 CI 复验。
+- **现象与影响。** [文档守卫](../../scripts/ci_check_docs.py) 放行超出[活错题本](../../LESSONS.md)容量上限的文件，新增规则时可绕开晋升和清理纪律。
+- **根因。** 守卫的行数上限为 180，且缺少活跃规则数量检查。
+- **改法与验证。** 行数及一级编号规则按错题本规范检查。两项边界回归在旧守卫下放行超限样例，修复后仅接受合规边界。
+
+## BUG-371：原件交接失败时从冻结清单消失
+
+- **状态。** 已修，本地反证、桥接故障注入和浏览器回归通过，待 CI 复验。
+- **现象与影响。** 文件已进入项目资料后，桥接中断会让该文件缺席冻结清单，分析仍可按不完整清单继续且没有交接问题。
+- **根因。** Rust 文件目录与 Python 来源登记分两次提交，冻结清单只读已登记来源，浏览器重传会换请求键。
+- **改法与验证。** 以项目文件目录为清单范围并投影交接状态，允许按已登记文件身份恢复交接。冻结用例覆盖部分未就绪和全部未就绪，桥接用例校验失败后的目录状态、恢复的文件身份、越权拒绝和重复请求，浏览器用例校验刷新后的同键重选及工作台读取失败时的恢复入口。证据见[交接](README.md#当前状态交接)。
+
+## BUG-372：编制派发晚到的失败回写撤回新领取
+
+- **状态。** 已修，隔离 PostgreSQL 回归通过，待 CI 复验。
+- **现象与影响。** 旧的 Redis 发布调用超时，新派发已成功时，旧调用的失败可把任务重新置为待派发，触发多余的重投。
+- **根因。** 回写只匹配执行 ID 与状态，缺少领取身份。
+- **改法与验证。** 按领取令牌撤回，执行终态及恢复使旧领取失效。过期回写与新发布、完成、取消交错均有回归。
+
+## BUG-373：知识库维护的并发提交破坏可见版本
+
+- **状态。** 已修，隔离 PostgreSQL 回归通过，待 CI 复验。
+- **现象与影响。** 同步批次可能同时生成两份可检索文档。FAQ 更新中途失败可能让条目、正文和索引指向不同内容。
+- **根因。** 同步读取和提交之间没有复核来源游标及条目身份。FAQ 内容刷新和条目更新使用独立事务。
+- **改法与验证。** 按来源和条目复核状态并拒绝过期写入。FAQ 在一个事务发布正文、索引、修订和条目。双会话替换、批次中断和 FAQ 更新失败覆盖提交边界。
+
+## BUG-374：工作台读取触发生成稿发布
+
+- **状态。** 已修，真实桥接和隔离浏览器回归通过，待 CI 复验。
+- **现象与影响。** 定时 GET 会下载文件、登记对象并创建 Word 版本。轮询还读取历史执行的全部模型回执。
+- **根因。** 读取、导入与执行详情共享一个入口。
+- **改法与验证。** 按候选身份显式导入，轮询在数据库摘要一致时复用快照，按需读取执行详情和资料正文。真实桥接用例校验只读轮询、摘要冲突、重复导入和保留人工当前稿。
+
+## BUG-375：源码目录迁移后 wheel 缺少运行模块
+
+- **状态。** 已修，干净构建及独立目录导入通过，待 CI 复验。
+- **现象与影响。** 源码导入可用，wheel 缺少招标桥接、编制和目录包，安装后无法加载运行入口。
+- **根因。** Setuptools 使用显式包清单，源码目录新增后清单需要同步更新。
+- **改法与验证。** 补齐包清单，在候选门禁验证实际生成的 wheel。原清单生成的产物缺少运行模块，修复后的产物通过检查并可从独立目录导入。
+
+## BUG-376：工作台完整快照加载整个 Word 历史
+
+- **状态。** 已修，真实桥接和隔离浏览器回归通过，待 CI 复验。
+- **现象与影响。** 浏览项目资料、招标解读或编制正文时，每次更新的快照读取并传输全部稿件历史。
+- **根因。** 当前稿、新稿通知、覆盖绑定与交付页历史共用同一个列表。
+- **改法与验证。** 快照只读取各用途所需的稿件摘要，交付页单独获取历史。回归覆盖历史倒序、越权拒绝以及交付页失败后重试。

@@ -34,7 +34,7 @@ echo "==> [1/4] CI sources & documentation guard"
   set +a
   DEFAULT_BRANCH="${DEFAULT_BRANCH:-$CI_PUSH_BRANCH}" bash scripts/ci_check_sources.sh
 )
-python3 -m unittest scripts/tests/test_ci_check_docs.py
+python3 -m unittest scripts/tests/test_ci_check_docs.py scripts/tests/test_ci_require_tests.py
 
 if printf '%s\n' "$changed" | grep -Eq '(^crates/|^Cargo\.(toml|lock)$)'; then
   echo "==> [2/4] Rust format & clippy"

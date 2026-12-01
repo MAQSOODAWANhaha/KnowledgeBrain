@@ -12,7 +12,7 @@ from docreader.integrations.artifacts import ArtifactStore
 from docreader.llm.budget import RequestBudget
 from docreader.llm.request import ModelWorkUnitExhausted
 from docreader.tender.authoring import _OutlineContext
-from docreader.tender.authoring_pipeline import generate_document
+from docreader.tender.authoring.pipeline import generate_document
 from docreader.tender.schema import AuthoringRequirements
 from docreader.tests.submission_responses import assemble_independent_candidates
 

@@ -9,7 +9,7 @@ from docx import Document
 
 from docreader.integrations.artifacts import ArtifactStore
 from docreader.llm.budget import RequestBudget
-from docreader.tender.authoring_pipeline import generate_document
+from docreader.tender.authoring.pipeline import generate_document
 
 from test_authoring_export import chapter, source_ref, target
 

@@ -7,7 +7,7 @@ from docx import Document
 import pytest
 
 from docreader.integrations.artifacts import ArtifactIntegrityError
-from docreader.tender.authoring_export import export_authoring_document
+from docreader.tender.authoring.export import export_authoring_document
 from docreader.tender.authoring_structure import _structure_payload
 from docreader.tender.source_body import bind_source_body, load_source_body, save_source_projection
 from test_native_body_context import source_case
@@ -166,7 +166,7 @@ def test_one_outline_reads_a_shared_source_projection_once(tmp_path, monkeypatch
 
 @pytest.mark.asyncio
 async def test_tampered_body_cannot_publish_an_outline_or_reach_a_model(tmp_path):
-    from docreader.tender.authoring_pipeline import generate_document
+    from docreader.tender.authoring.pipeline import generate_document
     artifacts, outline, target = source_case(tmp_path)
     target['purpose'] = '被篡改的正文'
     published = []
@@ -185,7 +185,7 @@ async def test_tampered_body_cannot_publish_an_outline_or_reach_a_model(tmp_path
 
 def test_task_loader_validates_body_and_keeps_context_separate(tmp_path):
     from docreader.tender.authoring import _OutlineContext
-    from docreader.tender.authoring_pipeline import _load_task, plan_writing_tasks
+    from docreader.tender.authoring.pipeline import _load_task, plan_writing_tasks
     from docreader.tender.schema import AuthoringBasisContent
     artifacts, outline, target = source_case(tmp_path)
     context = _OutlineContext(artifacts, outline['authoring_input'])

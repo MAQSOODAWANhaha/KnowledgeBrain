@@ -4,7 +4,7 @@ from copy import deepcopy
 
 import pytest
 
-from docreader.tender.authoring_pipeline import _assembly_subset
+from docreader.tender.authoring.pipeline import _assembly_subset
 
 
 def assembly_payload():

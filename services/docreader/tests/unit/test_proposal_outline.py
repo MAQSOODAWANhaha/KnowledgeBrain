@@ -10,7 +10,8 @@ import pytest
 from docreader.integrations.artifacts import ArtifactStore
 from docreader.llm.budget import RequestBudget
 from docreader.llm.request import ModelContractError, ModelWorkUnitExhausted
-from docreader.tender import authoring_coverage, authoring_pipeline, item_placement
+from docreader.tender import authoring_coverage, item_placement
+from docreader.tender.authoring import pipeline as authoring_pipeline
 from docreader.tender.proposal_outline import (
     PROPOSAL_OUTLINE_OPERATION,
     PROPOSAL_PENDING_CODE,

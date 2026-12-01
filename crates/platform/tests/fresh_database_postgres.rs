@@ -85,12 +85,7 @@ async fn fresh_database_initializes_current_business_without_database_authorizat
             .iter()
             .map(|migration| migration.version)
             .collect::<Vec<_>>(),
-        [
-            20261028000001,
-            20261028000002,
-            20261028000003,
-            20261125000001
-        ]
+        [20261028000001, 20261028000002, 20261028000003]
     );
     assert!(migrations.iter().all(|migration| !migration.no_tx));
     platform::MIGRATOR
@@ -251,7 +246,7 @@ async fn fresh_database_initializes_current_business_without_database_authorizat
     assert_eq!(
         domains,
         vec![
-            ("knowledge".into(), 26),
+            ("knowledge".into(), 30),
             ("platform".into(), 10),
             ("tender".into(), 21)
         ]
@@ -272,6 +267,10 @@ async fn fresh_database_initializes_current_business_without_database_authorizat
         assert!(present, "missing normalized column {table}.{column}");
     }
     for table in [
+        "knowledge_chunk_revisions",
+        "knowledge_faq_entries",
+        "knowledge_sync_sources",
+        "knowledge_sync_items",
         "tender_analysis_runs",
         "tender_analysis_commands",
         "tender_authoring_executions",

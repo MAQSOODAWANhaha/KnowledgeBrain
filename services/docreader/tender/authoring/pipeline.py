@@ -27,7 +27,7 @@ from docreader.tender.authoring_excerpts import (
     load_source_excerpt, source_excerpt_key, whole_source_excerpts, response_row_id, response_table_excerpts,
 )
 from docreader.tender.status import AuthoringTask
-from docreader.tender.directory_compile import (
+from docreader.tender.directory.compiler import (
     DirectoryPlanRejected, compile_plans, documents_from_frozen, outline_from_compiled,
 )
 from docreader.tender.evidence.references import EvidenceRepository
@@ -594,8 +594,7 @@ def _renumber(chapters):
     return result
 
 
-async def _organize(artifacts, context, budget, execute, gaps, *, submission_sources=(), structure_results=None,
-                    concurrency=1):
+async def _collect_source_fragments(artifacts, context, budget, execute, gaps, concurrency):
     if concurrency < 1:
         raise ValueError('source concurrency must be positive')
     def prepare_batch(batch, template_parts):
@@ -675,6 +674,12 @@ async def _organize(artifacts, context, budget, execute, gaps, *, submission_sou
         else:
             fragments.append(fragment)
             context.read_units.update(read_units)
+    return fragments
+
+
+async def _organize(artifacts, context, budget, execute, gaps, *, submission_sources=(), structure_results=None,
+                    concurrency=1):
+    fragments = await _collect_source_fragments(artifacts, context, budget, execute, gaps, concurrency)
     if not fragments:
         return AuthoringOutline(schema_version=2, authoring_input=context.input, issues=[], chapters=cast(list[OutlineChapter], [{
             'chapter_id': 'chapter-1', 'title': '投标文件待补内容', 'children': [],
@@ -1846,7 +1851,7 @@ async def generate_document(artifacts, snapshot, budget, execute, *, materials=(
                 selected = None
                 plan_failures.append(f'{type(error).__name__}: {error}')
             if selected and requirement_chain_contract is not None:
-                from docreader.tender.directory_compile import bid_format_sections
+                from docreader.tender.directory.compiler import bid_format_sections
                 from docreader.tender.item_placement import _items, add_submission_forms
                 context = await asyncio.to_thread(_OutlineContext, artifacts, snapshot)
                 chain_items = await asyncio.to_thread(_items, context)
@@ -1855,7 +1860,7 @@ async def generate_document(artifacts, snapshot, budget, execute, *, materials=(
                 selected, chain_added = add_submission_forms(selected, directory_documents, chain_items, format_pages)
             directory_plans = [selected] if selected else []
         elif directory_plans is None and execute is None:
-            from docreader.tender.directory_compile import bid_format_plan
+            from docreader.tender.directory.compiler import bid_format_plan
             host = bid_format_plan(directory_documents)
             directory_plans = [host] if host else []
         elif directory_plans is None:
@@ -2378,7 +2383,7 @@ async def generate_document(artifacts, snapshot, budget, execute, *, materials=(
                              by_id.get(task_id)))
     gaps.extend({'code': i['code'], 'detail': i['detail'],
                  **({'target_id': i['target_id']} if i.get('target_id') else {})} for i in outline['issues'])
-    from docreader.tender.authoring_export import export_authoring_document
+    from docreader.tender.authoring.export import export_authoring_document
     export_digest = hashlib.sha256(_json({'contract': 'toc_layout_export_v1', 'outline': outline,
         'units': units, 'gaps': gaps, 'requirements': requirements, 'coverage': coverage}).encode()).hexdigest()
     saved_export = (saved_layout_exports or {}).get(export_digest) if render_pdf is not None else None

@@ -13,6 +13,16 @@ use serde_json::{Value, json};
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
+mod bridge;
+mod projects;
+mod sources;
+mod workbench;
+pub(crate) use bridge::bridge;
+use projects::*;
+use sources::*;
+#[cfg(test)]
+use workbench::bind_coverage_version;
+
 pub(crate) type ApiErr = (StatusCode, Json<ErrorBody>);
 
 #[cfg(test)]
@@ -95,60 +105,6 @@ pub(crate) async fn lock_open_project(
     }
 }
 
-pub(crate) async fn bridge(
-    project: Uuid,
-    owner: Uuid,
-    action: &str,
-    extra: Value,
-    blob: Vec<u8>,
-) -> Result<(Value, Vec<u8>), ApiErr> {
-    let mut payload = extra
-        .as_object()
-        .cloned()
-        .ok_or_else(|| validation("command body must be an object"))?;
-    payload.insert("action".into(), json!(action));
-    payload.insert("project_id".into(), json!(project));
-    payload.insert("owner_user_id".into(), json!(owner));
-    let encoded = serde_json::to_vec(&payload).map_err(|_| validation("invalid command"))?;
-    let (data, bytes) = docparser::tender_command(encoded, blob)
-        .await
-        .map_err(|_| {
-            fail(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "TENDER_BRIDGE_UNAVAILABLE",
-                "招标服务暂不可用；请检查DocReader桥接、认证及工作进程配置",
-            )
-        })?;
-    let value: Value = serde_json::from_slice(&data).map_err(|_| {
-        fail(
-            StatusCode::BAD_GATEWAY,
-            "TENDER_BRIDGE_PROTOCOL",
-            "招标服务返回了无效结果",
-        )
-    })?;
-    if let Some(error) = value.get("error") {
-        let status = error
-            .get("status")
-            .and_then(Value::as_u64)
-            .and_then(|n| u16::try_from(n).ok())
-            .and_then(|n| StatusCode::from_u16(n).ok())
-            .filter(StatusCode::is_client_error)
-            .unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
-        return Err(fail(
-            status,
-            error
-                .get("code")
-                .and_then(Value::as_str)
-                .unwrap_or("TENDER_OPERATION_FAILED"),
-            error
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("招标操作失败，请使用相同请求标识重试"),
-        ));
-    }
-    Ok((value, bytes))
-}
-
 fn request_key(headers: &HeaderMap) -> Result<String, ApiErr> {
     let key = headers
         .get("idempotency-key")
@@ -174,7 +130,7 @@ pub(crate) fn router() -> Router<AppState> {
         )
         .route(
             "/api/v3/tender-projects/{project}/workbench",
-            get(workbench),
+            get(workbench::workbench),
         )
         .route(
             "/api/v3/tender-projects/{project}/documents",
@@ -183,6 +139,10 @@ pub(crate) fn router() -> Router<AppState> {
         .route(
             "/api/v3/tender-projects/{project}/documents/{document}/download",
             get(download_document),
+        )
+        .route(
+            "/api/v3/tender-projects/{project}/documents/{document}/source/retry",
+            post(retry_document_source),
         )
         .route(
             "/api/v3/tender-projects/{project}/analysis",
@@ -252,6 +212,10 @@ pub(crate) fn router() -> Router<AppState> {
             "/api/v3/tender-projects/{project}/executions/{execution}/materials/{material}/original",
             get(material_original),
         )
+        .route(
+            "/api/v3/tender-projects/{project}/executions/{execution}/materials/{material}/text",
+            get(workbench::material_text),
+        )
 }
 
 fn encode_segment(value: &str) -> String {
@@ -273,495 +237,6 @@ fn material_original_url(project: Uuid, execution: &str, material: &str) -> Stri
         encode_segment(execution),
         encode_segment(material),
     )
-}
-
-async fn project_value(pool: &PgPool, id: Uuid) -> Result<Value, ApiErr> {
-    let (mut value, status): (Value, ProjectStatus) = sqlx::query_as("SELECT jsonb_build_object('id',id,'title',title,'created_at',created_at,'ended_at',ended_at),status FROM tender_projects WHERE id=$1")
-        .bind(id).fetch_optional(pool).await.map_err(pg_error)?.ok_or_else(|| not_found("tender project"))?;
-    value["status"] = json!(status);
-    Ok(value)
-}
-
-async fn list_projects(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Result<Json<Value>, ApiErr> {
-    let owner = user(&headers, &state).await?;
-    let pool = platform::connect().await.map_err(pg_error)?;
-    let rows: Vec<(Value, ProjectStatus)> = sqlx::query_as("SELECT jsonb_build_object('id',id,'title',title,'created_at',created_at,'ended_at',ended_at),status FROM tender_projects WHERE owner_user_id=$1 ORDER BY created_at DESC,id")
-        .bind(owner).fetch_all(&pool).await.map_err(pg_error)?;
-    let rows: Vec<Value> = rows
-        .into_iter()
-        .map(|(mut value, status)| {
-            value["status"] = json!(status);
-            value
-        })
-        .collect();
-    Ok(Json(json!(rows)))
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CreateProject {
-    title: String,
-}
-
-async fn create_project(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(body): Json<CreateProject>,
-) -> Result<(StatusCode, Json<Value>), ApiErr> {
-    let owner = user(&headers, &state).await?;
-    let key = request_key(&headers)?;
-    let title = body.title.trim();
-    if title.is_empty() || title.len() > 1024 {
-        return Err(validation("title must contain 1-1024 UTF-8 bytes"));
-    }
-    let id = Uuid::new_v5(&owner, format!("tender-project:{key}").as_bytes());
-    let pool = platform::connect().await.map_err(pg_error)?;
-    sqlx::query("INSERT INTO tender_projects(id,owner_user_id,title,status) VALUES($1,$2,$3,$4) ON CONFLICT(id) DO NOTHING")
-        .bind(id).bind(owner).bind(title).bind(ProjectStatus::Open).execute(&pool).await.map_err(pg_error)?;
-    let value = project_value(&pool, id).await?;
-    if value["title"] != title {
-        return Err(fail(
-            StatusCode::CONFLICT,
-            "IDEMPOTENCY_CONFLICT",
-            "同一请求标识已用于另一项目名称",
-        ));
-    }
-    Ok((StatusCode::CREATED, Json(value)))
-}
-
-async fn project(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(id): Path<Uuid>,
-) -> Result<Json<Value>, ApiErr> {
-    let (pool, _) = require_project(&headers, &state, id).await?;
-    Ok(Json(project_value(&pool, id).await?))
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PatchProject {
-    title: Option<String>,
-    status: Option<ProjectStatus>,
-}
-
-async fn patch_project(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(id): Path<Uuid>,
-    Json(body): Json<PatchProject>,
-) -> Result<Json<Value>, ApiErr> {
-    let (pool, owner) = require_project(&headers, &state, id).await?;
-    if body
-        .title
-        .as_ref()
-        .is_some_and(|s| s.trim().is_empty() || s.len() > 1024)
-    {
-        return Err(validation("invalid project title or status"));
-    }
-    let mut tx = pool.begin().await.map_err(pg_error)?;
-    if matches!(body.status, Some(ProjectStatus::Ended)) {
-        let current: ProjectStatus = sqlx::query_scalar(
-            "SELECT status FROM tender_projects WHERE id=$1 AND owner_user_id=$2 FOR UPDATE",
-        )
-        .bind(id)
-        .bind(owner)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(pg_error)?
-        .ok_or_else(|| not_found("tender project"))?;
-        if current == ProjectStatus::Open {
-            let active: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM tender_draft_state WHERE project_id=$1 AND (session_id IS NOT NULL OR pending_save_id IS NOT NULL))")
-                .bind(id).fetch_one(&mut *tx).await.map_err(pg_error)?;
-            if active {
-                return Err(fail(
-                    StatusCode::CONFLICT,
-                    "PROJECT_HAS_ACTIVE_EDITOR",
-                    "请先保存并关闭Word编辑会话，再结束项目。",
-                ));
-            }
-        }
-    }
-    sqlx::query("UPDATE tender_projects SET title=COALESCE($2,title),status=COALESCE($3,status),ended_at=CASE WHEN $3='ended' THEN COALESCE(ended_at,now()) WHEN $3='open' THEN NULL ELSE ended_at END WHERE id=$1")
-        .bind(id).bind(body.title.map(|s|s.trim().to_owned())).bind(body.status).execute(&mut *tx).await.map_err(pg_error)?;
-    tx.commit().await.map_err(pg_error)?;
-    Ok(Json(project_value(&pool, id).await?))
-}
-
-async fn document_values(pool: &PgPool, id: Uuid) -> Result<Value, ApiErr> {
-    let values: Vec<Value> = sqlx::query_scalar("SELECT jsonb_build_object('id',id,'document_id',id,'file_name',file_name,'media_type',media_type,'byte_length',byte_length,'sha256',content_sha256,'created_at',created_at,'download_url','/api/v3/tender-projects/'||project_id::text||'/documents/'||id::text||'/download') FROM tender_documents WHERE project_id=$1 ORDER BY created_at,id")
-        .bind(id).fetch_all(pool).await.map_err(pg_error)?;
-    Ok(json!(values))
-}
-
-async fn documents(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(id): Path<Uuid>,
-) -> Result<Json<Value>, ApiErr> {
-    let (pool, _) = require_project(&headers, &state, id).await?;
-    Ok(Json(document_values(&pool, id).await?))
-}
-
-fn file_media_type(name: &str) -> Option<&'static str> {
-    Some(
-        match name.rsplit('.').next()?.to_ascii_lowercase().as_str() {
-            "pdf" => "application/pdf",
-            "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-            "doc" => "application/msword",
-            "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            "xls" => "application/vnd.ms-excel",
-            "txt" => "text/plain",
-            "md" => "text/markdown",
-            "png" => "image/png",
-            "jpg" | "jpeg" => "image/jpeg",
-            _ => return None,
-        },
-    )
-}
-
-async fn upload(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(id): Path<Uuid>,
-    mut multipart: Multipart,
-) -> Result<(StatusCode, Json<Value>), ApiErr> {
-    let (pool, owner) = require_project(&headers, &state, id).await?;
-    let key = request_key(&headers)?;
-    let mut file = None;
-    while let Some(field) = multipart
-        .next_field()
-        .await
-        .map_err(|_| validation("invalid multipart upload"))?
-    {
-        match field.name().unwrap_or("") {
-            "file" if file.is_none() => {
-                let name = field.file_name().unwrap_or("").to_owned();
-                if name.is_empty() || name.len() > 1024 || name.contains(['/', '\\', '\r', '\n']) {
-                    return Err(validation("invalid file name"));
-                }
-                let media = file_media_type(&name)
-                    .ok_or_else(|| validation("unsupported tender file type"))?;
-                let bytes = field
-                    .bytes()
-                    .await
-                    .map_err(|_| validation("could not read upload"))?
-                    .to_vec();
-                if bytes.is_empty()
-                    || bytes.len() > platform::max_file_bytes().saturating_sub(65536)
-                {
-                    return Err(validation(
-                        "file is empty or exceeds the transport size limit",
-                    ));
-                }
-                file = Some((name, media, bytes));
-            }
-            _ => return Err(validation("unknown or duplicate upload field")),
-        }
-    }
-    let (name, media, bytes) = file.ok_or_else(|| validation("one file is required"))?;
-    let mut tx = pool.begin().await.map_err(pg_error)?;
-    let project_status: ProjectStatus = sqlx::query_scalar(
-        "SELECT status FROM tender_projects WHERE id=$1 AND owner_user_id=$2 FOR UPDATE",
-    )
-    .bind(id)
-    .bind(owner)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(pg_error)?
-    .ok_or_else(|| not_found("tender project"))?;
-    let document = Uuid::new_v5(&id, format!("document:{key}").as_bytes());
-    let digest = platform::sha256_hex(&bytes);
-    let object = platform::object_ref(&digest);
-    let previous: Option<(String, String)> = sqlx::query_as(
-        "SELECT content_sha256::text,file_name FROM tender_documents WHERE id=$1 AND project_id=$2",
-    )
-    .bind(document)
-    .bind(id)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(pg_error)?;
-    if let Some((sha, filename)) = previous {
-        if sha != digest || filename != name {
-            return Err(fail(
-                StatusCode::CONFLICT,
-                "IDEMPOTENCY_CONFLICT",
-                "同一请求标识已用于其他文件",
-            ));
-        }
-    } else {
-        if project_status != ProjectStatus::Open {
-            return Err(fail(
-                StatusCode::CONFLICT,
-                "PROJECT_ENDED",
-                "已结束的项目不可修改",
-            ));
-        }
-        let staging = Uuid::new_v4();
-        platform::stage_object_upload(
-            &pool,
-            staging,
-            &object,
-            &digest,
-            media,
-            bytes.len() as i64,
-            Some(owner),
-        )
-        .await
-        .map_err(pg_error)?;
-        platform::write_blob_async(&digest, &bytes)
-            .await
-            .map_err(|_| {
-                fail(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "OBJECT_WRITE_FAILED",
-                    "原件保存失败；请使用相同请求标识重试",
-                )
-            })?;
-        platform::publish_object_reference(
-            &mut tx,
-            Some(staging),
-            &object,
-            &digest,
-            media,
-            bytes.len() as i64,
-            "bid_document",
-            document,
-            "source",
-            Some(owner),
-        )
-        .await
-        .map_err(pg_error)?;
-        sqlx::query("INSERT INTO tender_documents(id,project_id,file_name,media_type,object_ref,content_sha256,byte_length) VALUES($1,$2,$3,$4,$5,$6,$7)")
-            .bind(document).bind(id).bind(&name).bind(media).bind(&object).bind(&digest).bind(bytes.len() as i64)
-            .execute(&mut *tx).await.map_err(pg_error)?;
-    }
-    tx.commit().await.map_err(pg_error)?;
-    bridge(
-        id,
-        owner,
-        "document.put",
-        json!({"document_id":document,"file_name":name,"sha256":digest,"request_key":key}),
-        bytes,
-    )
-    .await?;
-    let value = document_values(&pool, id)
-        .await?
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|doc| doc["id"] == json!(document))
-        .cloned()
-        .ok_or_else(|| not_found("document"))?;
-    Ok((StatusCode::CREATED, Json(value)))
-}
-
-async fn download_document(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path((id, document)): Path<(Uuid, Uuid)>,
-) -> Result<Response, ApiErr> {
-    let (pool, _) = require_project(&headers, &state, id).await?;
-    let row = sqlx::query(
-        "SELECT content_sha256::text,media_type FROM tender_documents WHERE id=$1 AND project_id=$2",
-    )
-    .bind(document)
-    .bind(id)
-    .fetch_optional(&pool)
-    .await
-    .map_err(pg_error)?
-    .ok_or_else(|| not_found("document"))?;
-    let digest: String = row.get(0);
-    let media: String = row.get(1);
-    let bytes = tokio::task::spawn_blocking(move || platform::read_blob(&digest))
-        .await
-        .map_err(|_| not_found("document bytes"))?
-        .map_err(|_| not_found("document bytes"))?;
-    Ok((
-        [
-            (header::CONTENT_TYPE, media),
-            (header::CONTENT_DISPOSITION, "attachment".into()),
-        ],
-        bytes,
-    )
-        .into_response())
-}
-
-async fn workbench(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(id): Path<Uuid>,
-) -> Result<Json<Value>, ApiErr> {
-    let (pool, owner) = require_project(&headers, &state, id).await?;
-    let before = crate::tender_editor::workbench_versions(&pool, id).await?;
-    let context = before
-        .pointer("/current_docx/execution_id")
-        .and_then(Value::as_str);
-    let extra = context
-        .map(|execution| json!({"execution_id":execution}))
-        .unwrap_or_else(|| json!({}));
-    let (mut value, _) = bridge(id, owner, "workbench", extra, vec![]).await?;
-    if value
-        .pointer("/artifacts/docx_available")
-        .and_then(Value::as_bool)
-        == Some(true)
-        && let Some(execution) = value
-            .pointer("/artifacts/execution_id")
-            .and_then(Value::as_str)
-    {
-        let exists:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM tender_draft_versions WHERE project_id=$1 AND execution_id=$2 AND source='generated')").bind(id).bind(execution).fetch_one(&pool).await.map_err(pg_error)?;
-        if !exists {
-            let (_, bytes) = bridge(
-                id,
-                owner,
-                "artifact.get",
-                json!({"execution_id":execution,"kind":"docx"}),
-                vec![],
-            )
-            .await?;
-            crate::tender_editor::import_generated(&pool, id, execution, &bytes, owner).await?;
-        }
-    }
-    let versions = crate::tender_editor::workbench_versions(&pool, id).await?;
-    let object = value.as_object_mut().ok_or_else(|| {
-        fail(
-            StatusCode::BAD_GATEWAY,
-            "TENDER_BRIDGE_PROTOCOL",
-            "无效工作台结果",
-        )
-    })?;
-    object.insert("project".into(), project_value(&pool, id).await?);
-    let catalog = document_values(&pool, id).await?;
-    if let Some(existing) = object.get("documents").and_then(Value::as_array) {
-        let documents: Vec<Value> = catalog
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|doc| {
-                let mut row = doc.clone();
-                if let Some(meta) = existing
-                    .iter()
-                    .find(|meta| meta["document_id"] == doc["id"] || meta["id"] == doc["id"])
-                {
-                    for field in ["status", "issues"] {
-                        if let Some(v) = meta.get(field) {
-                            row[field] = v.clone();
-                        }
-                    }
-                }
-                row
-            })
-            .collect();
-        object.insert("documents".into(), json!(documents));
-    } else {
-        object.insert("documents".into(), catalog);
-    }
-    for field in ["current_docx", "versions"] {
-        object.insert(
-            field.into(),
-            versions.get(field).cloned().unwrap_or(Value::Null),
-        );
-    }
-    bind_coverage_version(object);
-    if let Some(current) = object
-        .get_mut("current_docx")
-        .and_then(Value::as_object_mut)
-        && let Some(version) = current
-            .get("id")
-            .or_else(|| current.get("version_id"))
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-    {
-        current.insert(
-            "download_url".into(),
-            json!(format!(
-                "/api/v3/tender-projects/{id}/docx/versions/{version}/download"
-            )),
-        );
-    }
-    if let Some(versions) = object.get_mut("versions").and_then(Value::as_array_mut) {
-        for version in versions {
-            if let Some(version_id) = version
-                .get("id")
-                .or_else(|| version.get("version_id"))
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-            {
-                version["download_url"] = json!(format!(
-                    "/api/v3/tender-projects/{id}/docx/versions/{version_id}/download"
-                ));
-            }
-        }
-    }
-    if let Some(execution) = object
-        .get("context_execution_id")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        && let Some(materials) = object.get_mut("materials").and_then(Value::as_array_mut)
-    {
-        for material in materials {
-            let locator = &material["locator"];
-            let selected = locator["kind"] == "search_excerpt"
-                && locator["source_sha256"].is_string()
-                && locator["source_document_id"].is_string()
-                && locator["source_document_id"] == locator["document_id"];
-            if (material.get("original_ref").is_some_and(Value::is_object) || selected)
-                && let Some(material_id) = material.get("material_id").and_then(Value::as_str)
-            {
-                material["original_url"] =
-                    json!(material_original_url(id, &execution, material_id));
-            }
-        }
-    }
-    if let Some(execution) = object
-        .get("artifacts")
-        .and_then(|a| a.get("execution_id"))
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        && object
-            .get("artifacts")
-            .and_then(|a| a.get("package_available"))
-            .and_then(Value::as_bool)
-            == Some(true)
-    {
-        object["artifacts"]["package_url"] = json!(format!(
-            "/api/v3/tender-projects/{id}/executions/{execution}/package"
-        ));
-    }
-    Ok(Json(value))
-}
-
-fn bind_coverage_version(object: &mut serde_json::Map<String, Value>) {
-    // Generated versions are immutable and unique per execution; manual and
-    // recovered descendants retain its execution_id but have different content.
-    let applies_to = object
-        .get("context_execution_id")
-        .and_then(Value::as_str)
-        .and_then(|execution| {
-            let version = object.get("versions")?.as_array()?.iter().find(|version| {
-                version["source"] == "generated" && version["execution_id"] == execution
-            })?;
-            Some(json!({
-                "execution_id":execution,
-                "version_id":version.get("id")?.as_str()?,
-                "docx_sha256":version.get("sha256")?.as_str()?
-            }))
-        });
-    let Some(coverage) = object.get_mut("coverage").and_then(Value::as_object_mut) else {
-        return;
-    };
-    if let Some(identity) = applies_to {
-        coverage.insert("applies_to".into(), identity);
-    } else {
-        *coverage =
-            json!({"state":"unknown","pending":null,"unreviewed":null,"headline":"覆盖未知"})
-                .as_object()
-                .unwrap()
-                .clone();
-    }
 }
 
 async fn status(
@@ -790,6 +265,7 @@ async fn start(
         Json(bridge(id, owner, action, body, vec![]).await?.0),
     ))
 }
+
 async fn analysis_status(
     State(s): State<AppState>,
     h: HeaderMap,
@@ -1130,10 +606,7 @@ mod tests {
             "context_execution_id":"document-1",
             "coverage":{"state":"draft","pending":0,"unreviewed":0,"headline":"草稿已生成"},
             "current_docx":{"id":"manual-2","source":"manual","execution_id":"document-1","sha256":"b".repeat(64)},
-            "versions":[
-                {"id":"manual-2","source":"manual","execution_id":"document-1","sha256":"b".repeat(64)},
-                {"id":"generated-1","source":"generated","execution_id":"document-1","sha256":"a".repeat(64)}
-            ]
+            "context_word":{"id":"generated-1","source":"generated","execution_id":"document-1","sha256":"a".repeat(64)}
         });
         bind_coverage_version(value.as_object_mut().unwrap());
         assert_eq!(
@@ -1425,7 +898,9 @@ mod tests {
         test_runtime().block_on(async {
         let isolated = std::env::var("KB_TENDER_WEB_TEST_DATABASE_URL").unwrap();
         assert_eq!(std::env::var("DATABASE_URL").unwrap(), isolated);
-        assert!(isolated.contains("/knowledgebrain_test_tender_web"));
+        let database: sqlx::postgres::PgConnectOptions = isolated.parse().unwrap();
+        assert_eq!(database.get_host(), "127.0.0.1");
+        assert_eq!(database.get_database(), Some("knowledgebrain_test_tender_web"));
         assert!(
             std::env::var("DOCREADER_ADDR")
                 .unwrap()
@@ -1435,7 +910,10 @@ mod tests {
         assert!(object_root.contains("kb-tender-evidence/2026-10-27-web-integration")
             || object_root.contains("kb-tender-evidence/2026-10-28-outline-workbench/backend-bridge")
             || object_root.contains("kb-tender-evidence/2026-10-28-remaining-fixes/backend-bridge")
-            || object_root.contains("kb-tender-evidence/2026-10-28-ui-edge-fixes/rust-local-objects"));
+            || object_root.contains("kb-tender-evidence/2026-10-28-ui-edge-fixes/rust-local-objects")
+            || object_root.contains("kb-tender-evidence/source-handoff-")
+            || object_root.contains("kb-tender-evidence/architecture-closure-")
+            || object_root.contains("kb-tender-evidence/word-history-directory-"));
         assert!(
             !platform::s3_configured(),
             "fixture uses a task-owned local object directory"
@@ -1455,6 +933,7 @@ mod tests {
             bootstrap_key: String::new(),
         };
         let token = platform::issue_jwt(owner, &state.jwt_secret).unwrap();
+        let other_token = platform::issue_jwt(Uuid::new_v4(), &state.jwt_secret).unwrap();
         let app = crate::router_with(state);
         let key = Uuid::new_v4().to_string();
         let content = "企业资料仅为来源，不代表满足招标要求。";
@@ -1491,8 +970,36 @@ mod tests {
                 .unwrap();
             (status, serde_json::from_slice(&bytes).unwrap())
         }
-        let (code, doc) = upload_request(app.clone(), &path, &token, &key, content).await;
-        assert_eq!(code, StatusCode::CREATED, "{doc}");
+        async fn request_json(app: Router, method: &str, uri: &str, token: &str, body: Option<Value>) -> (StatusCode, Value) {
+            let response = app.oneshot(axum::http::Request::builder().method(method).uri(uri)
+                .header("authorization", format!("Bearer {token}"))
+                .header("idempotency-key", format!("bridge-http-{method}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body.map(|value| value.to_string()).unwrap_or_default())).unwrap()).await.unwrap();
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+            (status, serde_json::from_slice(&bytes).unwrap())
+        }
+        sqlx::query("ALTER TABLE tender_document_sources ADD CONSTRAINT test_source_handoff_fault CHECK (false) NOT VALID")
+            .execute(&pool).await.unwrap();
+        let (code, failure) = upload_request(app.clone(), &path, &token, &key, content).await;
+        sqlx::query("ALTER TABLE tender_document_sources DROP CONSTRAINT test_source_handoff_fault")
+            .execute(&pool).await.unwrap();
+        assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE, "{failure}");
+        let (code, catalog) = request_json(app.clone(), "GET", &format!("{path}/documents"), &token, None).await;
+        assert_eq!(code, StatusCode::OK, "{catalog}");
+        let pending = &catalog.as_array().filter(|docs| docs.len() == 1).expect("one registered document")[0];
+        assert_eq!(pending["source_status"], "failed");
+        let (code, blocked) = request_json(app.clone(), "POST", &format!("{path}/outline/generate"), &token, Some(json!({}))).await;
+        assert_eq!(code, StatusCode::CONFLICT, "{blocked}");
+        assert_eq!(blocked["error"]["code"], "TENDER_SOURCE_HANDOFF_REQUIRED");
+        let document_id = pending["id"].as_str().unwrap();
+        let retry = format!("{path}/documents/{document_id}/source/retry");
+        assert_eq!(request_json(app.clone(), "POST", &retry, &other_token, None).await.0, StatusCode::NOT_FOUND);
+        let (code, doc) = request_json(app.clone(), "POST", &retry, &token, None).await;
+        assert_eq!(code, StatusCode::OK, "{doc}");
+        assert_eq!(doc["id"], document_id);
+        assert_eq!(doc["source_status"], "ready");
         assert!(doc.get("kind").is_none());
         assert!(doc.get("role").is_none());
         let (code, replay) = upload_request(app.clone(), &path, &token, &key, content).await;
@@ -1509,6 +1016,7 @@ mod tests {
         let (code, ended_replay) = upload_request(app.clone(), &path, &token, &key, content).await;
         assert_eq!(code, StatusCode::CREATED, "{ended_replay}");
         assert_eq!(ended_replay["id"], doc["id"]);
+        assert_eq!(request_json(app.clone(), "POST", &retry, &token, None).await, (StatusCode::OK, doc.clone()));
         assert_eq!(upload_request(app.clone(), &path, &token, &key, "changed after ending").await.0,
                    StatusCode::CONFLICT);
         let (code, denied) = upload_request(app.clone(), &path, &token, "new-after-ending", content).await;
@@ -1536,11 +1044,16 @@ mod tests {
         .unwrap();
         assert_eq!(status, StatusCode::OK, "{value}");
         assert_eq!(value["project"]["id"], json!(project));
+        assert_eq!(value["documents"][0]["source_status"], "ready");
         assert!(value["documents"][0].get("kind").is_none());
         assert!(value["documents"][0].get("role").is_none());
         assert!(value["analysis"].is_null());
         assert!(value["current_docx"].is_null());
-        assert!(value["versions"].as_array().unwrap().is_empty());
+        assert!(value.get("versions").is_none());
+        assert!(value["latest_word_revision"].is_null());
+        let history = format!("{path}/docx/versions");
+        assert_eq!(request_json(app.clone(), "GET", &history, &token, None).await, (StatusCode::OK, json!([])));
+        assert_eq!(request_json(app.clone(), "GET", &history, &other_token, None).await.0, StatusCode::NOT_FOUND);
         for (method, suffix, body, expected, expected_code) in [
             ("GET", "outline", None, StatusCode::OK, None),
             ("GET", "outline/revisions", None, StatusCode::OK, None),
@@ -1548,25 +1061,17 @@ mod tests {
             ("GET", "analysis/review", None, StatusCode::OK, None),
             ("POST", "analysis/confirm", Some(json!({"run_id":"missing-analysis"})), StatusCode::NOT_FOUND, Some("ANALYSIS_NOT_FOUND")),
             ("POST", "analysis/correct", Some(json!({"run_id":"missing-analysis"})), StatusCode::NOT_FOUND, Some("ANALYSIS_NOT_FOUND")),
-            ("POST", "outline/generate", Some(json!({})), StatusCode::CONFLICT, Some("TENDER_DOCUMENT_REQUIRED")),
             ("PUT", "outline", Some(json!({"expected_revision_id":null,"source_execution_id":"missing-outline","chapters":[]})), StatusCode::NOT_FOUND, Some("EXECUTION_NOT_FOUND")),
         ] {
-            let response = app.clone().oneshot(axum::http::Request::builder()
-                .method(method).uri(format!("{path}/{suffix}"))
-                .header("authorization",format!("Bearer {token}"))
-                .header("idempotency-key",format!("outline-http-{method}"))
-                .header("content-type","application/json")
-                .body(Body::from(body.map(|value|value.to_string()).unwrap_or_default())).unwrap()).await.unwrap();
-            let status = response.status();
-            let value: Value = serde_json::from_slice(&axum::body::to_bytes(response.into_body(),1024*1024).await.unwrap()).unwrap();
-            assert_eq!(status,expected,"{value}");
+            let (status, value) = request_json(app.clone(), method, &format!("{path}/{suffix}"), &token, body).await;
+            assert_eq!(status,expected,"{method} {suffix}: {value}");
             if let Some(code) = expected_code {
                 assert_eq!(value["error"]["code"],code,"{value}");
             } else {
                 let expected = match suffix {
                     "outline/revisions" => json!({"revisions":[]}),
                     "analysis/review" => json!({"review":null}),
-                    _ => json!({"draft":null,"candidate":null,"generation":null}),
+                    _ => json!({"draft":null,"candidate":null,"generation":null,"project_context_sources":null}),
                 };
                 assert_eq!(value, expected);
             }
@@ -1605,7 +1110,10 @@ mod tests {
         assert!(root.contains("kb-tender-evidence/2026-10-27-web-integration/")
             || root.contains("kb-tender-evidence/2026-10-28-outline-workbench/backend-bridge/")
             || root.contains("kb-tender-evidence/2026-10-28-remaining-fixes/backend-bridge/")
-            || root.contains("kb-tender-evidence/2026-10-28-ui-edge-fixes/bridge-http/"));
+            || root.contains("kb-tender-evidence/2026-10-28-ui-edge-fixes/bridge-http/")
+            || root.contains("kb-tender-evidence/source-handoff-")
+            || root.contains("kb-tender-evidence/architecture-closure-")
+            || root.contains("kb-tender-evidence/word-history-directory-"));
         let original: Value = sqlx::query_scalar("SELECT original_ref FROM tender_document_sources WHERE document_id=$1")
             .bind(Uuid::parse_str(doc["id"].as_str().unwrap()).unwrap()).fetch_one(&pool).await.unwrap();
         let material_id = "资料/材料:#?%";
@@ -1623,15 +1131,88 @@ mod tests {
             {"material_id":material_id,"original_ref":original,"locator":{"file_name":"企业资料.txt"}},
             {"material_id":"text-only","text":"只有文字"}
         ]}));
-        let result = put_json(json!({"basis_ref":basis}));
+        let docx_path = std::env::var("KB_TENDER_WEB_BRIDGE_DOCX_FIXTURE").expect("synthetic DOCX fixture");
+        let docx = std::fs::read(docx_path).unwrap();
+        let docx_sha = platform::sha256_hex(&docx);
+        let docx_relative = format!("{}/{docx_sha}", &docx_sha[..2]);
+        let docx_path = std::path::Path::new(&root).join(&docx_relative);
+        std::fs::create_dir_all(docx_path.parent().unwrap()).unwrap();
+        std::fs::write(&docx_path, &docx).unwrap();
+        let docx_ref = json!({"sha256":docx_sha,"relative_path":docx_relative,"size":docx.len(),
+            "media_type":"application/vnd.openxmlformats-officedocument.wordprocessingml.document"});
+        let result = put_json(json!({"basis_ref":basis,"docx_ref":docx_ref,
+            "outline_ref":put_json(json!({"chapters":[]})),"unit_refs":[],"gaps":[]}));
         let run = format!("http-material-{}", Uuid::new_v4());
         let execution = format!("material-execution-{}", Uuid::new_v4());
         sqlx::query("INSERT INTO tender_analysis_runs(run_id,request_key) VALUES($1,$1)").bind(&run).execute(&pool).await.unwrap();
-        sqlx::query("INSERT INTO tender_project_analyses(run_id,project_id,request_key) VALUES($1,$2,$1)").bind(&run).bind(project).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO tender_project_analyses(run_id,project_id,request_key,source_only) VALUES($1,$2,$1,true)")
+            .bind(&run).bind(project).execute(&pool).await.unwrap();
         sqlx::query("INSERT INTO tender_authoring_executions(execution_id,authoring_input,execution_spec,status,result_ref) VALUES($1,'{}','{}','succeeded',$2)")
             .bind(&execution).bind(result).execute(&pool).await.unwrap();
         sqlx::query("INSERT INTO tender_authoring_jobs(execution_id,project_id,run_id,payload,status) VALUES($1,$2,$3,'{}','succeeded')")
             .bind(&execution).bind(project).bind(&run).execute(&pool).await.unwrap();
+        let workbench = format!("{path}/workbench");
+        let (code, candidate) = request_json(app.clone(), "GET", &workbench, &token, None).await;
+        assert_eq!(code, StatusCode::OK, "{candidate}");
+        assert_eq!(candidate["generated_docx"], json!({"execution_id":execution,"sha256":docx_sha}));
+        assert!(candidate["current_docx"].is_null());
+        assert!(candidate.get("versions").is_none());
+        let material_preview = candidate["materials"].as_array().unwrap().iter()
+            .find(|entry| entry["material_id"] == "text-only").unwrap();
+        assert!(material_preview.get("text").is_none());
+        let text_url = material_preview["text_url"].as_str().unwrap();
+        assert_eq!(request_json(app.clone(), "GET", text_url, &token, None).await,
+                   (StatusCode::OK, json!({"text":"只有文字"})));
+        let stamp = candidate["stamp"].as_str().unwrap();
+        sqlx::query("UPDATE tender_authoring_executions SET updated_at=clock_timestamp() WHERE execution_id=$1")
+            .bind(&execution).execute(&pool).await.unwrap();
+        assert_eq!(request_json(app.clone(), "GET", &format!("{workbench}?stamp={stamp}"), &token, None).await,
+                   (StatusCode::OK, json!({"unchanged":true,"stamp":stamp})));
+        let import = format!("{path}/executions/{execution}/word/import");
+        let (code, imported) = request_json(app.clone(), "POST", &import, &token, Some(json!({"sha256":docx_sha}))).await;
+        assert_eq!(code, StatusCode::OK, "{imported}");
+        assert_eq!(request_json(app.clone(), "POST", &import, &token, Some(json!({"sha256":docx_sha}))).await,
+                   (StatusCode::OK, imported.clone()));
+        let (code, saved) = request_json(app.clone(), "GET", &format!("{workbench}?stamp={stamp}"), &token, None).await;
+        assert_eq!(code, StatusCode::OK, "{saved}");
+        assert_eq!(saved["current_docx"]["id"], imported["id"]);
+        assert!(saved.get("generated_docx").is_none());
+        assert!(saved.get("versions").is_none());
+        assert_eq!(saved["latest_word_revision"], 1);
+        assert_eq!(saved["context_word"]["id"], imported["id"]);
+        assert_eq!(request_json(app.clone(), "POST", &import, &token, Some(json!({"sha256":"a".repeat(64)}))).await.0,
+                   StatusCode::CONFLICT);
+        let imported_id: Uuid = imported["id"].as_str().unwrap().parse().unwrap();
+        let manual = Uuid::new_v4();
+        sqlx::query("INSERT INTO tender_draft_versions(id,project_id,execution_id,round_id,revision,source,parent_version_id,
+                   object_ref,content_sha256,byte_length,outline,created_by_user_id)
+                   SELECT $2,project_id,execution_id,round_id,revision+1,'manual',id,
+                          object_ref,content_sha256,byte_length,outline,created_by_user_id FROM tender_draft_versions WHERE id=$1")
+            .bind(imported_id).bind(manual).execute(&pool).await.unwrap();
+        sqlx::query("UPDATE tender_draft_state SET version_id=$2 WHERE project_id=$1")
+            .bind(project).bind(manual).execute(&pool).await.unwrap();
+        let next = format!("new-generation-{}", Uuid::new_v4());
+        sqlx::query("INSERT INTO tender_authoring_executions(execution_id,authoring_input,execution_spec,status,result_ref)
+                     SELECT $2,authoring_input,execution_spec,status,result_ref FROM tender_authoring_executions WHERE execution_id=$1")
+            .bind(&execution).bind(&next).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO tender_authoring_jobs(execution_id,project_id,run_id,payload,status)
+                     VALUES($1,$2,$3,'{}','succeeded')")
+            .bind(&next).bind(project).bind(&run).execute(&pool).await.unwrap();
+        let (code, new_word) = request_json(app.clone(), "POST", &format!("{path}/executions/{next}/word/import"),
+            &token, Some(json!({"sha256":docx_sha}))).await;
+        assert_eq!(code, StatusCode::OK, "{new_word}");
+        let (_, saved) = request_json(app.clone(), "GET", &workbench, &token, None).await;
+        assert_eq!(saved["current_docx"]["id"], json!(manual));
+        assert!(saved.get("versions").is_none());
+        assert_eq!(saved["latest_word_revision"], 3);
+        assert_eq!(saved["word_candidates"][0]["id"], new_word["id"]);
+        assert_eq!(saved["context_word"]["id"], imported["id"]);
+        assert_eq!(saved["artifacts"]["package_word_revision"], 3);
+        let (code, versions) = request_json(app.clone(), "GET", &history, &token, None).await;
+        assert_eq!(code, StatusCode::OK);
+        let ids: Vec<_> = versions.as_array().unwrap().iter().map(|version| version["id"].clone()).collect();
+        assert_eq!(ids, vec![new_word["id"].clone(), json!(manual), imported["id"].clone()]);
+        assert_eq!(versions[0]["download_url"], format!("{path}/docx/versions/{}/download", new_word["id"].as_str().unwrap()));
         for (material, status) in [(material_id,StatusCode::OK),("unknown",StatusCode::NOT_FOUND),("text-only",StatusCode::CONFLICT)] {
             let response=app.clone().oneshot(axum::http::Request::builder()
                 .uri(material_original_url(project,&execution,material))

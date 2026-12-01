@@ -5,7 +5,7 @@ import hashlib
 import json
 
 from docreader.llm.request import ModelContractError
-from docreader.tender.directory_compile import _Source
+from docreader.tender.directory.source_binding import _Source
 
 
 def _rejected(detail):

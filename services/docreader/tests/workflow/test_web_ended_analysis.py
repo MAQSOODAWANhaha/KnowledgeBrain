@@ -6,7 +6,8 @@ import pytest
 
 from docreader.integrations.artifacts import ArtifactStore
 from docreader.integrations.store import Conflict, Store
-from docreader.integrations.web import WebError, handle_command
+from docreader.integrations.web import WebError
+from docreader.integrations.tender_bridge.commands import handle_command
 from docreader.integrations.web_analysis import confirm_analysis, correct_analysis
 from docreader.integrations.web_recovery import retry_analysis
 from docreader.jobs.settings import Settings

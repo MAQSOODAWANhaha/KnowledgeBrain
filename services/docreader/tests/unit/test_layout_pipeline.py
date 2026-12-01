@@ -7,7 +7,8 @@ import pytest
 
 from docreader.integrations.artifacts import ArtifactStore
 from docreader.llm.budget import RequestBudget
-from docreader.tender import authoring_pipeline, toc_layout
+from docreader.tender import toc_layout
+from docreader.tender.authoring import pipeline as authoring_pipeline
 from test_toc_pagination import chapter
 
 

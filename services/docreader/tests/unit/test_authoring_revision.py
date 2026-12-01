@@ -10,7 +10,7 @@ import pytest
 from docreader.integrations.artifacts import ArtifactStore
 from docreader.llm.budget import RequestBudget
 from docreader.llm.request import ModelWorkUnitExhausted
-from docreader.tender.authoring_pipeline import bind_writing_response
+from docreader.tender.authoring.pipeline import bind_writing_response
 from docreader.tender.authoring_revision import _previous_content, revise_units
 
 

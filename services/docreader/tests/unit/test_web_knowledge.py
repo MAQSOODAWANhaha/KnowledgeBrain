@@ -179,7 +179,7 @@ async def test_decoded_internal_responses_are_not_decompressed_twice(tmp_path, m
     assert len(calls) == 1 and len(result["materials"]) == 1 and result["issues"] == []
 
 async def test_model_support_reports_confirmed_job_selection_for_a_noncurrent_version(tmp_path):
-    from docreader.tender.authoring_pipeline import _material_views
+    from docreader.tender.authoring.pipeline import _material_views
 
     async def handler(request):
         command = json.loads(request.content)

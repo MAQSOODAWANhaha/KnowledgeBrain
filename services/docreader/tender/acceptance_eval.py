@@ -22,7 +22,7 @@ from docx.oxml.ns import qn
 
 from docreader.integrations.artifacts import ArtifactStore
 from docreader.tender.authoring_coverage import build_ledger, rule_ref_key
-from docreader.tender.authoring_export import xml_text
+from docreader.tender.authoring.export import xml_text
 from docreader.tender.authoring_templates import load_template_part
 from docreader.tender.evidence.references import EvidenceRepository
 from docreader.tender.word_navigation import bookmark_name, read_docx_outline

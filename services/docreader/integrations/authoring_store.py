@@ -177,9 +177,8 @@ class AuthoringStore:
 
     async def get_execution(self, execution_id, *, missing_ok=False):
         async with self.transaction() as conn:
-            row = await self._execution(
-                conn, execution_id, lock=True, missing_ok=missing_ok
-            )
+            await conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            row = await self._execution(conn, execution_id, missing_ok=missing_ok)
             if row is None:
                 return None
             row["requests"] = [
@@ -192,6 +191,14 @@ class AuthoringStore:
                 ).fetchall()
             ]
             return row
+
+    async def completed_result(self, execution_id):
+        async with self.transaction() as conn:
+            return await (await conn.execute(
+                "SELECT result_ref, updated_at FROM tender_authoring_executions "
+                "WHERE execution_id=%s AND status='succeeded' AND result_ref IS NOT NULL",
+                (execution_id,),
+            )).fetchone()
 
     async def _abandon(self, conn, execution_id, error_type, *, before_epoch=None):
         await conn.execute(

@@ -37,7 +37,7 @@ jobs:
       - name: createdb retry after ready
         run: bash scripts/tests/ci_services_createdb_retry_test.sh
       - name: documentation guard unit tests
-        run: python3 -m unittest scripts/tests/test_ci_check_docs.py
+        run: python3 -m unittest scripts/tests/test_ci_check_docs.py scripts/tests/test_ci_require_tests.py
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
@@ -287,11 +287,81 @@ jobs:
         working-directory: .
         run: bash scripts/ci_services.sh stop
 
-  images:
-    needs: [rust-build, postgres-acceptance, schema-contract, queue-faults, web, python]
+  outline-scripted-e2e:
+    runs-on: *runner
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - run: bash scripts/ci_load_config.sh
+      - uses: astral-sh/setup-uv@v10.2.0
+        with:
+          python-version: ${{ env.CI_DOCREADER_PYTHON_VERSION }}
+          enable-cache: true
+      - name: Install poppler-utils
+        run: |
+          if ! command -v pdftotext >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends poppler-utils
+          fi
+      - name: Start isolated PostgreSQL and Redis
+        run: |
+          set -euo pipefail
+          export CI_POSTGRES_USER="$CI_APP_POSTGRES_USER"
+          export CI_POSTGRES_PASSWORD="$CI_APP_POSTGRES_PASSWORD"
+          export CI_POSTGRES_DB="$CI_APP_POSTGRES_DB"
+          bash scripts/ci_services.sh start both
+          echo "TENDER_TEST_DSN=postgres://${CI_APP_POSTGRES_USER}:${CI_APP_POSTGRES_PASSWORD}@${CI_POSTGRES_HOST}:${CI_POSTGRES_PORT}/${CI_APP_POSTGRES_DB}" >> "$GITHUB_ENV"
+          echo "TENDER_TEST_DATABASE_URL=postgres://${CI_APP_POSTGRES_USER}:${CI_APP_POSTGRES_PASSWORD}@${CI_POSTGRES_HOST}:${CI_POSTGRES_PORT}/${CI_APP_POSTGRES_DB}" >> "$GITHUB_ENV"
+          echo "TENDER_TEST_REDIS_URL=redis://${CI_POSTGRES_HOST}:${CI_REDIS_PORT}/15" >> "$GITHUB_ENV"
+      - name: Scripted outline and export
+        working-directory: services/docreader
+        run: |
+          set -euo pipefail
+          uv sync --frozen
+          uv build --wheel --out-dir "$RUNNER_TEMP/docreader-wheel"
+          python3 ../../scripts/ci_check_docreader_wheel.py "$RUNNER_TEMP/docreader-wheel/"*.whl
+          uv run --frozen pytest tests/acceptance/test_outline_predecessor.py \
+            tests/acceptance/test_document_execution.py::test_actual_pipeline_exports_forms_and_evidence_despite_one_exhausted_task \
+            --junitxml="$RUNNER_TEMP/outline.xml" --basetemp="$RUNNER_TEMP/outline-work"
+          python3 ../../scripts/ci_require_tests.py pytest "$RUNNER_TEMP/outline.xml"
+      - name: Stop isolated services
+        if: always()
+        run: bash scripts/ci_services.sh stop
+
+  web-export-e2e:
+    runs-on: *runner
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - run: bash scripts/ci_load_config.sh
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci --prefix web
+      - name: Browser export and import contracts
+        working-directory: web
+        run: |
+          set -euo pipefail
+          npx playwright install --with-deps chromium
+          npm run build
+          npx playwright test -c playwright.config.ts docx-export.spec.ts tender-flow.spec.ts \
+            --workers=1 --reporter=json --output "$RUNNER_TEMP/web-artifacts" > "$RUNNER_TEMP/web-export.json"
+          python3 ../scripts/ci_require_tests.py playwright "$RUNNER_TEMP/web-export.json"
+
+  image-candidates:
+    needs: [rust-build, postgres-acceptance, schema-contract, queue-faults, web, python, outline-scripted-e2e, web-export-e2e]
     if: github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: *runner
     timeout-minutes: 120
+    outputs:
+      registry: ${{ steps.prefix.outputs.registry }}
+      api: ${{ steps.api.outputs.digest }}
+      worker: ${{ steps.worker.outputs.digest }}
+      retention: ${{ steps.retention.outputs.digest }}
+      migrator: ${{ steps.migrator.outputs.digest }}
+      docreader: ${{ steps.docreader.outputs.digest }}
     permissions:
       contents: read
       packages: write
@@ -302,14 +372,19 @@ jobs:
       - name: Load CI config
         run: bash scripts/ci_load_config.sh
       - name: Image prefix
-        run: echo "IMAGE_PREFIX=${REGISTRY}/$(echo '${{ github.repository }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
+        id: prefix
+        run: |
+          prefix="ghcr.io/${GITHUB_REPOSITORY,,}"
+          echo "IMAGE_PREFIX=$prefix" >> "$GITHUB_ENV"
+          echo "registry=$prefix" >> "$GITHUB_OUTPUT"
       - uses: docker/login-action@v4
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - uses: docker/setup-buildx-action@v4
-      - name: Build and push api
+      - name: Build and push api candidate
+        id: api
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -317,14 +392,15 @@ jobs:
           push: true
           provenance: false
           sbom: false
-          tags: ${{ env.IMAGE_PREFIX }}/api:latest
+          tags: ${{ env.IMAGE_PREFIX }}/api:sha-${{ github.sha }}
           build-args: |
             BIN=${{ env.CI_API_BIN }}
             CARGO_MIRROR=none
             APT_MIRROR=none
           cache-from: type=gha,scope=rust-runtime
           cache-to: type=gha,mode=max,scope=rust-runtime
-      - name: Build and push worker
+      - name: Build and push worker candidate
+        id: worker
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -332,14 +408,15 @@ jobs:
           push: true
           provenance: false
           sbom: false
-          tags: ${{ env.IMAGE_PREFIX }}/worker:latest
+          tags: ${{ env.IMAGE_PREFIX }}/worker:sha-${{ github.sha }}
           build-args: |
             BIN=${{ env.CI_WORKER_BIN }}
             CARGO_MIRROR=none
             APT_MIRROR=none
           cache-from: type=gha,scope=rust-runtime
           cache-to: type=gha,mode=max,scope=rust-runtime
-      - name: Build and push migrator
+      - name: Build and push retention candidate
+        id: retention
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -347,14 +424,31 @@ jobs:
           push: true
           provenance: false
           sbom: false
-          tags: ${{ env.IMAGE_PREFIX }}/migrator:latest
+          tags: ${{ env.IMAGE_PREFIX }}/retention:sha-${{ github.sha }}
+          build-args: |
+            BIN=retention
+            CARGO_MIRROR=none
+            APT_MIRROR=none
+          cache-from: type=gha,scope=rust-runtime
+          cache-to: type=gha,mode=max,scope=rust-runtime
+      - name: Build and push migrator candidate
+        id: migrator
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: deploy/Dockerfile.rust
+          push: true
+          provenance: false
+          sbom: false
+          tags: ${{ env.IMAGE_PREFIX }}/migrator:sha-${{ github.sha }}
           build-args: |
             BIN=${{ env.CI_MIGRATOR_BIN }}
             CARGO_MIRROR=none
             APT_MIRROR=none
           cache-from: type=gha,scope=rust-runtime
           cache-to: type=gha,mode=max,scope=rust-runtime
-      - name: Build and push docreader
+      - name: Build and push docreader candidate
+        id: docreader
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -362,18 +456,97 @@ jobs:
           push: true
           provenance: false
           sbom: false
-          tags: ${{ env.IMAGE_PREFIX }}/docreader:latest
+          tags: ${{ env.IMAGE_PREFIX }}/docreader:sha-${{ github.sha }}
           build-args: |
             APT_MIRROR=none
           cache-from: type=gha,scope=docreader
           cache-to: type=gha,mode=max,scope=docreader
-      - name: Published images
+
+  release-descriptor:
+    needs: image-candidates
+    runs-on: *runner
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: read
+    env:
+      IMAGE_PREFIX: ${{ needs.image-candidates.outputs.registry }}
+      API_DIGEST: ${{ needs.image-candidates.outputs.api }}
+      WORKER_DIGEST: ${{ needs.image-candidates.outputs.worker }}
+      RETENTION_DIGEST: ${{ needs.image-candidates.outputs.retention }}
+      MIGRATOR_DIGEST: ${{ needs.image-candidates.outputs.migrator }}
+      DOCREADER_DIGEST: ${{ needs.image-candidates.outputs.docreader }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: bash scripts/ci_load_config.sh
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ env.RUST_CACHE_SHARED_KEY }}
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/setup-buildx-action@v4
+      - name: Verify and record candidate image digests
         run: |
-          {
-            echo "### GHCR images"
-            echo ""
-            echo "- \`${IMAGE_PREFIX}/api:latest\`"
-            echo "- \`${IMAGE_PREFIX}/worker:latest\`"
-            echo "- \`${IMAGE_PREFIX}/migrator:latest\`"
-            echo "- \`${IMAGE_PREFIX}/docreader:latest\`"
-          } >> "$GITHUB_STEP_SUMMARY"
+          set -euo pipefail
+          for component in api worker retention migrator docreader; do
+            digest_var="${component^^}_DIGEST"
+            digest="${!digest_var}"
+            [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+            docker buildx imagetools inspect "$IMAGE_PREFIX/$component@$digest" >/dev/null
+          done
+          jq -n --arg sha "$GITHUB_SHA" --arg prefix "$IMAGE_PREFIX" \
+            --arg api "$API_DIGEST" --arg worker "$WORKER_DIGEST" --arg retention "$RETENTION_DIGEST" \
+            --arg migrator "$MIGRATOR_DIGEST" --arg docreader "$DOCREADER_DIGEST" \
+            '{schema_version:1,git_sha:$sha,release_revision:$sha,images:{
+              api:($prefix+"/api@"+$api),worker:($prefix+"/worker@"+$worker),
+              retention:($prefix+"/retention@"+$retention),migrator:($prefix+"/migrator@"+$migrator),
+              docreader:($prefix+"/docreader@"+$docreader)}}' > "$RUNNER_TEMP/release-descriptor-v1.json"
+          touch "$RUNNER_TEMP/descriptor-check.env"
+          cargo run --locked -p platform --bin knowledgebrain-release -- --check-only \
+            --descriptor "$RUNNER_TEMP/release-descriptor-v1.json" \
+            --env-file "$RUNNER_TEMP/descriptor-check.env" --project-name "kb-ci-descriptor"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-descriptor-${{ github.sha }}
+          path: ${{ runner.temp }}/release-descriptor-v1.json
+          if-no-files-found: error
+
+  images:
+    needs: release-descriptor
+    runs-on: *runner
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-descriptor-${{ github.sha }}
+          path: ${{ runner.temp }}/verified-release
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/setup-buildx-action@v4
+      - name: Promote verified image digests
+        run: |
+          set -euo pipefail
+          remote_head="$(git ls-remote origin "$GITHUB_REF" | cut -f 1)"
+          if [[ "$remote_head" != "$GITHUB_SHA" ]]; then
+            echo "A newer default-branch head is available. Candidate digests remain available."
+            exit 0
+          fi
+          descriptor="$RUNNER_TEMP/verified-release/release-descriptor-v1.json"
+          jq -e --arg sha "$GITHUB_SHA" '.git_sha == $sha' "$descriptor" >/dev/null
+          for component in api worker retention migrator docreader; do
+            image="$(jq -er --arg name "$component" '.images[$name]' "$descriptor")"
+            docker buildx imagetools create --prefer-index=false --tag "${image%@*}:latest" "$image"
+          done

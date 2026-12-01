@@ -6,7 +6,7 @@ import pytest
 
 from docreader.llm.budget import RequestBudget
 from docreader.llm.request import ModelContractError
-from docreader.tender import authoring_pipeline as pipeline
+from docreader.tender.authoring import pipeline as pipeline
 from docreader.tender import authoring_structure
 from docreader.tender.authoring_excerpts import load_source_excerpt
 from docreader.tender.evidence.references import fragment, selector

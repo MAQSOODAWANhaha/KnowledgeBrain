@@ -23,7 +23,7 @@ from PIL import Image, ImageOps
 
 from docreader.tender.authoring_coverage import build_ledger, pending_outline_issues
 from docreader.tender.authoring_templates import load_template_part, template_part_key
-from docreader.tender.directory_compile import _native_header_count
+from docreader.tender.evidence.table_grid import native_header_count
 from docreader.tender.evidence.references import EvidenceRepository
 from docreader.tender.schema import SOURCE_BODY_CONTRACT
 from docreader.tender.word_navigation import add_bookmark, bookmark_name
@@ -1444,7 +1444,7 @@ class _Assembler:
                     document.paragraphs[-1].paragraph_format.keep_with_next = True
                 count = part.get("header_row_count")
                 if count is None:
-                    count = _native_header_count(unit)
+                    count = native_header_count(unit)
                 if count is None:
                     count = 0
                 locator = unit.get('locator') or {}
@@ -1650,7 +1650,7 @@ class _Assembler:
                             if heights is not None and len(heights) == original['row_count'] else None)
         count = part.get('header_row_count')
         if count is None:
-            count = _native_header_count(loaded['unit']) or 0
+            count = native_header_count(loaded['unit']) or 0
         if plan['context']:
             document.add_paragraph(plan['context'])
         choices = self._response_choices(target, units, chapter_id)

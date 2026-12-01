@@ -1,6 +1,6 @@
 SET LOCAL search_path = public, pg_catalog;
 
--- KnowledgeBrain final V1 fresh baseline: knowledge-base-owned catalog.
+-- Knowledge base schema for a fresh database.
 -- Knowledge catalogs belong to their creator. Service code checks ownership.
 -- Object lifecycle, index publication, outbox and generation transitions are
 -- owned by Rust transactions. The database contains no application functions/triggers.
@@ -56,7 +56,7 @@ CREATE TABLE knowledge_product_versions (
     updated_at timestamptz NOT NULL DEFAULT now(),
     deleted_at timestamptz,
     UNIQUE (id, product_id),
-    CONSTRAINT knowledge_versions_clone_source_fk
+    CONSTRAINT knowledge_product_versions_clone_source_fk
         FOREIGN KEY (cloned_from_version_id, product_id)
         REFERENCES knowledge_product_versions (id, product_id)
         DEFERRABLE INITIALLY DEFERRED
@@ -228,8 +228,8 @@ CREATE TABLE knowledge_chunk_embeddings (
         FOREIGN KEY (chunk_id, product_version_id, document_id)
         REFERENCES knowledge_chunks (id, product_version_id, document_id) ON DELETE CASCADE
 );
-CREATE INDEX knowledge_chunk_embeddings_hnsw ON knowledge_chunk_embeddings USING hnsw (embedding vector_cosine_ops);
-CREATE INDEX knowledge_chunk_embeddings_tsv ON knowledge_chunk_embeddings USING gin (tsv);
+CREATE INDEX knowledge_chunk_embeddings_hnsw_idx ON knowledge_chunk_embeddings USING hnsw (embedding vector_cosine_ops);
+CREATE INDEX knowledge_chunk_embeddings_tsv_idx ON knowledge_chunk_embeddings USING gin (tsv);
 CREATE INDEX knowledge_chunk_embeddings_version_idx ON knowledge_chunk_embeddings (product_version_id);
 
 -- Embedding behavior is an immutable canonical artifact. Credentials are
@@ -258,7 +258,7 @@ CREATE TABLE knowledge_embedding_revisions (
     created_at timestamptz NOT NULL DEFAULT now(),
     updated_at timestamptz NOT NULL DEFAULT now(),
     CHECK (revision_sha256=encode(public.digest(canonical_revision_payload,'sha256'),'hex')),
-    CONSTRAINT knowledge_embedding_revisions_payload_matches_columns CHECK (
+    CONSTRAINT knowledge_embedding_revisions_payload_columns_check CHECK (
         canonical_revision_payload = convert_to(
             '{"schema_version":'||to_json(schema_version)::text||
             ',"provider_protocol_version":'||to_json(provider_protocol_version)::text||
@@ -294,7 +294,7 @@ CREATE TABLE knowledge_rerank_revisions (
     updated_at timestamptz NOT NULL DEFAULT now(),
     UNIQUE(provider_model_revision_sha256,config_revision_sha256),
     CHECK (revision_sha256=encode(public.digest(canonical_revision_payload,'sha256'),'hex')),
-    CONSTRAINT knowledge_rerank_revisions_payload_matches_columns CHECK (
+    CONSTRAINT knowledge_rerank_revisions_payload_columns_check CHECK (
         canonical_revision_payload=convert_to(
             '{"schema_version":'||to_json(schema_version)::text||
             ',"provider_protocol_version":'||to_json(provider_protocol_version)::text||
@@ -507,3 +507,79 @@ CREATE INDEX knowledge_image_artifact_revisions_source_idx ON knowledge_image_ar
 CREATE INDEX knowledge_image_artifact_revisions_object_idx ON knowledge_image_artifact_revisions (object_ref);
 CREATE INDEX knowledge_wiki_folders_version_parent_idx ON knowledge_wiki_folders (product_version_id, parent_folder_id);
 CREATE INDEX knowledge_wiki_pages_folder_idx ON knowledge_wiki_pages (folder_id, product_version_id);
+
+-- Manual chunk revisions, version-scoped FAQ entries and incremental source sync.
+
+CREATE TABLE knowledge_chunk_revisions (
+    id uuid PRIMARY KEY,
+    chunk_id uuid NOT NULL,
+    product_version_id uuid NOT NULL,
+    document_id uuid NOT NULL,
+    revision_no integer NOT NULL CHECK (revision_no > 0),
+    original_content text NOT NULL,
+    previous_content text NOT NULL,
+    revised_content text NOT NULL,
+    reason text NOT NULL DEFAULT '',
+    editor_user_id uuid NOT NULL REFERENCES platform_users (id),
+    index_refresh_status text NOT NULL DEFAULT 'refreshed'
+        CHECK (index_refresh_status IN ('pending', 'refreshed', 'failed')),
+    refresh_error text,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (chunk_id, revision_no),
+    FOREIGN KEY (chunk_id, product_version_id, document_id)
+        REFERENCES knowledge_chunks (id, product_version_id, document_id)
+        ON DELETE CASCADE
+);
+
+CREATE TABLE knowledge_faq_entries (
+    id uuid PRIMARY KEY,
+    product_version_id uuid NOT NULL REFERENCES knowledge_product_versions (id) ON DELETE CASCADE,
+    document_id uuid NOT NULL,
+    chunk_id uuid NOT NULL,
+    question text NOT NULL,
+    answer text NOT NULL,
+    standard_citations jsonb NOT NULL DEFAULT '[]'::jsonb,
+    enabled boolean NOT NULL DEFAULT true,
+    created_by uuid NOT NULL REFERENCES platform_users (id),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    FOREIGN KEY (document_id, product_version_id)
+        REFERENCES knowledge_documents (id, product_version_id) ON DELETE CASCADE,
+    FOREIGN KEY (chunk_id, product_version_id, document_id)
+        REFERENCES knowledge_chunks (id, product_version_id, document_id) ON DELETE CASCADE
+);
+CREATE INDEX knowledge_faq_entries_version_idx
+    ON knowledge_faq_entries (product_version_id, enabled);
+
+CREATE TABLE knowledge_sync_sources (
+    id uuid PRIMARY KEY,
+    product_version_id uuid NOT NULL REFERENCES knowledge_product_versions (id) ON DELETE CASCADE,
+    source_key text NOT NULL,
+    display_name text NOT NULL,
+    delete_policy text NOT NULL DEFAULT 'disable'
+        CHECK (delete_policy IN ('disable', 'soft_delete', 'retain')),
+    cursor text NOT NULL DEFAULT '',
+    last_synced_at timestamptz,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (product_version_id, source_key)
+);
+
+CREATE TABLE knowledge_sync_items (
+    id uuid PRIMARY KEY,
+    sync_source_id uuid NOT NULL REFERENCES knowledge_sync_sources (id) ON DELETE CASCADE,
+    product_version_id uuid NOT NULL REFERENCES knowledge_product_versions (id) ON DELETE CASCADE,
+    external_id text NOT NULL,
+    content_sha256 text NOT NULL CHECK (content_sha256 ~ '^[0-9a-f]{64}$'),
+    document_id uuid,
+    status text NOT NULL DEFAULT 'active'
+        CHECK (status IN ('active', 'replaced', 'deleted_disabled', 'deleted_soft', 'deleted_retained')),
+    visibility_reason text NOT NULL DEFAULT 'active_source_item',
+    last_cursor text NOT NULL DEFAULT '',
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (sync_source_id, external_id),
+    FOREIGN KEY (document_id, product_version_id)
+        REFERENCES knowledge_documents (id, product_version_id) ON DELETE SET NULL (document_id)
+);
+CREATE INDEX knowledge_sync_items_source_idx
+    ON knowledge_sync_items (sync_source_id, status);

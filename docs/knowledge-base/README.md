@@ -129,6 +129,12 @@ crates/knowledge/src/
   formula.rs                子任务计数
 ```
 
+版本级 FAQ 和外部同步操作共同使用 `maintenance::VersionScope`。API 从认证用户和路由提取用户、产品与版本 ID，维护服务用该范围核对归属后再读写。
+
+外部同步先按请求顺序处理新增与更新，再处理删除。成功的条目逐项持久化，整个批次成功后才推进来源游标。条目提交时锁定来源并复核起始游标、删除策略和已读条目；冲突返回后可读取当前来源并重新同步。失败后重试沿用已提交的条目状态。向量计算在写事务外完成。
+
+FAQ 更新先准备局部索引，再在同一事务写入条目、正文、索引和修订。刷新失败时独立记录失败修订，继续使用原条目和原索引。
+
 ### 禁止项与验证口径
 
 - 禁止新建第二个 knowledge crate、恢复 `persist.rs`、引入 `Store` HashMap / `hydrate_document` / `hydrate_version` / `write_back` 或 Redis 文档缓存。

@@ -24,6 +24,6 @@ async def tender_command(run_id: str, command_id: str, source_version: int):
 
 @dramatiq.actor(broker=broker, queue_name="tender", max_retries=0, time_limit=float("inf"))
 async def tender_authoring(execution_id: str):
-    from docreader.integrations.web import execute_authoring_job
+    from docreader.jobs.authoring import execute_authoring_job
 
     await execute_authoring_job(execution_id, Settings.from_env())

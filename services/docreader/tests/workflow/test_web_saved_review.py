@@ -5,7 +5,9 @@ from uuid import uuid4
 import pytest
 
 from docreader.integrations.store import Conflict
-from docreader.integrations.web import WebError, execute_authoring_job, handle_command
+from docreader.integrations.web import WebError
+from docreader.integrations.tender_bridge.commands import handle_command
+from docreader.jobs.authoring import execute_authoring_job
 from docreader.integrations.web_saved_review import review_status, start_review
 from docreader.jobs.settings import Settings
 from docreader.tests.unit.test_saved_word_review import saved_bytes

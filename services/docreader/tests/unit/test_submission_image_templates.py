@@ -10,8 +10,8 @@ import pytest
 from docreader.integrations.artifacts import ArtifactStore
 from docreader.llm.budget import RequestBudget
 from docreader.tender.authoring import _OutlineContext
-from docreader.tender.authoring_export import export_authoring_document
-from docreader.tender.authoring_pipeline import _organize
+from docreader.tender.authoring.export import export_authoring_document
+from docreader.tender.authoring.pipeline import _organize
 from docreader.tender.authoring_structure import _structure_payload
 from docreader.tender.authoring_templates import load_template_part
 from docreader.tender.evidence.references import SourceIndex

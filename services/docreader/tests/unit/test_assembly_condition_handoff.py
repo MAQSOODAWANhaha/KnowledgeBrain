@@ -5,7 +5,7 @@ import json
 import pytest
 
 from docreader.llm.budget import RequestBudget
-from docreader.tender import authoring_pipeline as pipeline
+from docreader.tender.authoring import pipeline as pipeline
 from test_submission_followup import SUBMISSION_TEXT, fixture_context, local_response
 
 

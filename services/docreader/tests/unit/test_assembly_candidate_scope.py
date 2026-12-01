@@ -10,7 +10,7 @@ from pydantic import ValidationError
 from docreader.integrations.artifacts import ArtifactStore
 from docreader.llm.budget import RequestBudget
 from docreader.llm.request import ModelContractError, ModelWorkUnitExhausted
-from docreader.tender import authoring_pipeline as pipeline
+from docreader.tender.authoring import pipeline as pipeline
 from docreader.tender.authoring import _OutlineContext
 from docreader.tender.authoring_excerpts import load_source_excerpt
 from docreader.tender.evidence.references import SourceIndex, fragment, selector

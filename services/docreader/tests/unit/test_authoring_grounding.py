@@ -9,7 +9,7 @@ import pytest
 from docreader.integrations.artifacts import ArtifactStore
 from docreader.llm.budget import RequestBudget
 from docreader.llm.request import ModelWorkUnitExhausted
-from docreader.tender.authoring_pipeline import bind_writing_response, generate_document, prepare_materials
+from docreader.tender.authoring.pipeline import bind_writing_response, generate_document, prepare_materials
 from docreader.tests.submission_responses import assemble_independent_candidates, provided_template_ids
 
 
@@ -439,7 +439,7 @@ async def test_shared_basis_receives_the_candidates_applicable_project_requireme
 
 
 async def test_split_rereview_replaces_multitask_unsupported_finding_without_deleting_new_content(tmp_path, monkeypatch):
-    import docreader.tender.authoring_pipeline as pipeline
+    import docreader.tender.authoring.pipeline as pipeline
 
     artifacts = ArtifactStore(tmp_path)
     original_batches = pipeline._batches
