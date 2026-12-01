@@ -1103,6 +1103,67 @@ async fn upsert_sync_item(
     })
 }
 
+/// One delete from a sync batch. Blank external ids are ignored (`Ok(None)`).
+/// A missing item is an outcome and is not counted as deleted.
+async fn delete_sync_item(
+    pool: &PgPool,
+    source_id: Uuid,
+    delete_policy: &str,
+    cursor: &str,
+    raw_ext_id: &str,
+) -> Result<Option<SyncItemOutcome>, MaintenanceError> {
+    let ext_id = raw_ext_id.trim();
+    if ext_id.is_empty() {
+        return Ok(None);
+    }
+    let existing = sqlx::query(
+        "SELECT id, document_id FROM knowledge_sync_items
+         WHERE sync_source_id = $1 AND external_id = $2",
+    )
+    .bind(source_id)
+    .bind(ext_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some(ex) = existing else {
+        return Ok(Some(SyncItemOutcome {
+            external_id: ext_id.to_string(),
+            action: "not_found".into(),
+            document_id: None,
+            previous_document_id: None,
+            status: "missing".into(),
+            visibility_reason: "external_id_not_tracked".into(),
+        }));
+    };
+    let item_id: Uuid = ex.try_get("id")?;
+    let doc_id: Option<Uuid> = ex.try_get("document_id")?;
+    let effect = source_delete_effect(delete_policy);
+    let mut tx = pool.begin().await?;
+    if let (Some(did), Some(sql)) = (doc_id, effect.document_sql) {
+        sqlx::query(sql).bind(did).execute(&mut *tx).await?;
+    }
+    sqlx::query(
+        "UPDATE knowledge_sync_items
+         SET status = $2, visibility_reason = $3, last_cursor = $4, updated_at = now()
+         WHERE id = $1",
+    )
+    .bind(item_id)
+    .bind(effect.status)
+    .bind(effect.visibility_reason)
+    .bind(cursor)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    Ok(Some(SyncItemOutcome {
+        external_id: ext_id.to_string(),
+        action: "deleted".into(),
+        document_id: doc_id,
+        previous_document_id: None,
+        status: effect.status.into(),
+        visibility_reason: effect.visibility_reason.into(),
+    }))
+}
+
 pub async fn apply_sync_batch(
     pool: &PgPool,
     scope: VersionScope,
@@ -1157,58 +1218,15 @@ pub async fn apply_sync_batch(
     }
 
     for raw_ext_id in deletes {
-        let ext_id = raw_ext_id.trim();
-        if ext_id.is_empty() {
-            continue;
-        }
-        let existing = sqlx::query(
-            "SELECT id, document_id FROM knowledge_sync_items
-             WHERE sync_source_id = $1 AND external_id = $2",
-        )
-        .bind(source_id)
-        .bind(ext_id)
-        .fetch_optional(pool)
-        .await?;
-        let Some(ex) = existing else {
-            outcomes.push(SyncItemOutcome {
-                external_id: ext_id.to_string(),
-                action: "not_found".into(),
-                document_id: None,
-                previous_document_id: None,
-                status: "missing".into(),
-                visibility_reason: "external_id_not_tracked".into(),
-            });
+        let Some(outcome) =
+            delete_sync_item(pool, source_id, delete_policy.as_str(), cursor, raw_ext_id).await?
+        else {
             continue;
         };
-        let item_id: Uuid = ex.try_get("id")?;
-        let doc_id: Option<Uuid> = ex.try_get("document_id")?;
-        let effect = source_delete_effect(delete_policy.as_str());
-        let mut tx = pool.begin().await?;
-        if let (Some(did), Some(sql)) = (doc_id, effect.document_sql) {
-            sqlx::query(sql).bind(did).execute(&mut *tx).await?;
+        if outcome.action == "deleted" {
+            deleted += 1;
         }
-        sqlx::query(
-            "UPDATE knowledge_sync_items
-             SET status = $2, visibility_reason = $3, last_cursor = $4, updated_at = now()
-             WHERE id = $1",
-        )
-        .bind(item_id)
-        .bind(effect.status)
-        .bind(effect.visibility_reason)
-        .bind(cursor)
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
-
-        deleted += 1;
-        outcomes.push(SyncItemOutcome {
-            external_id: ext_id.to_string(),
-            action: "deleted".into(),
-            document_id: doc_id,
-            previous_document_id: None,
-            status: effect.status.into(),
-            visibility_reason: effect.visibility_reason.into(),
-        });
+        outcomes.push(outcome);
     }
 
     sqlx::query(
