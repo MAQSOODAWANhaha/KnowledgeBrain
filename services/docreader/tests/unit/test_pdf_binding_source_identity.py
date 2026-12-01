@@ -4,7 +4,7 @@ from copy import deepcopy
 
 import pytest
 
-from docreader.tender.directory_compile import _normalize_layout_symbols
+from docreader.tender.directory.layout import _normalize_layout_symbols
 from test_pdf_anfu_symbols import SOURCE_SHA, proof
 
 

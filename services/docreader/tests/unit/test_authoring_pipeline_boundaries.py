@@ -9,7 +9,7 @@ import pytest
 from docreader.integrations.artifacts import ArtifactStore
 from docreader.llm.budget import RequestBudget
 from docreader.llm.request import ModelContractError
-from docreader.tender.authoring_pipeline import bind_writing_response, generate_document
+from docreader.tender.authoring.pipeline import bind_writing_response, generate_document
 from docreader.tender.evidence.references import SourceIndex
 from docreader.tests.submission_responses import (
     assemble_independent_candidates,
@@ -525,7 +525,7 @@ async def test_source_only_tasks_keep_local_analysis_doubts_and_human_opinions_t
 async def test_unrelated_long_analysis_issues_do_not_repeat_in_other_local_packets(
     tmp_path,
 ):
-    from docreader.tender.authoring_pipeline import _outline_payload, _source_records
+    from docreader.tender.authoring.pipeline import _outline_payload, _source_records
     from test_outline_organization import context as existing_context
 
     _, _, context = await existing_context(
@@ -797,7 +797,7 @@ async def test_multifragment_original_and_retained_rule_references_survive_outli
     tmp_path,
 ):
     from docreader.tender.authoring import _OutlineContext
-    from docreader.tender.authoring_pipeline import (
+    from docreader.tender.authoring.pipeline import (
         _load_task,
         _organize,
         plan_writing_tasks,

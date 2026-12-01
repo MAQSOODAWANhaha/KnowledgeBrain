@@ -12,8 +12,8 @@ import pytest
 from docreader.integrations.artifacts import ArtifactStore
 from docreader.llm.budget import RequestBudget
 from docreader.llm.contracts import output_schema
-from docreader.tender.authoring_export import export_authoring_document
-from docreader.tender.authoring_pipeline import generate_document
+from docreader.tender.authoring.export import export_authoring_document
+from docreader.tender.authoring.pipeline import generate_document
 from docreader.tender.authoring_structure import review_structure
 from test_authoring_pipeline_boundaries import (
     budget, ordinary_response, outline as source_outline, payload, snapshot,

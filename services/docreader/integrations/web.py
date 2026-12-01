@@ -9,8 +9,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-import logging
-from typing import Any
 from uuid import UUID, uuid4
 
 from psycopg.types.json import Jsonb
@@ -19,14 +17,10 @@ from docreader.integrations.artifacts import ArtifactStore
 from docreader.integrations.authoring import read_authoring_input
 from docreader.integrations.authoring_store import AuthoringStore
 from docreader.integrations.store import Cancelled, Conflict, InvalidConfirmation, Store
-from docreader.jobs.settings import Settings
 from docreader.tender.authoring_pending import build_pending_queue, pending_queue_summary
 from docreader.tender.status import (
     AuthoringExecutionStatus, AuthoringGapStatus, AuthoringJobStatus, ProjectStatus, RunStatus, status_row,
 )
-
-logger = logging.getLogger(__name__)
-
 
 _INITIALIZED = set()
 
@@ -190,9 +184,10 @@ class WebBridge:
     async def documents(self, project_id):
         async with self.store.transaction() as conn:
             return await (await conn.execute(
-                "SELECT w.*, d.file_name, d.media_type FROM tender_document_sources w "
-                "JOIN tender_documents d ON d.id = w.document_id AND d.project_id = w.project_id "
-                "WHERE w.project_id = %s ORDER BY w.created_at, w.document_id",
+                "SELECT d.id AS document_id, d.file_name, d.content_sha256, w.original_ref "
+                "FROM tender_documents d LEFT JOIN tender_document_sources w "
+                "ON d.id = w.document_id AND d.project_id = w.project_id "
+                "WHERE d.project_id = %s ORDER BY w.created_at NULLS LAST, d.id",
                 (project_id,),
             )).fetchall()
 
@@ -229,15 +224,25 @@ class WebBridge:
 
     async def manifest(self, project_id):
         from docreader.tender.evidence import register_manifest
+        from docreader.tender.evidence.registration import issue
 
         documents = await self.documents(project_id)
         if not documents:
             raise WebError("TENDER_DOCUMENT_REQUIRED", "请先上传招标文件，再开始分析或编制。", 409)
-        registered = await asyncio.to_thread(register_manifest, {"documents": [
-            {"document_id": str(row["document_id"]), "document_version": row["original_ref"]["sha256"],
-             "file_name": row["file_name"], "original_ref": row["original_ref"]}
-            for row in documents]}, self.artifacts)
-        return registered
+        if not any(row["original_ref"] for row in documents):
+            raise WebError("TENDER_SOURCE_HANDOFF_REQUIRED", "原件尚未就绪，请在项目资料中重试交接。", 409)
+        entries = []
+        for row in documents:
+            document_id = str(row["document_id"])
+            entry = {"document_id": document_id, "document_version": row["content_sha256"],
+                     "file_name": row["file_name"]}
+            if row["original_ref"]:
+                entry["original_ref"] = row["original_ref"]
+            else:
+                entry["issues"] = [issue("tender_source_handoff_incomplete", document_id,
+                                         "原件尚未交接，请在项目资料中重试交接。")]
+            entries.append(entry)
+        return await asyncio.to_thread(register_manifest, {"schema_version": 1, "documents": entries}, self.artifacts)
 
     async def latest_run(self, project_id, *, source_only=False):
         async with self.store.transaction() as conn:
@@ -411,13 +416,9 @@ class WebBridge:
         async with self.store.transaction() as conn:
             head = await (await conn.execute("SELECT * FROM tender_outline_revisions WHERE project_id=%s "
                 "ORDER BY revision DESC LIMIT 1", (project_id,))).fetchone()
-            jobs = [status_row(entry, AuthoringJobStatus) for entry in await (await conn.execute("SELECT * FROM tender_authoring_jobs WHERE project_id=%s "
-                "ORDER BY created_at DESC,execution_id DESC", (project_id,))).fetchall()]
-        views = [await self.authoring_view(job) for job in jobs if _operation(job) == "outline"]
-        completed = next((view for view in views if view["status"] == AuthoringExecutionStatus.SUCCEEDED), None)
+        latest, completed, _ = await self.recent_jobs(project_id, "outline")
         if completed is None:
-            documents = [await self.authoring_view(job) for job in jobs if _operation(job) == "document"]
-            completed = next((view for view in documents if view["status"] == AuthoringExecutionStatus.SUCCEEDED), None)
+            _, completed, _ = await self.recent_jobs(project_id, "document")
         candidate = None
         if completed:
             reference, outline = await self.execution_outline(project_id, completed["execution_id"])
@@ -436,7 +437,7 @@ class WebBridge:
         return {
             "draft": draft,
             "candidate": candidate,
-            "generation": views[0] if views else None,
+            "generation": await self.authoring_view(latest) if latest else None,
             "project_context_sources": context_sources,
         }
 
@@ -543,7 +544,7 @@ class WebBridge:
                 # to a newly organized outline or the latest analysis revision.
                 document = await self.result(payload["project_id"], previous["execution_id"])
                 previous_outline = await asyncio.to_thread(self.artifacts.read_json, document["outline_ref"])
-                from docreader.tender.authoring_pipeline import plan_writing_tasks
+                from docreader.tender.authoring.pipeline import plan_writing_tasks
                 targets = {target["target_id"] for task in plan_writing_tasks(previous_outline)
                            for target in task["targets"] if not target.get("manual_fill", False)}
                 if set(request["review_request"]["target_ids"]) - targets:
@@ -588,7 +589,7 @@ class WebBridge:
                 if execution["status"] == AuthoringExecutionStatus.SUCCEEDED:
                     return {"authoring": await self.authoring_view(job)}
             async with self.store.transaction() as conn:
-                await conn.execute("UPDATE tender_authoring_jobs SET status='cancelled',updated_at=clock_timestamp() "
+                await conn.execute("UPDATE tender_authoring_jobs SET status='cancelled',claim_until=NULL,claim_token=NULL,updated_at=clock_timestamp() "
                                    "WHERE execution_id=%s AND status<>'succeeded'", (job["execution_id"],))
         else:
             key = _request_key(payload)
@@ -602,7 +603,7 @@ class WebBridge:
                     if current["status"] == AuthoringJobStatus.CANCELLED or execution and execution["cancel_requested"]:
                         raise Conflict("cancelled document execution cannot be resumed")
                     if current["status"] != AuthoringJobStatus.SUCCEEDED:
-                        await conn.execute("UPDATE tender_authoring_jobs SET status='pending',claim_until=NULL,error=NULL,"
+                        await conn.execute("UPDATE tender_authoring_jobs SET status='pending',claim_until=NULL,claim_token=NULL,error=NULL,"
                                            "resume_keys=%s,updated_at=clock_timestamp() WHERE execution_id=%s",
                                            (Jsonb([*current["resume_keys"], key]), job["execution_id"]))
         return {"authoring": await self.authoring_view(await self.job(payload["project_id"], job["execution_id"]))}
@@ -659,40 +660,63 @@ class WebBridge:
         job = await self.job(project_id, execution_id)
         if _operation(job) != "document":
             raise WebError("DOCUMENT_EXECUTION_REQUIRED", "大纲任务不提供 Word 或交付包，请从已保存大纲生成正文。", 409)
-        execution = await self.authoring.get_execution(job["execution_id"], missing_ok=True)
-        if not execution or execution["status"] != AuthoringExecutionStatus.SUCCEEDED or not execution["result_ref"]:
+        execution = await self.authoring.completed_result(job["execution_id"])
+        if execution is None:
             raise WebError("ARTIFACT_NOT_READY", "此任务尚无已保存的完整编制产物。", 409)
         return await asyncio.to_thread(self.artifacts.read_json, execution["result_ref"])
 
-    async def workbench(self, project_id, execution_id=None):
-        run = await self.latest_run(project_id)
+    async def recent_jobs(self, project_id, operation):
         async with self.store.transaction() as conn:
-            jobs = [status_row(entry, AuthoringJobStatus) for entry in await (await conn.execute("SELECT * FROM tender_authoring_jobs WHERE project_id=%s "
-                                            "ORDER BY created_at DESC,execution_id DESC", (project_id,))).fetchall()]
-        views = [await self.authoring_view(job) for job in jobs if _operation(job) == "document"]
-        completed = next((view for view in views if view["status"] == AuthoringExecutionStatus.SUCCEEDED), None)
+            row = await (await conn.execute(
+                "WITH jobs AS (SELECT j.*, e.status AS execution_status, e.result_ref IS NOT NULL AS has_result "
+                "FROM tender_authoring_jobs j LEFT JOIN tender_authoring_executions e USING (execution_id) "
+                "WHERE j.project_id=%s AND COALESCE(j.payload->>'operation','document')=%s) "
+                "SELECT (SELECT to_jsonb(j) FROM jobs j ORDER BY created_at DESC,execution_id DESC LIMIT 1) AS latest, "
+                "(SELECT to_jsonb(j) FROM jobs j WHERE execution_status='succeeded' AND has_result "
+                "ORDER BY created_at DESC,execution_id DESC LIMIT 1) AS completed, "
+                "(SELECT to_jsonb(j) FROM jobs j WHERE status IN ('pending','published') "
+                "AND COALESCE(execution_status,'pending') NOT IN ('cancelled','succeeded') "
+                "ORDER BY created_at DESC,execution_id DESC LIMIT 1) AS active",
+                (project_id, operation),
+            )).fetchone()
+        return row["latest"], row["completed"], row["active"]
+
+    async def workbench(self, project_id, execution_id=None, *, defer_material_text=False):
+        run = await self.latest_run(project_id)
+        latest, completed, active = await self.recent_jobs(project_id, "document")
+        view = await self.authoring_view(latest) if latest else None
         context_id = execution_id or (completed["execution_id"] if completed else None)
         value = {"analysis": await self.analysis_view(run, project_id) if run else None,
-                 "authoring": views[0] if views else None, "executions": views,
+                 "authoring": view, "executions": [view] if view else [],
                  "context_execution_id": context_id,
                  "documents": [{"id": str(row["document_id"]), "document_id": str(row["document_id"]),
                                 "status": "uploaded"}
-                               for row in await self.documents(project_id)],
+                               for row in await self.documents(project_id) if row["original_ref"]],
                  "outline": None, "requirements": None, "units": [], "gaps": [], "pending_queue": [], "materials": [],
                  "coverage": {"state": "unknown", "pending": None, "unreviewed": None, "headline": "覆盖未知"},
                  "artifacts": {"docx_available": False, "package_available": False}}
-        if completed:
-            value["artifacts"] = {"execution_id": completed["execution_id"], "docx_available": True, "package_available": True}
+        completed_id = completed["execution_id"] if completed else None
+        completed_document = await self.result(project_id, completed_id) if completed_id else None
+        if completed_document:
+            word = completed_document.get("docx_ref")
+            value["artifacts"] = {"execution_id": completed_id, "docx_available": bool(word),
+                                  "package_available": bool(completed_document.get("package_ref"))}
+            if word:
+                value["generated_docx"] = {"execution_id": completed_id, "sha256": word["sha256"]}
         if context_id:
-            document = await self.result(project_id, context_id)
+            document = completed_document if context_id == completed_id else await self.result(project_id, context_id)
             basis = self.artifacts.read_json(document["basis_ref"]) if document.get("basis_ref") else {}
-            materials = [{**material, "text": self.artifacts.read_bytes(material["content_ref"]).decode("utf-8")
-                          if material.get("content_ref") else material["text"]}
-                         for material in basis.get("materials", [])]
+            materials = []
+            for material in basis.get("materials", []):
+                if defer_material_text:
+                    value_without_text = {key: value for key, value in material.items() if key not in {"text", "content_ref"}}
+                    materials.append({**value_without_text, "text_available": bool(material.get("content_ref") or material.get("text"))})
+                else:
+                    materials.append({**material, "text": await self.material_text(material)})
             outline_data = self.artifacts.read_json(document["outline_ref"])
-            execution = await self.authoring.get_execution(context_id, missing_ok=True)
+            execution = await self.authoring.completed_result(context_id)
             dispositions = await self.authoring.list_gap_dispositions(context_id)
-            created_at = (execution.get("updated_at") or execution.get("created_at")) if execution else None
+            created_at = execution["updated_at"] if execution else None
             value.update(outline=outline_data,
                          requirements=self.artifacts.read_json(document["requirements_ref"]) if document.get("requirements_ref") else None,
                          units=[self.artifacts.read_json(ref) for ref in document["unit_refs"]], gaps=document["gaps"],
@@ -707,13 +731,18 @@ class WebBridge:
                     stored_coverage = None
             value["coverage"] = coverage_headline(stored_coverage, value["outline"])
         else:
-            active = next((view for view in views if view["status"] in {AuthoringJobStatus.PENDING, AuthoringJobStatus.PUBLISHED, AuthoringExecutionStatus.RUNNING}), None)
             execution = await self.authoring.get_execution(active["execution_id"], missing_ok=True) if active else None
             outlines = [receipt for receipt in execution["receipts"] if receipt["stage"] == "document-outline"
                         and not receipt["scope"]] if execution else []
             if len(outlines) == 1:
                 value["outline"] = await asyncio.to_thread(self.artifacts.read_json, outlines[0]["artifact_ref"])
         return value
+
+    async def material_text(self, material):
+        if material.get("content_ref"):
+            data = await asyncio.to_thread(self.artifacts.read_bytes, material["content_ref"])
+            return data.decode("utf-8")
+        return material.get("text", "")
 
     async def update_pending_item(self, payload):
         execution_id = payload.get("execution_id")
@@ -778,229 +807,3 @@ def _usage(requests):
     return summarize([{**row, "metadata": {**row["metadata"], "logical_request_digest":
         row["metadata"].get("logical_request_digest", row["metadata"].get("request_digest", row["request_id"]))}}
         for row in requests])
-
-
-async def handle_command(payload, blob=b""):
-    if not isinstance(payload, dict):
-        raise WebError("INVALID_COMMAND", "请求必须为对象。")
-    bridge = WebBridge(Settings.from_env())
-    await bridge.setup()
-    action = payload.get("action")
-    try:
-        project_id = await bridge.authorize(payload, write=action in {
-            "document.put", "analysis.start", "analysis.confirm", "analysis.correct", "analysis.retry", "authoring.start", "authoring.resume", "authoring.pending.update", "outline.start", "outline.save", "docx.review.start"})
-    except WebError as error:
-        if error.code != "PROJECT_ENDED":
-            raise
-        from docreader.integrations.web_replay import replay_ended
-        payload = {**payload, "project_id": _uuid(payload["project_id"]),
-                   "owner_user_id": _uuid(payload["owner_user_id"])}
-        if action == "document.put":
-            return await bridge.put_document(payload, blob), b""
-        return await replay_ended(bridge, payload), b""
-    payload = {**payload, "project_id": project_id, "owner_user_id": _uuid(payload["owner_user_id"])}
-    if action == "document.put":
-        return await bridge.put_document(payload, blob), b""
-    if action == "workbench":
-        return await bridge.workbench(project_id, payload.get("execution_id")), b""
-    if action in {"analysis.start", "analysis.status"}:
-        if action == "analysis.start":
-            return await bridge.start_analysis(payload), b""
-        run = await bridge.latest_run(project_id)
-        return {"analysis": await bridge.analysis_view(run, project_id) if run else None}, b""
-    if action in {"analysis.review", "analysis.confirm", "analysis.correct"}:
-        from docreader.integrations.web_analysis import analysis_review, confirm_analysis, correct_analysis
-        operation = {"analysis.review": analysis_review, "analysis.confirm": confirm_analysis,
-                     "analysis.correct": correct_analysis}[action]
-        return await operation(bridge, payload), b""
-    if action in {"analysis.recovery", "analysis.retry"}:
-        from docreader.integrations.web_recovery import analysis_recovery, retry_analysis
-        operation = analysis_recovery if action == "analysis.recovery" else retry_analysis
-        return await operation(bridge, payload), b""
-    if action == "authoring.start":
-        return await bridge.start_authoring(payload), b""
-    if action in {"docx.review.start", "docx.review.status"}:
-        from docreader.integrations.web_saved_review import start_review, review_status
-        if action == "docx.review.start":
-            return await start_review(bridge, payload, blob), b""
-        return await review_status(bridge, payload), b""
-    if action == "outline.start":
-        return await bridge.start_outline(payload), b""
-    if action == "outline.save":
-        return await bridge.save_outline(payload), b""
-    if action == "outline.status":
-        return await bridge.outline_view(project_id), b""
-    if action == "outline.history":
-        from docreader.integrations.web_outline import outline_history
-        return await outline_history(bridge, project_id), b""
-    if action == "outline.detail":
-        from docreader.integrations.web_outline import outline_detail
-        return await outline_detail(bridge, project_id, payload.get("revision_id")), b""
-    if action in {"authoring.resume", "authoring.cancel"}:
-        return await bridge.update_job(payload, cancel=action.endswith("cancel")), b""
-    if action == "authoring.status":
-        if payload.get("execution_id"):
-            job = await bridge.job(project_id, payload["execution_id"])
-        else:
-            async with bridge.store.transaction() as conn:
-                job = status_row(await (await conn.execute("SELECT * FROM tender_authoring_jobs WHERE project_id=%s "
-                                               "AND COALESCE(payload->>'operation','document')='document' "
-                                               "ORDER BY created_at DESC,execution_id DESC LIMIT 1", (project_id,))).fetchone(), AuthoringJobStatus)
-        return {"authoring": await bridge.authoring_view(job) if job else None}, b""
-    if action == "authoring.report":
-        from docreader.tender.authoring_report import read_authoring_report
-
-        await bridge.job(project_id, payload.get("execution_id"))  # project ownership
-        execution = await bridge.authoring.get_execution(payload["execution_id"], missing_ok=True)
-        dispositions = await bridge.authoring.list_gap_dispositions(payload["execution_id"]) if execution else ()
-        return {"report": await read_authoring_report(bridge.artifacts, execution, gap_dispositions=dispositions) if execution else None}, b""
-    if action == "authoring.pending.update":
-        return await bridge.update_pending_item(payload), b""
-    if action == "artifact.get":
-        kind = payload.get("kind")
-        if kind not in {"docx", "package"}:
-            raise WebError("INVALID_ARTIFACT_KIND", "只能读取此任务的 Word 或交付包。")
-        document = await bridge.result(project_id, payload.get("execution_id"))
-        reference = document[f"{kind}_ref"]
-        data = await asyncio.to_thread(bridge.artifacts.read_bytes, reference)
-        return {"media_type": reference["media_type"], "sha256": reference["sha256"], "size": len(data)}, data
-    if action == "material.original":
-        document = await bridge.result(project_id, payload.get("execution_id"))
-        basis = await asyncio.to_thread(bridge.artifacts.read_json, document["basis_ref"]) if document.get("basis_ref") else {}
-        material = next((value for value in basis.get("materials", [])
-                         if value["material_id"] == payload.get("material_id")), None)
-        if material is None:
-            raise WebError("MATERIAL_NOT_FOUND", "此编制成果中的资料不存在。", 404)
-        reference = material.get("original_ref")
-        if reference is None:
-            locator = material.get("locator") or {}
-            if (locator.get("kind") == "search_excerpt" and locator.get("source_sha256")
-                    and locator.get("source_document_id") == locator.get("document_id")):
-                return {"selected_original": {key: locator.get(key) for key in
-                    ("product_id", "version_id", "document_id", "source_sha256")},
-                    "file_name": locator.get("file_name") or material.get("title") or "资料原件"}, b""
-            raise WebError("MATERIAL_ORIGINAL_UNAVAILABLE", "此资料没有可读取的原件。", 409)
-        data = await asyncio.to_thread(bridge.artifacts.read_bytes, reference)
-        name = material.get("locator", {}).get("file_name") or material.get("title") or "资料原件"
-        return {"media_type": reference["media_type"], "sha256": reference["sha256"], "size": len(data), "file_name": name}, data
-    if action in {"docx.outline", "docx_outline"}:
-        from docreader.tender.word_navigation import read_docx_outline
-
-        known = []
-        if payload.get("execution_id"):
-            document = await bridge.result(project_id, payload["execution_id"])
-            known = (await asyncio.to_thread(bridge.artifacts.read_json, document["outline_ref"])).get("chapters", [])
-        return await asyncio.to_thread(read_docx_outline, blob, known_chapters=known), b""
-    raise WebError("UNKNOWN_COMMAND", "不支持的项目操作。")
-
-
-async def dispatch_authoring(store, send, *, redeliver_seconds=60):
-    """Publish durable jobs; an active execution lease prevents duplicate work."""
-    async with store.transaction() as conn:
-        if (await (await conn.execute("SELECT to_regclass('tender_authoring_jobs') AS name")).fetchone())["name"] is None:
-            return 0
-        jobs = await (await conn.execute(
-            "SELECT j.execution_id FROM tender_authoring_jobs j LEFT JOIN tender_authoring_executions e "
-            "ON e.execution_id=j.execution_id WHERE (j.status='pending' OR (j.status='published' "
-            "AND j.claim_until < clock_timestamp())) AND (e.execution_id IS NULL OR "
-            "(e.status NOT IN ('succeeded','cancelled') AND (e.lease_until IS NULL OR e.lease_until < clock_timestamp()))) "
-            "ORDER BY j.created_at FOR UPDATE OF j SKIP LOCKED LIMIT 20",
-        )).fetchall()
-        for job in jobs:
-            await conn.execute("UPDATE tender_authoring_jobs SET status='published', "
-                               "claim_until=clock_timestamp()+%s*interval '1 second' WHERE execution_id=%s",
-                               (redeliver_seconds, job["execution_id"]))
-    published = 0
-    for job in jobs:
-        try:
-            await asyncio.to_thread(send, job["execution_id"])
-            published += 1
-        except Exception as error:
-            async with store.transaction() as conn:
-                await conn.execute("UPDATE tender_authoring_jobs SET status='pending',claim_until=NULL "
-                                   "WHERE execution_id=%s AND status='published'", (job["execution_id"],))
-            logger.warning("Authoring queue unavailable (%s)", type(error).__name__)
-    return published
-
-
-async def execute_authoring_job(execution_id, settings):
-    from docreader.llm.budget import RequestBudget
-    from docreader.llm.config import ModelConfig
-    from docreader.tender.document_execution import execute_document
-
-    bridge = WebBridge(settings)
-    await bridge.setup()
-    async with bridge.store.transaction() as conn:
-        job = status_row(await (await conn.execute("SELECT * FROM tender_authoring_jobs WHERE execution_id=%s",
-                                       (execution_id,))).fetchone(), AuthoringJobStatus)
-    if job is None or job["status"] in {AuthoringJobStatus.SUCCEEDED, AuthoringJobStatus.CANCELLED}:
-        return
-    try:
-        await bridge.authorize({"project_id": str(job["project_id"]), "owner_user_id": job["payload"]["owner_user_id"]}, write=True)
-        config = ModelConfig.from_env()
-        active_config = config.for_outline() if _operation(job) == "outline" else config
-        budget = RequestBudget(context_tokens=active_config.chat.context_tokens, model=active_config.chat.model,
-                               tokenizer="o200k_base", tokenized_outline_assembly=True, tokenized_authoring=True,
-                               reasoning_effort=active_config.chat.reasoning_effort)
-        async def wait_for_cancellation():
-            # Cancellation can arrive before execute_document creates its row.
-            while True:
-                current = await bridge.job(str(job["project_id"]), execution_id)
-                if current["status"] == AuthoringJobStatus.CANCELLED:
-                    execution = await bridge.authoring.get_execution(execution_id, missing_ok=True)
-                    if execution is not None:
-                        await bridge.authoring.cancel(execution_id)
-                    return
-                await asyncio.sleep(0.5)
-
-        job_request: dict[str, Any] = job["payload"]["request"]
-        request: dict[str, Any] = {key: job_request.get(key) for key in ("previous_execution_id", "review_request")}
-        if _operation(job) == "outline":
-            request["outline_only"] = True
-            if 'requirement_chain_contract' in job_request:
-                request['requirement_chain_contract'] = job_request['requirement_chain_contract']
-        elif _operation(job) == 'document':
-            from docreader.integrations.web_layout import build_web_layout
-            request['layout_renderer'] = build_web_layout(execution_id=execution_id)
-        if job["payload"].get("outline_ref") is not None:
-            request["outline_ref"] = job["payload"]["outline_ref"]
-        if job["payload"].get("authoring_input_ref") is not None:
-            request["authoring_input_ref"] = job["payload"]["authoring_input_ref"]
-        if job["payload"].get("knowledge_selections"):
-            from docreader.integrations.web_knowledge import build_web_knowledge
-            request["knowledge"] = build_web_knowledge(execution_id=execution_id,
-                                                       selections=job["payload"]["knowledge_selections"])
-        if _operation(job) == "saved_review":
-            from docreader.tender.saved_word_review import execute_saved_review
-            options = job["payload"]
-            work = asyncio.create_task(execute_saved_review(bridge.store, bridge.artifacts, active_config, budget,
-                execution_id=execution_id, snapshot=options["snapshot"], document_ref=options["document_ref"],
-                saved_ref=options["saved_ref"], **options["request"]))
-        else:
-            work = asyncio.create_task(execute_document(bridge.store, bridge.artifacts, active_config, budget, execution_id=execution_id,
-                **job["payload"]["identity"], **request, materials=job["payload"]["materials"]))
-        cancellation = asyncio.create_task(wait_for_cancellation())
-        try:
-            done, _ = await asyncio.wait({work, cancellation}, return_when=asyncio.FIRST_COMPLETED)
-            if cancellation in done:
-                await cancellation
-                return
-            await work
-        finally:
-            for task in (work, cancellation):
-                task.cancel()
-            await asyncio.gather(work, cancellation, return_exceptions=True)
-    except Exception as error:
-        # A concurrent duplicate owns no lease and must not mark its sibling failed.
-        execution = await bridge.authoring.get_execution(execution_id, missing_ok=True)
-        if execution and execution["status"] == AuthoringExecutionStatus.RUNNING and execution["lease_live"]:
-            return
-        async with bridge.store.transaction() as conn:
-            await conn.execute("UPDATE tender_authoring_jobs SET status='failed',error=%s,claim_until=NULL,"
-                               "updated_at=clock_timestamp() WHERE execution_id=%s AND status<>'cancelled'",
-                               (Jsonb({"type": type(error).__name__}), execution_id))
-        logger.warning("Authoring execution failed (%s)", type(error).__name__)
-        return
-    async with bridge.store.transaction() as conn:
-        await conn.execute("UPDATE tender_authoring_jobs SET status='succeeded',error=NULL,claim_until=NULL,"
-                           "updated_at=clock_timestamp() WHERE execution_id=%s AND status<>'cancelled'", (execution_id,))

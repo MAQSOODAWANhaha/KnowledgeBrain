@@ -5,6 +5,24 @@
 - 单次输入不超过 94208 token（`o200k_base` 校准边界，详见下文）；输出只含判断、问题或填空，不回写宿主已索引原文范围。
 - 硬阻断只阻止把该版本确认成 `analysis-ready`，不拒绝未确认快照的读取、保存、预览或导出。
 
+## 原件交接合同
+
+项目文件列表、工作台和上传回执提供 `source_status`。`pending` 表示已接收、待交接，`failed` 表示交接曾失败且来源仍未就绪，`ready` 表示已登记可冻结来源。已登记来源优先于失败标记。
+
+`POST /api/v3/tender-projects/{project}/documents/{document}/source/retry` 对指定文件重做交接。它使用已登记原件的字节长度和 SHA-256，成功返回与文件列表一致的对象。请求无文件体，跨项目访问拒绝。已就绪时返回既有记录，结束项目中的未就绪原件遵循项目写入限制。再次提交同一个上传请求须沿用 `Idempotency-Key`。
+
+项目有文件且全部尚未完成交接时，生成来源清单返回 HTTP 409 和 `TENDER_SOURCE_HANDOFF_REQUIRED`。
+
+## 生成稿导入与工作台读取
+
+`GET /api/v3/tender-projects/{project}/workbench` 是只读投影。返回的 `stamp` 供同一路径的 `?stamp=` 轮询使用，未变化时返回 `{unchanged: true, stamp}`。生成稿导入候选 `generated_docx` 由 `execution_id` 与 `sha256` 标识。
+
+工作台的 `executions` 提供当前正文执行摘要。执行详细回执按执行 ID 读取。采用资料有原文时提供 `text_url`，按需读取 `{text}`，并按项目和执行校验归属。
+
+Word 总览提供 `current_docx`、`latest_word_revision`、最多三条近期新稿候选 `word_candidates` 和当前上下文的生成稿 `context_word`。交付包标明其对应的 `artifacts.package_word_revision`。交付页通过独立的[版本列表路由](#http-路由请求响应字段与错误码)读取历史摘要，下载和选稿沿用各自版本的 ID 与摘要。
+
+`POST /api/v3/tender-projects/{project}/executions/{execution}/word/import` 接受 `{sha256}`。Rust 校验候选原件，按项目、执行与摘要幂等发布，返回已保存版本。相同执行录入不同摘要返回冲突。
+
 ## 分析业务协议（v2）
 
 工作区 `tender/schema.py`、抽取/核验提示与五节点主线使用 v2（旧回包不自动转换；核验只发 `review`）。分析目标为 `register → freeze → extract → verify → confirm`，确认后到 `analysis-ready`。输入为招标文件、附件、澄清和补遗，不引入企业响应数据、准备待办或实际得分；原文明示的填表、证明、附件与签章要求属于来源事项。
@@ -754,9 +772,11 @@ Rust API（`crates/api/src/tender_editor.rs`、`crates/api/src/tender_render.rs`
 
 #### 公开版本对象
 
-`GET .../docx/current`、`POST .../docx/current`、`GET .../docx/versions/{version}` 及工作台版本列表返回同一版本 JSON 结构：
+`GET .../docx/current`、`POST .../docx/current` 与 `GET .../docx/versions/{version}` 使用完整版本对象。
 
 `id`、`version_id`（同 `id`）、`sha256`、`docx_sha256`（同 `content_sha256`）、`project_id`、`workspace_id`（同 `project_id`）、`round_id`、`execution_id`、`revision`、`source`、`created_at`、`outline`、`byte_length`、`object_ref`、`editor`（`{key, base_version_id, pending_save_id, save_error}`；仅在当前选中版本等于该版本时返回活动 `key`、`pending_save_id` 与 `save_error`）。
+
+版本摘要使用 `id`、`version_id`、`sha256`、`execution_id`、`revision`、`source` 和 `download_url`。
 
 #### HTTP 路由、请求/响应字段与错误码
 
@@ -766,6 +786,7 @@ Rust API（`crates/api/src/tender_editor.rs`、`crates/api/src/tender_render.rs`
 | --- | --- | --- | --- |
 | `GET /api/v3/tender-projects/{project}/docx/current` | — | 当前选中版本对象或 `null` | — |
 | `POST /api/v3/tender-projects/{project}/docx/current` | `{version_id, docx_sha256}` | 项目须为 `open` 且无活动 `session_id`/`pending_save_id`；切换 `tender_draft_state.version_id` 并清空 `editor_error`，返回版本对象 | `409 DOCX_VERSION_CONFLICT` |
+| `GET /api/v3/tender-projects/{project}/docx/versions` | — | 按修订号倒序返回历史版本摘要 | `404` |
 | `GET /api/v3/tender-projects/{project}/docx/versions/{version}` | — | 指定版本对象 | `404` |
 | `GET /api/v3/tender-projects/{project}/docx/versions/{version}/download` | — | DOCX 字节流（`cache-control: private, no-store`、`x-content-type-options: nosniff`），读出后校验 `docx_sha256` 与 `byte_length` | `404`、`503 ONLYOFFICE_UNAVAILABLE` |
 | `GET /api/v3/tender-projects/{project}/docx/versions/{version}/review` | — | 经 `TenderBridge` 返回 `docx.review.status` | `404` |

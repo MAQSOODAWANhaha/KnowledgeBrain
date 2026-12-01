@@ -8,7 +8,7 @@ from typing import Literal
 from pydantic import Field, field_validator
 
 from docreader.integrations.artifacts import ArtifactIntegrityError
-from docreader.tender.directory_compile import DirectoryPoint, DirectoryWindow
+from docreader.tender.directory.contracts import DirectoryPoint, DirectoryWindow
 from docreader.tender.schema import ArtifactRef, Contract, Digest, Identity, NonnegativeInt, Text
 
 
@@ -85,7 +85,7 @@ def _field_label(text):
 
 
 def load_decoration(artifacts, source, frozen, fact, occupied):
-    from docreader.tender.directory_compile import _point, _window
+    from docreader.tender.directory.source_binding import _point, _window
     from docreader.parser.pdf_parser import _PDFIUM_LOCK
     import pypdfium2 as pdfium
 

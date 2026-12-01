@@ -38,11 +38,11 @@ export function createMutationAttempt(): MutationAttempt {
   return { idempotencyKey: randomUuid() };
 }
 
-async function req<T>(
+export async function fetchApi(
   path: string,
   init: RequestInit = {},
   attempt?: MutationAttempt,
-): Promise<T> {
+): Promise<Response> {
   const headers = new Headers(init.headers);
   const t = token();
   if (t) headers.set("Authorization", `Bearer ${t}`);
@@ -63,12 +63,19 @@ async function req<T>(
   ) {
     headers.set("Content-Type", "application/json");
   }
-  let res: Response;
   try {
-    res = await fetch(path, { ...init, headers });
+    return await fetch(path, { ...init, headers });
   } catch (error) {
     throw new NetworkTransportError(error);
   }
+}
+
+async function req<T>(
+  path: string,
+  init: RequestInit = {},
+  attempt?: MutationAttempt,
+): Promise<T> {
+  const res = await fetchApi(path, init, attempt);
   if (res.status === 204) return undefined as T;
   const text = await res.text();
   let data: unknown = null;

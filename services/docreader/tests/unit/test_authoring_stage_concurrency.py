@@ -12,7 +12,7 @@ from docreader.integrations.store import Conflict
 from docreader.llm.budget import RequestBudget
 from docreader.llm.request import ModelBudgetError, ModelWorkUnitExhausted
 from docreader.tender.authoring import _OutlineContext
-import docreader.tender.authoring_pipeline as pipeline
+import docreader.tender.authoring.pipeline as pipeline
 from docreader.tests.submission_responses import assemble_independent_candidates
 
 from test_authoring_source_sections import frozen_source, source_response

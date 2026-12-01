@@ -7,7 +7,7 @@ import pytest
 from docreader.integrations.artifacts import ArtifactStore
 from docreader.llm.budget import RequestBudget
 from docreader.llm.request import ModelWorkUnitExhausted
-from docreader.tender import authoring_pipeline as pipeline
+from docreader.tender.authoring import pipeline as pipeline
 from docreader.tests.submission_responses import assemble_independent_candidates
 
 

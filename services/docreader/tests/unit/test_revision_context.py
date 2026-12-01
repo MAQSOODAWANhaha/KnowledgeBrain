@@ -5,7 +5,7 @@ from copy import deepcopy
 import pytest
 
 from docreader.llm.budget import RequestBudget
-from docreader.tender import authoring_pipeline as pipeline
+from docreader.tender.authoring import pipeline as pipeline
 from docreader.tender.authoring_view import compact_assembly_payload, slim_revision_payload
 
 

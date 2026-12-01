@@ -9,7 +9,7 @@ from docx import Document
 import pytest
 
 from docreader.integrations.artifacts import ArtifactStore
-from docreader.tender import authoring_export
+from docreader.tender.authoring import export as authoring_export
 from docreader.tender.evidence.references import EvidenceRepository, SourceIndex, fragment, selector
 
 

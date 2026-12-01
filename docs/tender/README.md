@@ -15,6 +15,9 @@
 
 动态进展只维护在本节（不抄 run id、Token 或套件次数）；证据统一保存在仓库外 `/opt/workspace/kb-tender-evidence/`。
 
+- [BUG-371](bug-fix.md#bug-371原件交接失败时从冻结清单消失) 的隔离验收覆盖原件交接失败、同一文件恢复、未就绪清单及浏览器刷新。故障注入和首装迁移的回执位于仓库外 `/opt/workspace/kb-tender-evidence/source-handoff-hwsVeWeL/`。
+- 架构收口的隔离回执位于仓库外 `/opt/workspace/kb-tender-evidence/architecture-closure-20261130/`，含编制领取围栏、知识库维护写入、只读工作台和 Word 显式导入。发布描述符的本地检查使用开发样本，默认分支镜像的真实摘要由 CI 生成与校验。
+- Word 历史按需读取和目录模块拆分的隔离回执位于仓库外 `/opt/workspace/kb-tender-evidence/word-history-directory-20261130/`。
 - **真实文件验收**：四份真实成品（Bidding、安服、111、222）的最低验收线仍是 **0 / 4**，离线单测不能代替。
 - **分析主线**：`verify` 只发 `review`（`locate`、`associate`、`joint` 已退役），缺页和漏报原子由宿主记待核；分析、编制与已保存 Word 复核默认并发统一为 `6`。PDFium 合成占位空格过滤与 [BUG-313](bug-fix.md#bug-313表格序号混入事项的数量字段)/[BUG-314](bug-fix.md#bug-314未经允许转包的合同后果错绑到另一解除条件)/[BUG-316](bug-fix.md#bug-316授权清单的技术量值因字形断开而保留错误空白)/[BUG-318](bug-fix.md#bug-318履约交付的应急预案归入投标提交文件)/[BUG-319](bug-fix.md#bug-319小微企业价格扣除事项缺少本条政策依据)/[BUG-320](bug-fix.md#bug-320第三方盖章文件的举例被列为必交材料)/[BUG-342](bug-fix.md#bug-342v2-文本抽取省略系统提示词-schema-导致兼容网关下大量合同违例与丢项) 已合入代码并在安服受影响分包对比实测中显著收敛合同阻断项，全量重跑闭环仍待执行。
 - **安服**：最近一份完整隔离核验是 S1/D8，未确认、未采用。S1/D9 同源纠正草案已在 D8 冻结件上通过 CLI 与 Worker 校验；公开终版已按登记路径重新冻结，未核实补遗记为缺件，尚未核实的补遗保持未决。默认要求链已跑通安服新一轮端到端全流程（分析→大纲→全编制→导出），在 [BUG-341](bug-fix.md#bug-341纯标题去重章节的首个目标丢失-word-书签导致定位和覆盖评测报缺) 与 [BUG-347](bug-fix.md#bug-347acceptance_eval-将响应不足的-coverage_unsupported-误判为编造违规) 修复后，多级大纲空位重导与全编制产出均通过离线 `acceptance_eval` 全部四项机器检查（零缺目标书签、零缺已放置事项、原式表全匹配并保留线宽，`removed_by_review` 与 `unmet_by_review` 单独审计），仍待人工标注负责人确定、企业资料补齐及同版 ONLYOFFICE 实测回执。

@@ -241,7 +241,7 @@ def _proposal_payload(chapter_title: str, instruction: str, keyed_rules: dict[st
 def _fits_half_input(budget, payload: dict[str, Any], fits) -> bool:
     if not fits(payload):
         return False
-    from docreader.tender.authoring_pipeline import _request
+    from docreader.tender.authoring.pipeline import _request
 
     measured = budget.require_request(
         _request(budget, AuthoringTask.PROPOSAL_OUTLINE, payload), AuthoringTask.PROPOSAL_OUTLINE
@@ -402,7 +402,7 @@ async def expand_proposal_outlines(
     if not candidates:
         return outline
 
-    from docreader.tender.authoring_pipeline import _plan
+    from docreader.tender.authoring.pipeline import _plan
 
     await _plan(execute, AuthoringTask.PROPOSAL_OUTLINE, len(candidates), "proposal-outline")
     items_map, _ = _source_context_maps(artifacts, outline.get("authoring_input"))

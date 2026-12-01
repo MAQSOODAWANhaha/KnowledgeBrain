@@ -102,7 +102,7 @@ async def test_configured_replay_cannot_reuse_an_old_body_that_omits_the_option(
 
 @pytest.mark.parametrize('operation', ['source', 'assemble'])
 def test_authoring_requests_carry_the_option_before_budgeting_and_hashing(operation):
-    from docreader.tender.authoring_pipeline import _request
+    from docreader.tender.authoring.pipeline import _request
 
     budget = RequestBudget(model='fixture', prompts={'outline': 'Source.', 'outline_assemble': 'Assemble.'},
                            reasoning_effort='medium')
@@ -152,7 +152,6 @@ async def test_revision_constructs_the_explicit_option_before_replay(tmp_path):
 
 
 async def test_web_job_uses_the_environment_snapshot_option_in_its_actual_budget(monkeypatch):
-    from docreader.integrations import web
     from docreader.tender import document_execution
 
     config = ModelConfig.from_env(environment(KNOWLEDGEBRAIN_CHAT_REASONING_EFFORT='medium'))
@@ -173,14 +172,15 @@ async def test_web_job_uses_the_environment_snapshot_option_in_its_actual_budget
     bridge = SimpleNamespace(setup=AsyncMock(), authorize=AsyncMock(), artifacts=None,
         store=SimpleNamespace(transaction=transaction), job=AsyncMock(return_value={'status': 'running'}),
         authoring=SimpleNamespace(get_execution=AsyncMock(return_value=None)))
-    monkeypatch.setattr(web, 'WebBridge', lambda _: bridge)
+    monkeypatch.setattr('docreader.jobs.authoring.WebBridge', lambda _: bridge)
 
     async def execute(_store, _artifacts, actual_config, budget, **_):
         assert budget.reasoning_effort == actual_config.chat.reasoning_effort == 'medium'
         requests.append(budget.request('extract', {'fixture': True}))
 
     monkeypatch.setattr(document_execution, 'execute_document', execute)
-    await web.execute_authoring_job('fixture-execution', None)
+    from docreader.jobs.authoring import execute_authoring_job
+    await execute_authoring_job('fixture-execution', None)
     assert len(requests) == 1 and requests[0]['reasoning_effort'] == 'medium'
     assert any("status='succeeded'" in statement for statement in statements)
     assert not any("status='failed'" in statement for statement in statements)
@@ -361,7 +361,6 @@ def test_outline_model_tiering_reuses_chat_endpoint_with_optional_model_and_effo
 async def test_web_job_routes_only_outline_operation_to_configured_outline_tier(
     monkeypatch, operation, expected_model, expected_effort,
 ):
-    from docreader.integrations import web
     from docreader.tender import document_execution
 
     config = ModelConfig.from_env(environment(
@@ -385,7 +384,7 @@ async def test_web_job_routes_only_outline_operation_to_configured_outline_tier(
     bridge = SimpleNamespace(setup=AsyncMock(), authorize=AsyncMock(), artifacts=None,
         store=SimpleNamespace(transaction=transaction), job=AsyncMock(return_value={'status': 'running'}),
         authoring=SimpleNamespace(get_execution=AsyncMock(return_value=None)))
-    monkeypatch.setattr(web, 'WebBridge', lambda _: bridge)
+    monkeypatch.setattr('docreader.jobs.authoring.WebBridge', lambda _: bridge)
     if operation == 'document':
         from docreader.integrations import web_layout
         monkeypatch.setattr(web_layout, 'build_web_layout', lambda **_: SimpleNamespace(spec=lambda: {}))
@@ -394,5 +393,6 @@ async def test_web_job_routes_only_outline_operation_to_configured_outline_tier(
         captured.append((actual_config.chat.model, actual_config.chat.reasoning_effort, budget.model, budget.reasoning_effort))
 
     monkeypatch.setattr(document_execution, 'execute_document', execute)
-    await web.execute_authoring_job('fixture-execution', None)
+    from docreader.jobs.authoring import execute_authoring_job
+    await execute_authoring_job('fixture-execution', None)
     assert captured == [(expected_model, expected_effort, expected_model, expected_effort)]

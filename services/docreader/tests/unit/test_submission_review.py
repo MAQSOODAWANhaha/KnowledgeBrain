@@ -105,7 +105,7 @@ def budget():
 
 
 def submission_context(monkeypatch):
-    from docreader.tender import authoring_pipeline
+    from docreader.tender.authoring import pipeline as authoring_pipeline
 
     def load(_context, refs, submission_refs=()):
         assert refs == []
@@ -219,7 +219,7 @@ async def test_structure_uses_direct_submission_sources_without_any_rules(
     tmp_path, monkeypatch
 ):
     from docreader.tender.authoring_structure import review_structure
-    from docreader.tender import authoring_pipeline
+    from docreader.tender.authoring import pipeline as authoring_pipeline
 
     current = outline([target()])
     current["submission_refs"] = [

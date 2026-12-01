@@ -9,7 +9,7 @@ from docreader.llm.budget import RequestBudget
 from docreader.llm.request import ModelContractError
 from docreader.llm.wire import WirePayload
 from docreader.tender import authoring_templates
-from docreader.tender import authoring_pipeline
+from docreader.tender.authoring import pipeline as authoring_pipeline
 from docreader.tender.schema import (
     OutlineAssemblyChapter, OutlineAssemblyTarget, OutlineChapter,
     OutlineChapterResponse, OutlineTargetResponse, ResponseTarget,

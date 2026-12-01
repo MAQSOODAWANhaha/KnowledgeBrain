@@ -1,6 +1,6 @@
 """Explicit body ownership removes only the same target's repeated source coordinates."""
 
-from docreader.tender.directory_compile import compile_directory
+from docreader.tender.directory.compiler import compile_directory
 from test_directory_compile import docs, item, node, plan, window
 
 

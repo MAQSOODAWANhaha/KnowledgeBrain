@@ -13,7 +13,7 @@ from docreader.tender.authoring_coverage import (
     accept_assessments, build_ledger, coverage_headline, coverage_identity, fair_select, plan_queries,
     settle_coverage, task_coverage_refs, unit_fingerprint,
 )
-from docreader.tender.authoring_pipeline import _adopt_reviewed, _note_unassigned_rules
+from docreader.tender.authoring.pipeline import _adopt_reviewed, _note_unassigned_rules
 from docreader.tender.schema import AuthoringContentReviewResponse, AuthoringDocument, EffectiveItemRef
 
 

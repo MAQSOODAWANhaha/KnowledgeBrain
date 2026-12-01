@@ -99,7 +99,7 @@ def test_empty_addition_preserves_existing_behavior():
 
 
 async def test_reviewed_addition_reaches_only_the_changed_writing_task(tmp_path):
-    from docreader.tender import authoring_pipeline as pipeline
+    from docreader.tender.authoring import pipeline as pipeline
     from test_assembly_source_handoff import CONDITION, UNRELATED, organize
 
     artifacts, context, base, _ = await organize(tmp_path)

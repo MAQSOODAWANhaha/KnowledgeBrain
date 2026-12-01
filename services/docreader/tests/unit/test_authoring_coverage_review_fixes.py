@@ -217,7 +217,7 @@ def test_another_subject_or_another_response_row_is_not_an_allowed_selection():
 
 
 def test_excerpt_loader_reads_shared_conditions_before_row_sources(monkeypatch):
-    from docreader.tender import authoring_pipeline as pipeline
+    from docreader.tender.authoring import pipeline as pipeline
     shared, own = {"fixture": "shared"}, {"fixture": "own"}
     position = target("t", [], response_table={"context_source_excerpts": [shared], "rows": [
         {"row_id": "row", "source_excerpts": [own, shared]}]})
@@ -234,7 +234,7 @@ def test_excerpt_loader_reads_shared_conditions_before_row_sources(monkeypatch):
 async def test_actual_pipeline_binds_empty_negative_and_r2_to_the_real_reviewed_rows(tmp_path, same_content):
     from docreader.integrations.artifacts import ArtifactStore
     from docreader.llm.budget import RequestBudget
-    from docreader.tender.authoring_pipeline import generate_document
+    from docreader.tender.authoring.pipeline import generate_document
     from test_authoring_pipeline_boundaries import snapshot
     from test_response_table_pipeline import SOURCES, SUPPORTED, assembly_response, request_payload, source_response
 

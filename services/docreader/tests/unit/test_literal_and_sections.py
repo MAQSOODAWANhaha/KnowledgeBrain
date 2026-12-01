@@ -6,7 +6,7 @@ from docx import Document
 
 from docreader.parser.continuation import mark_layout_decoration
 from docreader.parser.pdf_parser import _sectionize_pages
-from docreader.tender.authoring_export import _prepare_document, xml_text
+from docreader.tender.authoring.export import _prepare_document, xml_text
 from docreader.tender.evidence.native import bind_pdf_literal
 from docreader.tender.evidence.pdf_literal import CONTRACT, present_literal_characters
 
@@ -55,7 +55,7 @@ def test_hyphen_evidence_is_presented_and_the_raw_code_point_stays():
 
 
 def test_directory_body_uses_literal_presentation_without_changing_the_receipt_or_request_lines():
-    from docreader.tender.directory_compile import compile_directory, reading_payload
+    from docreader.tender.directory.compiler import compile_directory, reading_payload
     from test_directory_compile import item, node, plan
 
     def project(characters, layout):
@@ -64,7 +64,7 @@ def test_directory_body_uses_literal_presentation_without_changing_the_receipt_o
         raw = {'original_ref': {'sha256': 'a' * 64}, 'units': [], 'metadata': {'evidence_issues': []},
                'source_contract': {'units': [], 'page_manifest': []}}
         bind_pdf_literal(raw, literal)
-        from docreader.tender import directory_compile as module
+        from docreader.tender.directory import layout as module
         original_layout = module._layout_pages
         module._layout_pages = lambda *_args, **_kwargs: ([layout], None)
         try:
@@ -103,7 +103,7 @@ def test_directory_body_uses_literal_presentation_without_changing_the_receipt_o
 
 
 def test_repeated_literal_lines_keep_a_verified_symbol_on_the_same_line():
-    from docreader.tender.directory_compile import compile_directory
+    from docreader.tender.directory.compiler import compile_directory
     from test_directory_compile import item, node, plan
 
     def glyph(index, text, flags):
@@ -125,7 +125,7 @@ def test_repeated_literal_lines_keep_a_verified_symbol_on_the_same_line():
            'source_contract': {'units': [], 'page_manifest': [], 'glyph_normalizations': evidence}}
     bind_pdf_literal(raw, literal)
     layout = '\uf052 招\ufffe标\n\uf052 招\ufffe标'
-    from docreader.tender import directory_compile as module
+    from docreader.tender.directory import layout as module
     original_layout = module._layout_pages
     module._layout_pages = lambda *_args, **_kwargs: ([layout], None)
     try:
@@ -142,7 +142,7 @@ def test_repeated_literal_lines_keep_a_verified_symbol_on_the_same_line():
 
 def test_frozen_reread_pairs_duplicate_lines_by_source_position(tmp_path):
     from docreader.integrations.artifacts import ArtifactStore
-    from docreader.tender.directory_compile import compile_directory
+    from docreader.tender.directory.compiler import compile_directory
     from test_directory_compile import item, node, plan
 
     def glyph(index, text, flags, y):
@@ -164,7 +164,7 @@ def test_frozen_reread_pairs_duplicate_lines_by_source_position(tmp_path):
     by_top = sorted(loaded['units'], key=lambda unit: -unit['physical_locator']['top'])
     assert list(loaded['literal_units'])[0] == by_top[1]['unit_id']
     layout = '招\ufffe标\n招\ufffe标'
-    from docreader.tender import directory_compile as module
+    from docreader.tender.directory import layout as module
     original_layout = module._layout_pages
     module._layout_pages = lambda *_args, **_kwargs: ([layout], None)
     try:
@@ -205,8 +205,8 @@ def test_literal_binder_keeps_raw_text_and_records_presentation():
 def test_omitted_mark_and_private_symbol_share_the_original_offsets(monkeypatch, tmp_path):
     """Deleting a leading U+FFFE must not move the later private-glyph edit."""
     from docreader.integrations.artifacts import ArtifactStore
-    from docreader.tender.authoring_export import export_authoring_document
-    from docreader.tender.directory_compile import compile_directory, outline_from_compiled
+    from docreader.tender.authoring.export import export_authoring_document
+    from docreader.tender.directory.compiler import compile_directory, outline_from_compiled
     from test_directory_compile import item, node, plan
 
     def project(flags):
@@ -228,7 +228,7 @@ def test_omitted_mark_and_private_symbol_share_the_original_offsets(monkeypatch,
         }]
         # Poppler's word boxes omit U+FFFE. The private glyph still has to land on its own box.
         words = [(0, 10, 10, 22, 'A'), (40, 10, 50, 22, '\uf052')]
-        from docreader.tender import directory_compile as module
+        from docreader.tender.directory import layout as module
         monkeypatch.setattr(module, '_layout_pages', lambda *_args, **_kwargs: (['A\ufffe \uf052'], None))
         monkeypatch.setattr(module, '_layout_word_pages', lambda *_args, **_kwargs: [(words, 100.0)])
         pages, _owners, issues, _unread = module._reading_pages(None, raw)
@@ -255,7 +255,7 @@ def test_omitted_mark_and_private_symbol_share_the_original_offsets(monkeypatch,
 
 
 def test_unproven_mark_keeps_the_following_hyphen_and_stays_pending(monkeypatch):
-    from docreader.tender.directory_compile import compile_directory
+    from docreader.tender.directory.compiler import compile_directory
     from test_directory_compile import item, node, plan
 
     def project(flags, drop_pieces=False):
@@ -273,7 +273,7 @@ def test_unproven_mark_keeps_the_following_hyphen_and_stays_pending(monkeypatch)
         if drop_pieces:
             for mapping in raw['literal_units'].values():
                 mapping.pop('character_pieces', None)
-        from docreader.tender import directory_compile as module
+        from docreader.tender.directory import layout as module
         monkeypatch.setattr(module, '_layout_pages', lambda *_args, **_kwargs: (['A\ufffe-B'], None))
         monkeypatch.setattr(module, '_layout_word_pages', lambda *_args, **_kwargs: [([], 100.0)])
         pages, _owners, issues, _unread = module._reading_pages(None, raw)
@@ -311,7 +311,7 @@ def test_unproven_mark_keeps_the_following_hyphen_and_stays_pending(monkeypatch)
 
 
 def test_long_reread_without_character_pieces_keeps_both_hyphens(monkeypatch):
-    from docreader.tender.directory_compile import compile_directory
+    from docreader.tender.directory.compiler import compile_directory
     from test_directory_compile import item, node, plan
 
     prefix = '甲' * 1049
@@ -328,7 +328,7 @@ def test_long_reread_without_character_pieces_keeps_both_hyphens(monkeypatch):
     mapping = next(iter(raw['literal_units'].values()))
     assert mapping['presentation'] == prefix + 'A--B'
     mapping.pop('character_pieces')
-    from docreader.tender import directory_compile as module
+    from docreader.tender.directory import layout as module
     monkeypatch.setattr(module, '_layout_pages', lambda *_args, **_kwargs: ([raw_line], None))
     monkeypatch.setattr(module, '_layout_word_pages', lambda *_args, **_kwargs: [([], 100.0)])
     pages, _owners, issues, _unread = module._reading_pages(None, raw)
@@ -342,7 +342,7 @@ def test_long_reread_without_character_pieces_keeps_both_hyphens(monkeypatch):
 
 
 def test_indented_short_line_is_not_a_substring_of_the_longer_line(monkeypatch):
-    from docreader.tender.directory_compile import compile_directory
+    from docreader.tender.directory.compiler import compile_directory
     from test_directory_compile import item, node, plan
 
     def line_characters(text, y):
@@ -365,7 +365,7 @@ def test_indented_short_line_is_not_a_substring_of_the_longer_line(monkeypatch):
             for mapping in raw['literal_units'].values():
                 mapping.pop('character_pieces', None)
         layout = '    A\ufffe-B\nXA\ufffe-B'
-        from docreader.tender import directory_compile as module
+        from docreader.tender.directory import layout as module
         monkeypatch.setattr(module, '_layout_pages', lambda *_args, **_kwargs: ([layout], None))
         monkeypatch.setattr(module, '_layout_word_pages',
                             lambda *_args, **_kwargs: [([], 100.0)] if boxes else None)
@@ -379,7 +379,7 @@ def test_indented_short_line_is_not_a_substring_of_the_longer_line(monkeypatch):
 
 
 def test_source_leading_spaces_still_match_a_whole_indented_line(monkeypatch):
-    from docreader.tender.directory_compile import compile_directory
+    from docreader.tender.directory.compiler import compile_directory
     from test_directory_compile import item, node, plan
 
     def line_characters(text, y):
@@ -402,7 +402,7 @@ def test_source_leading_spaces_still_match_a_whole_indented_line(monkeypatch):
             for mapping in raw['literal_units'].values():
                 mapping.pop('character_pieces', None)
         layout = '    A\ufffe-B\nY  A\ufffe-B'
-        from docreader.tender import directory_compile as module
+        from docreader.tender.directory import layout as module
         monkeypatch.setattr(module, '_layout_pages', lambda *_args, **_kwargs: ([layout], None))
         monkeypatch.setattr(module, '_layout_word_pages', lambda *_args, **_kwargs: [([], 100.0)])
         pages, _owners, issues, _unread = module._reading_pages(None, raw)
@@ -415,7 +415,7 @@ def test_source_leading_spaces_still_match_a_whole_indented_line(monkeypatch):
 
 
 def test_a_shorter_marked_line_is_not_treated_as_a_duplicate_of_a_longer_line(monkeypatch):
-    from docreader.tender.directory_compile import compile_directory
+    from docreader.tender.directory.compiler import compile_directory
     from test_directory_compile import item, node, plan
 
     def line_characters(text, y):
@@ -439,7 +439,7 @@ def test_a_shorter_marked_line_is_not_treated_as_a_duplicate_of_a_longer_line(mo
             for mapping in raw['literal_units'].values():
                 mapping.pop('character_pieces', None)
         layout = 'A\ufffe-B\nXA\ufffe-B'
-        from docreader.tender import directory_compile as module
+        from docreader.tender.directory import layout as module
         monkeypatch.setattr(module, '_layout_pages', lambda *_args, **_kwargs: ([layout], None))
         monkeypatch.setattr(module, '_layout_word_pages',
                             lambda *_args, **_kwargs: [([], 100.0)] if boxes else None)

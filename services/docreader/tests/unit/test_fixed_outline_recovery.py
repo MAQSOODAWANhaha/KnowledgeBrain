@@ -5,7 +5,7 @@ from copy import deepcopy
 import pytest
 
 from docreader.integrations.artifacts import ArtifactStore
-from docreader.tender.authoring_pipeline import generate_document
+from docreader.tender.authoring.pipeline import generate_document
 from docreader.tender.evidence.references import EvidenceRepository, fragment
 
 from test_authoring_pipeline import outline as empty_outline

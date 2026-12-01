@@ -49,15 +49,7 @@ async fn migrator_tracks_python_and_word_tables_and_preserves_data() {
         .fetch_all(&pool)
         .await
         .unwrap();
-        assert_eq!(
-            versions,
-            [
-                20261028000001,
-                20261028000002,
-                20261028000003,
-                20261125000001
-            ]
-        );
+        assert_eq!(versions, [20261028000001, 20261028000002, 20261028000003]);
         let tables: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM pg_class WHERE relnamespace='public'::regnamespace AND relkind='r'
              AND relname=ANY(ARRAY['tender_projects','tender_documents','tender_analysis_runs','tender_analysis_source_versions',

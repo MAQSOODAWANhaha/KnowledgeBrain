@@ -4,7 +4,7 @@ from copy import deepcopy
 
 import pytest
 
-from docreader.tender.directory_compile import compile_plans
+from docreader.tender.directory.compiler import compile_plans
 from test_directory_compile import docs, item, node, plan, point, window
 
 

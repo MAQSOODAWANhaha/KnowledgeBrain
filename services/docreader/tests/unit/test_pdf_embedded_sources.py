@@ -8,8 +8,8 @@ from pypdf.generic import NameObject, create_string_object
 
 from docreader.integrations.artifacts import ArtifactStore
 from docreader.tender.authoring_coverage import pending_outline_issues
-from docreader.tender.authoring_export import export_authoring_document
-from docreader.tender.directory_compile import compile_directory, documents_from_frozen, outline_from_compiled
+from docreader.tender.authoring.export import export_authoring_document
+from docreader.tender.directory.compiler import compile_directory, documents_from_frozen, outline_from_compiled
 from docreader.tender.evidence import EvidenceRepository, freeze_sources
 from test_directory_compile import item, node, plan
 from test_pdf_literal_freeze import pdf_bytes
@@ -87,7 +87,7 @@ async def test_pdf_embedded_docx_is_indexed_once_with_all_carriers_and_names(tmp
     assert 'Sign every copy' not in notes
     assert not exports['attachments']
 
-    monkeypatch.setattr('docreader.tender.directory_compile._layout_pages', lambda *_: (None, 'layout unavailable'))
+    monkeypatch.setattr('docreader.tender.directory.layout._layout_pages', lambda *_: (None, 'layout unavailable'))
     fallback, = documents_from_frozen(artifacts, frozen)
     assert 'Main PDF only.' in '\n'.join(fallback['pages'])
     assert not any('Named exhibit' in page or 'unreadable.docx' in page for page in fallback['pages'])

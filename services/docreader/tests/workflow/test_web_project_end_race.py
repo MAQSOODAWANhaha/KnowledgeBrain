@@ -6,7 +6,8 @@ import psycopg
 import pytest
 
 from docreader.integrations.artifacts import ArtifactStore
-from docreader.integrations.web import WebBridge, WebError, handle_command
+from docreader.integrations.web import WebBridge, WebError
+from docreader.integrations.tender_bridge.commands import handle_command
 from docreader.jobs.settings import Settings
 from docreader.tests.workflow.test_web_analysis import (
     analysis_runtime as analysis_runtime, confirmation, correction,

@@ -2,7 +2,7 @@
 
 from copy import deepcopy
 
-from docreader.tender.directory_compile import compile_directory, compile_plans, outline_from_compiled
+from docreader.tender.directory.compiler import compile_directory, compile_plans, outline_from_compiled
 from test_directory_compile import docs, entry, item, node, plan, window
 
 

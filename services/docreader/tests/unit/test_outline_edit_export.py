@@ -12,7 +12,7 @@ from docx.oxml.ns import qn
 import lxml.etree as etree
 
 from docreader.integrations.artifacts import ArtifactStore
-from docreader.tender.authoring_pipeline import generate_document, plan_writing_tasks
+from docreader.tender.authoring.pipeline import generate_document, plan_writing_tasks
 from docreader.tender.outline_edit import apply_outline_edit
 from docreader.tender.schema import AuthoringInput, AuthoringOutline
 from docreader.tender.word_navigation import bookmark_name, read_docx_outline

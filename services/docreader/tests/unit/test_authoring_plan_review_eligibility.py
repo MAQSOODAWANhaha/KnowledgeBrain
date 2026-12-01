@@ -5,7 +5,7 @@ import pytest
 
 from docreader.llm.request import ModelWorkUnitExhausted
 from docreader.tests.unit.test_authoring_plan_checkpoint import Interrupted, setup_pipeline
-from docreader.tender import authoring_pipeline as pipeline
+from docreader.tender.authoring import pipeline as pipeline
 
 
 @pytest.mark.parametrize('reason', ['manual', 'no_support', 'write_exhausted'])

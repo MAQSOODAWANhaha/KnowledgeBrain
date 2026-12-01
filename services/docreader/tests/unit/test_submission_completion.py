@@ -7,7 +7,7 @@ from pydantic import ValidationError
 
 from docreader.llm.budget import RequestBudget
 from docreader.llm.request import ModelContractError
-from docreader.tender import authoring_pipeline as pipeline
+from docreader.tender.authoring import pipeline as pipeline
 from docreader.tender.schema import OutlineAssemblyTarget
 from test_submission_followup import fixture_context, local_response
 

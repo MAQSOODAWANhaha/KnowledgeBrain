@@ -5,7 +5,7 @@ import json
 import pytest
 
 from docreader.tender.authoring_coverage import build_ledger, plan_queries
-from docreader.tender.authoring_pipeline import plan_writing_tasks
+from docreader.tender.authoring.pipeline import plan_writing_tasks
 from docreader.tests.unit.test_authoring_coverage import outline_for, queries_of, target, tasks_for
 
 
@@ -148,7 +148,7 @@ def test_default_knowledge_permission_without_actual_exact_source_does_not_inven
 
 
 def test_excerpt_loader_includes_narrative_selections_once_and_preserves_failure(monkeypatch):
-    from docreader.tender import authoring_pipeline as pipeline
+    from docreader.tender.authoring import pipeline as pipeline
 
     own, condition = excerpt("own"), excerpt("condition")
     position = source_position("body", condition, own, condition)

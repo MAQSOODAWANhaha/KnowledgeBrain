@@ -9,7 +9,7 @@ from docx import Document
 from docx.oxml.ns import qn
 
 from docreader.integrations.artifacts import ArtifactStore
-from docreader.tender.authoring_export import export_authoring_document
+from docreader.tender.authoring.export import export_authoring_document
 from docreader.tender.word_navigation import read_docx_outline
 
 _T = TypeVar("_T")

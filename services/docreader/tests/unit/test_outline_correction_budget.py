@@ -10,7 +10,7 @@ from docreader.llm.budget import RequestBudget
 from docreader.llm.recovery import _fragments
 from docreader.llm.request import ModelContractError
 from docreader.tender.authoring import _OutlineContext, validate_outline_references
-from docreader.tender.authoring_pipeline import _organize
+from docreader.tender.authoring.pipeline import _organize
 from docreader.tender.document_execution import load_prompts
 from docreader.tender.schema import OutlineResponse
 from test_authoring_pipeline_boundaries import ordinary_response, payload, snapshot

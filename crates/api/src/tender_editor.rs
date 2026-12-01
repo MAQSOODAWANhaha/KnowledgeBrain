@@ -37,8 +37,16 @@ pub(crate) fn router() -> Router<AppState> {
             get(current).post(select),
         )
         .route(
+            "/api/v3/tender-projects/{project}/docx/versions",
+            get(version_history),
+        )
+        .route(
             "/api/v3/tender-projects/{project}/docx/versions/{version}",
             get(version),
+        )
+        .route(
+            "/api/v3/tender-projects/{project}/executions/{execution}/word/import",
+            post(import_candidate),
         )
         .route(
             "/api/v3/tender-projects/{project}/docx/versions/{version}/download",
@@ -125,7 +133,7 @@ async fn read_version(pool: &PgPool, project: Uuid, version: Uuid) -> Result<Val
         .map_err(pg_error)?
         .ok_or_else(|| not_found("Word version"))
 }
-async fn read_current(pool: &PgPool, project: Uuid) -> Result<Option<Value>, ApiErr> {
+pub(crate) async fn read_current(pool: &PgPool, project: Uuid) -> Result<Option<Value>, ApiErr> {
     sqlx::query_scalar::<_, Value>(version_query!(
         " WHERE v.project_id=$1 AND c.version_id=v.id"
     ))
@@ -134,15 +142,57 @@ async fn read_current(pool: &PgPool, project: Uuid) -> Result<Option<Value>, Api
     .await
     .map_err(pg_error)
 }
-pub(crate) async fn workbench_versions(pool: &PgPool, project: Uuid) -> Result<Value, ApiErr> {
-    let versions: Vec<Value> = sqlx::query_scalar(version_query!(
-        " WHERE v.project_id=$1 ORDER BY v.revision DESC"
+macro_rules! version_summary {
+    ($filter:literal) => {
+        concat!(
+            "SELECT jsonb_build_object('id',id,'version_id',id,'sha256',content_sha256,
+              'revision',revision,'source',source,'execution_id',execution_id,
+              'download_url','/api/v3/tender-projects/'||project_id||'/docx/versions/'||id||'/download')
+             FROM tender_draft_versions WHERE project_id=$1", $filter
+        )
+    };
+}
+
+async fn version_history(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(project): Path<Uuid>,
+) -> Result<Json<Vec<Value>>, ApiErr> {
+    let (pool, _) = require_project(&headers, &state, project).await?;
+    sqlx::query_scalar(version_summary!(" ORDER BY revision DESC"))
+        .bind(project)
+        .fetch_all(&pool)
+        .await
+        .map(Json)
+        .map_err(pg_error)
+}
+
+pub(crate) async fn word_candidates(pool: &PgPool, project: Uuid) -> Result<Vec<Value>, ApiErr> {
+    sqlx::query_scalar(version_summary!(
+        " AND source IN ('generated','recovered') ORDER BY revision DESC LIMIT 3"
     ))
     .bind(project)
     .fetch_all(pool)
     .await
-    .map_err(pg_error)?;
-    Ok(json!({"current_docx":read_current(pool,project).await?,"versions":versions}))
+    .map_err(pg_error)
+}
+
+pub(crate) async fn generated_version(
+    pool: &PgPool,
+    project: Uuid,
+    execution: Option<&str>,
+) -> Result<Option<Value>, ApiErr> {
+    let Some(execution) = execution else {
+        return Ok(None);
+    };
+    sqlx::query_scalar(version_summary!(
+        " AND source='generated' AND execution_id=$2"
+    ))
+    .bind(project)
+    .bind(execution)
+    .fetch_optional(pool)
+    .await
+    .map_err(pg_error)
 }
 
 async fn project_lock(
@@ -217,7 +267,61 @@ async fn publish_blob(
     Ok(())
 }
 
-pub(crate) async fn import_generated(
+#[derive(Deserialize)]
+struct GeneratedCandidate {
+    sha256: String,
+}
+
+async fn import_candidate(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((project, execution)): Path<(Uuid, String)>,
+    Json(candidate): Json<GeneratedCandidate>,
+) -> Result<Json<Value>, ApiErr> {
+    let (pool, owner) = require_project(&headers, &state, project).await?;
+    if candidate.sha256.len() != 64
+        || !candidate
+            .sha256
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(validation("invalid generated Word SHA-256"));
+    }
+    let existing: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM tender_draft_versions WHERE project_id=$1 AND execution_id=$2 AND source='generated'",
+    ).bind(project).bind(&execution).fetch_optional(&pool).await.map_err(pg_error)?;
+    if let Some(existing) = existing {
+        let version = read_version(&pool, project, existing).await?;
+        if version["docx_sha256"] != candidate.sha256 {
+            return Err(conflict(
+                "the generated execution already has a different Word artifact",
+            ));
+        }
+        return Ok(Json(version));
+    }
+    let (receipt, bytes) = bridge(
+        project,
+        owner,
+        "artifact.get",
+        json!({"execution_id":execution,"kind":"docx"}),
+        vec![],
+    )
+    .await?;
+    if receipt["sha256"] != candidate.sha256
+        || platform::sha256_hex(&bytes) != candidate.sha256
+        || receipt["size"].as_u64() != Some(bytes.len() as u64)
+        || bytes.is_empty()
+    {
+        return Err(conflict(
+            "the generated Word artifact differs from the candidate",
+        ));
+    }
+    import_generated(&pool, project, &execution, &bytes, owner)
+        .await
+        .map(Json)
+}
+
+async fn import_generated(
     pool: &PgPool,
     project: Uuid,
     execution: &str,
@@ -247,7 +351,7 @@ pub(crate) async fn import_generated(
     let blob = stage(pool, bytes, owner).await?;
     let result = async {
         let mut tx = pool.begin().await.map_err(pg_error)?;
-        project_lock(&mut tx, project, owner).await?;
+        lock_open_project(&mut tx, project, owner).await?;
         let duplicate: Option<Uuid> = sqlx::query_scalar("SELECT id FROM tender_draft_versions WHERE project_id=$1 AND execution_id=$2 AND source='generated'")
             .bind(project).bind(execution).fetch_optional(&mut *tx).await.map_err(pg_error)?;
         if let Some(duplicate) = duplicate { tx.rollback().await.map_err(pg_error)?; return Ok((duplicate,false)); }
@@ -268,7 +372,13 @@ pub(crate) async fn import_generated(
             if !published {
                 expire(pool, &blob, owner).await;
             }
-            read_version(pool, project, version).await
+            let saved = read_version(pool, project, version).await?;
+            if saved["docx_sha256"] != blob.sha {
+                return Err(conflict(
+                    "the generated execution already has a different Word artifact",
+                ));
+            }
+            Ok(saved)
         }
         Err(error) => {
             expire(pool, &blob, owner).await;

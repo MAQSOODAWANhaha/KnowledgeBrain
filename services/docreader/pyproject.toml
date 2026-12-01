@@ -59,6 +59,8 @@ packages = [
     "docreader.utils",
     "docreader.llm",
     "docreader.tender",
+    "docreader.tender.authoring",
+    "docreader.tender.directory",
     "docreader.tender.evidence",
     "docreader.tender.requirements",
     "docreader.tender.planning",
@@ -67,6 +69,7 @@ packages = [
     "docreader.workflow",
     "docreader.jobs",
     "docreader.integrations",
+    "docreader.integrations.tender_bridge",
 ]
 
 [tool.setuptools.package-data]

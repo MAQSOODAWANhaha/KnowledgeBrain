@@ -28,6 +28,20 @@
 5. **同源纠错零抽取**：CLI `correct` 继承基线冻结来源与抽取分包，发 0 次抽取，允许引用同文档跨包原文范围，保留未改包产物与既有宿主问题，重排并重验受影响 `review`。
 6. **不誊写原则**：模型只回语义事实、短引用 ID 与理由码，不誊写宿主已知或可推导的原文、页码、表格或覆盖名单。
 
+### 原件接收与冻结
+
+Rust 按项目和上传请求键保存原件，Python 校验同一文件身份后登记可冻结来源。清单以项目文件目录为范围，缺少交接记录的文件保留身份并记为阻止分析确认的 `tender_source_handoff_incomplete`。至少有一个已交接来源时，可对可读范围继续分析和编制。交接恢复复用已保存的原件及文件 ID。接口与状态见[原件交接合同](field-dictionary.md#原件交接合同)。
+
+### 编制派发与执行
+
+派发器领取数据库任务并提交领取身份和重投截止时间，随后向 Redis 发送原执行 ID。发布失败只可撤回该次领取，工作进程结束、取消或已被重领的任务不接受旧领取的回写。执行租约和模型回执由执行服务管理，同一任务的重投沿用原执行身份。
+
+## 实现目录
+
+- [API 招标路由](../../crates/api/src/tender_routes.rs) 装配项目、原件、桥接和工作台查询。Word 版本与保存会话由 [Word HTTP 服务](../../crates/api/src/tender_editor.rs) 持有。
+- [Python 招标桥接](../../services/docreader/integrations/tender_bridge/commands.py) 处理认证命令并调用项目适配器。派发与执行入口位于 [jobs](../../services/docreader/jobs/dispatcher.py)。
+- [目录编译](../../services/docreader/tender/directory/compiler.py) 持有目录决策与章节组装。[冻结来源投影](../../services/docreader/tender/directory/sources.py) 组织读取材料，[版面映射](../../services/docreader/tender/directory/layout.py) 还原页、行和表格的位置，[来源绑定](../../services/docreader/tender/directory/source_binding.py) 校验原文坐标并装配原式内容。[编制流水线](../../services/docreader/tender/authoring/pipeline.py) 持有编排及内容采用。
+
 ### 核验怎么发
 
 - `verify` 只发 `review`：宿主对整份来源待核正文及同页/同节范围取并集，以 `32,768` 输入 Token 为软目标按文档顺序分批；每个查漏正文范围仅归属一个主请求，未同包覆盖的关系与显式人工作用域按预算补审。

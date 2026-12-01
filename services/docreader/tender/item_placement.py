@@ -14,7 +14,7 @@ from pydantic import Field, ValidationError
 from docreader.llm.request import ModelBudgetError, ModelContractError, ModelWorkUnitExhausted
 from docreader.tender.authoring_coverage import PENDING_OUTLINE_ISSUE_CODES, knowledge_answer, rule_ref_key
 from docreader.tender.bid_format_outline import _NOT_APPLICABLE, _page_edges
-from docreader.tender.directory_compile import _FORMAT_ITEM, _REVISIONS, _ROLE_LABEL
+from docreader.tender.directory.compiler import _FORMAT_ITEM, _REVISIONS, _ROLE_LABEL
 from docreader.tender.schema import Contract, Text
 from docreader.tender.status import AuthoringTask
 
@@ -330,7 +330,7 @@ def _output_fits(budget, ids, positions):
 
 
 def _placement_input_tokens(budget, payload):
-    from docreader.tender.authoring_pipeline import _request
+    from docreader.tender.authoring.pipeline import _request
 
     measured = budget.require_request(
         _request(budget, AuthoringTask.ITEM_PLACEMENT, payload), AuthoringTask.ITEM_PLACEMENT)
@@ -474,7 +474,7 @@ async def place_items(outline, items, budget, execute, ask, fits, outside_format
         except (ModelWorkUnitExhausted, ModelBudgetError):
             return None
 
-    from docreader.tender.authoring_pipeline import _plan
+    from docreader.tender.authoring.pipeline import _plan
 
     await _plan(execute, AuthoringTask.ITEM_PLACEMENT, len(batches), 'item-placement')
     results = await asyncio.gather(*(one(ids) for ids in batches))

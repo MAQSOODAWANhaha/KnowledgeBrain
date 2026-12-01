@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 from docreader.llm.budget import RequestBudget
 from docreader.tender.authoring_view import compact_assembly_payload
-from docreader.tender import authoring_pipeline as pipeline
+from docreader.tender.authoring import pipeline as pipeline
 
 from test_authoring_templates import create_source
 

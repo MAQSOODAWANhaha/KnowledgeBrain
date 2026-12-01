@@ -1,4 +1,5 @@
-import { type MutationAttempt } from "../../api";
+import { ApiError, createMutationAttempt, type MutationAttempt } from "../../api";
+import { digestSha256Hex } from "../../sha256";
 import type { BidProjectView } from "./types";
 import type { DocxCurrent, DocxIdentity, DocxOpened, DocxSaveReceipt, DocxSavedReceipt } from "./docx";
 import type { DocxSessionApi } from "../authoring/docxSession";
@@ -65,7 +66,8 @@ export type OutlineSave = { expected_revision_id: string | null; source_revision
 export type DocumentStart = { outline_revision_id?: string; outline_sha256?: string; knowledge_selections?: Array<{ product_id: string; version_id: string }>; previous_execution_id?: string; review_request?: { target_ids: string[]; reason: string } };
 export type TenderDocument = {
   id: string; file_name: string; media_type: string; byte_length: number;
-  parse_status?: string; content_sha256?: string; download_url?: string;
+  source_status: "pending" | "failed" | "ready";
+  parse_status?: string; sha256?: string; content_sha256?: string; download_url?: string;
 };
 export type SavedWordOutline = { chapters: TenderChapter[]; bookmarks?: string[]; missing_chapter_ids?: string[] };
 export type TenderDraft = {
@@ -82,7 +84,7 @@ export type KnowledgeLocation = {
   quote?: string;
 };
 export type KnowledgeMaterial = {
-  material_id: string; title: string; text?: string; original_url?: string; original_ref?: unknown;
+  material_id: string; title: string; text?: string; text_url?: string; original_url?: string; original_ref?: unknown;
   locator?: Record<string, unknown> & { version_label?: string; version_id?: string; file_name?: string;
     generation?: number; evidence_locations?: KnowledgeLocation[]; source_sha256?: string };
 };
@@ -127,7 +129,10 @@ export type TenderExecution = {
   progress?: TaskProgressView;
   usage?: { sent_requests: number; retry_requests: number; total_tokens: number; unknown_usage_requests: number };
 };
+export type GeneratedDocx = { execution_id: string; sha256: string };
 export type WorkbenchView = {
+  stamp?: string;
+  generated_docx?: GeneratedDocx;
   project: BidProjectView;
   documents: TenderDocument[];
   analysis: null | {
@@ -148,8 +153,10 @@ export type WorkbenchView = {
   coverage?: { state: "unknown" | "draft"; pending: number | null; unreviewed: number | null; headline: string;
     applies_to?: { execution_id: string; version_id: string; docx_sha256: string } };
   requirements?: { rules: Array<{ rule_ref: RuleRef; rule: TenderItem | null; target_ids: string[] }> } | null;
-  versions: TenderDraft[];
-  artifacts?: { execution_id?: string; package_url?: string | null };
+  latest_word_revision: number | null;
+  word_candidates: TenderDraft[];
+  context_word: TenderDraft | null;
+  artifacts?: { execution_id?: string; package_url?: string | null; package_word_revision?: number };
 };
 
 const root = "/api/v3/tender-projects";
@@ -169,10 +176,48 @@ export const tenderApi = {
   async workbench(id: string, signal?: AbortSignal): Promise<WorkbenchView> {
     return (await v2Request<WorkbenchView>(`${projectPath(id)}/workbench`, { signal })).data;
   },
-  async upload(id: string, file: File, attempt: MutationAttempt): Promise<TenderDocument> {
+  async wordHistory(id: string, signal: AbortSignal): Promise<TenderDraft[]> {
+    return (await v2Request<TenderDraft[]>(`${docxPath(id)}/versions`, { signal })).data;
+  },
+  async pollWorkbench(id: string, stamp: string, signal: AbortSignal): Promise<WorkbenchView | null> {
+    const { data } = await v2Request<WorkbenchView | { unchanged: true }>(`${projectPath(id)}/workbench?stamp=${encodeURIComponent(stamp)}`, { signal });
+    return "unchanged" in data ? null : data;
+  },
+  async importGenerated(id: string, candidate: GeneratedDocx): Promise<void> {
+    await v2Request(`${projectPath(id)}/executions/${encodeURIComponent(candidate.execution_id)}/word/import`,
+      { method: "POST", body: JSON.stringify({ sha256: candidate.sha256 }) });
+  },
+  async materialText(url: string): Promise<string> {
+    return (await v2Request<{ text: string }>(url)).data.text;
+  },
+  async documents(id: string, signal?: AbortSignal): Promise<TenderDocument[]> {
+    return (await v2Request<TenderDocument[]>(`${projectPath(id)}/documents`, { signal })).data;
+  },
+  async retryDocumentSource(id: string, document: string): Promise<TenderDocument> {
+    return (await v2Request<TenderDocument>(`${projectPath(id)}/documents/${encodeURIComponent(document)}/source/retry`, { method: "POST" })).data;
+  },
+  async upload(id: string, file: File): Promise<TenderDocument> {
+    const digest = await digestSha256Hex(new Uint8Array(await file.arrayBuffer()));
+    const storageKey = `kb.tender-upload:${JSON.stringify([id, file.name, digest])}`;
+    let idempotencyKey: string;
+    try {
+      idempotencyKey = sessionStorage.getItem(storageKey) ?? createMutationAttempt().idempotencyKey;
+      sessionStorage.setItem(storageKey, idempotencyKey);
+    } catch {
+      throw new Error("无法保存上传请求信息，本次尚未发送。请检查浏览器存储后重试。");
+    }
     const body = new FormData();
     body.append("file", file);
-    return (await v2Request<TenderDocument>(`${projectPath(id)}/documents`, { method: "POST", body }, { attempt })).data;
+    try {
+      const { data } = await v2Request<TenderDocument>(`${projectPath(id)}/documents`, { method: "POST", body }, { attempt: { idempotencyKey } });
+      if (!data?.id) throw new Error("未收到文件登记回执。");
+      sessionStorage.removeItem(storageKey);
+      return data;
+    } catch (error) {
+      if (error instanceof ApiError && error.status >= 400 && error.status < 500
+        && ![401, 403, 404, 408, 429].includes(error.status)) sessionStorage.removeItem(storageKey);
+      throw error;
+    }
   },
   async start(id: string, kind: "analysis" | "authoring", attempt: MutationAttempt, body: DocumentStart | Record<string, never> = {}): Promise<void> {
     await v2Request(`${projectPath(id)}/${kind}`, { method: "POST", body: JSON.stringify(body) }, { attempt });

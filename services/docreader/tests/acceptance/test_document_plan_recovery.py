@@ -8,7 +8,7 @@ import httpx
 import pytest
 
 from docreader.integrations.authoring_store import AuthoringStore
-from docreader.tender import authoring_pipeline as pipeline
+from docreader.tender.authoring import pipeline as pipeline
 from docreader.tender.document_execution import execute_document
 
 from test_analysis import analysis_runtime as analysis_runtime

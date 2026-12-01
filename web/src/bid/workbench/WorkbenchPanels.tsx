@@ -18,10 +18,10 @@ import { TextInput } from "@astryxdesign/core/TextInput";
 import { TreeList, type TreeListItemData } from "@astryxdesign/core/TreeList";
 import { VStack } from "@astryxdesign/core/VStack";
 import { useState } from "react";
-import { executionError, type KnowledgeLocation, type TenderChapter, type TenderEvidence, type TenderIssue, type TenderItem, type WorkbenchView } from "./api/workbench";
-import { authoringHref } from "./authoring/routes";
-import { inProgress } from "./executionStatus";
-import { TaskProgress } from "./TaskProgress";
+import { executionError, tenderApi, type KnowledgeLocation, type TenderChapter, type TenderEvidence, type TenderIssue, type TenderItem, type WorkbenchView } from "../api/workbench";
+import { authoringHref } from "../authoring/routes";
+import { inProgress } from "../executionStatus";
+import { TaskProgress } from "../TaskProgress";
 
 export function flattenChapters(chapters: TenderChapter[]): TenderChapter[] {
   return chapters.flatMap(chapter => [chapter, ...flattenChapters(chapter.children ?? [])]);
@@ -182,7 +182,8 @@ export function ChapterInspector({ chapter, view, draftId, contextMatches = true
                 {location.quote && <Text>{location.quote}</Text>}
               </VStack> : null;
             })}
-            {material.text && <Collapsible trigger="查看资料原文" defaultIsOpen={false}><Text>{material.text}</Text></Collapsible>}
+            {material.text_url ? <MaterialText key={material.text_url} url={material.text_url} /> :
+              material.text && <Collapsible trigger="查看资料原文" defaultIsOpen={false}><Text>{material.text}</Text></Collapsible>}
             {material.original_url && <HStack><Button size="sm" variant="secondary" onClick={() => void onDownload(material.original_url!, material.title)} label={material.original_ref ? "下载证明原件" : "读取同版原件"} /></HStack>}
           </VStack></Card>)}
           {!materials.length && <Text type="supporting">当前尚无可读取的已采用企业资料，不能据此认定资料不存在。</Text>}
@@ -306,4 +307,35 @@ export function ItemDetail({ item, placement }: { item: TenderItem; placement?: 
       <ItemContent item={item} />
     </VStack>
   </VStack></Card>;
+}
+
+function MaterialText({ url }: { url: string }) {
+  const [text, setText] = useState<string | null>(null);
+  const [open, setOpen] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function load() {
+    if (text !== null) {
+      setOpen(current => !current);
+      return;
+    }
+    setLoading(true);
+    setError(null);
+    try {
+      setText(await tenderApi.materialText(url));
+      setOpen(true);
+    } catch (ex) {
+      setError(ex instanceof Error ? ex.message : "资料原文读取失败，请重试。");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  return <VStack gap={2}>
+    <Button size="sm" label={loading ? "正在读取资料原文" : open ? "收起资料原文" : "查看资料原文"}
+      aria-expanded={open} isDisabled={loading} onClick={() => void load()} />
+    {open && <Text>{text}</Text>}
+    {error && <Text role="alert">{error}</Text>}
+  </VStack>;
 }

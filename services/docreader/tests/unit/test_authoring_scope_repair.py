@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from docreader.integrations.artifacts import ArtifactStore
-from docreader.tender import authoring_pipeline as pipeline
+from docreader.tender.authoring import pipeline as pipeline
 
 
 def test_loading_associated_evidence_does_not_route_again_from_its_whole_unit(monkeypatch, tmp_path):

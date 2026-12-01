@@ -11,7 +11,7 @@ from docx.shared import Mm
 import pytest
 
 from docreader.integrations.artifacts import ArtifactStore
-from docreader.tender.authoring_export import export_authoring_document
+from docreader.tender.authoring.export import export_authoring_document
 from docreader.tender.evidence.references import SourceIndex
 
 _T = TypeVar("_T")

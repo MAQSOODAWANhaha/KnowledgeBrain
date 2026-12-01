@@ -4,6 +4,12 @@
 
 ## 核心决定与页面行为
 
+项目资料区展示[原件交接状态](field-dictionary.md#原件交接合同)。待交接或交接失败的原件可在文件详情中重试交接。工作台暂时不可读时，资料区仍可读取项目目录和重试交接。上传结果未知时，在同一浏览器标签页重选同名、同内容的文件会沿用原上传请求键，刷新页面后也可恢复。
+
+工作台读取以项目状态摘要轮询，摘要未变化时复用已加载视图。生成稿就绪后显示「导入生成稿」，按[导入合同](field-dictionary.md#生成稿导入与工作台读取)创建 Word 版本。首次导入建立当前稿，已有当前稿由用户手动切换。
+
+交付页打开时读取已保存稿件历史。出现新的保存版本时刷新列表，读取失败时显示独立的重试入口。当前稿和对应的覆盖统计由工作台摘要提供。
+
 - 正式标书直接在 ONLYOFFICE 中展示和编辑 DOCX，DOCX 是正文唯一正式编辑入口。网页承载文件导航、招标要求、采用依据、待补事项和执行状态。
 - 左右侧栏均可收起；窄屏右栏改为抽屉（跟随编制区不写死视口顶部像素），正文编辑区保留至少 420px，高度不足时工作区纵向滚动。
 - 打开稿件默认阅读，进入编辑操作同一份 DOCX；工具栏明确区分当前查看稿件、已保存版本、编辑中修改及后台生成任务；页面操作使用“生成新稿 / 保存修改 / 下载已保存稿”，不要求额外“同步到 Word”。
@@ -33,11 +39,11 @@
 1. 修改后显示“有未保存修改”；点击保存显示“保存中”，服务端确认会话、父版本、结果版本与文件身份一致后才显示“已保存”；网络中断/回执未知显示“保存结果待确认”并重试同一次请求；明确失败保留现场与修改标记。
 2. 下载使用明确已保存版本（有未保存修改时明确提示不包含），不依赖资料齐备或问题关闭。
 3. 当前交付「整稿加人工编辑」：整稿重新生成另存新稿，不合并旧稿，不覆盖用户已保存版本；编辑后 AI 候选入稿已推迟（见 [PRODUCT.md](../../PRODUCT.md)）；不把编译中间结构当成第二正文主源。
-4. 接入实现：前端 [DocxEditor.tsx](../../web/src/bid/authoring/DocxEditor.tsx) 与 [docxSession.ts](../../web/src/bid/authoring/docxSession.ts) 对接 Rust `/api/v3/tender-projects` 权限、回调与版本保护（`crates/api/src/tender_editor.rs`、`tender_render.rs`，表 `tender_editor_sessions`、`tender_draft_*`，字段级协议见 [字段字典 · Word 编辑器与 PDF 出件协议（v3）](field-dictionary.md#word-编辑器与-pdf-出件协议v3)）；Python [document_execution.py](../../services/docreader/tender/document_execution.py) 与 [authoring_export.py](../../services/docreader/tender/authoring_export.py) 经 `TenderBridge` 提供编制产物。页面查看、切换、保存和下载新增模型调用为 0，轮询刷新不得重复创建付费任务。
+4. 接入实现：前端 [DocxEditor.tsx](../../web/src/bid/authoring/DocxEditor.tsx) 与 [docxSession.ts](../../web/src/bid/authoring/docxSession.ts) 对接 Rust `/api/v3/tender-projects` 权限、回调与版本保护（`crates/api/src/tender_editor.rs`、`tender_render.rs`，表 `tender_editor_sessions`、`tender_draft_*`，字段级协议见 [字段字典 · Word 编辑器与 PDF 出件协议（v3）](field-dictionary.md#word-编辑器与-pdf-出件协议v3)）；Python [document_execution.py](../../services/docreader/tender/document_execution.py) 与 [authoring_export.py](../../services/docreader/tender/authoring/export.py) 经 `TenderBridge` 提供编制产物。页面查看、切换、保存和下载新增模型调用为 0，轮询刷新不得重复创建付费任务。
 
 ## 来源格式进 Word
 
-PDF、DOCX、Excel 冻结为同一批来源对象，格式定义只在来源存一份；Word 还原来源已记录格式，不按原 PDF 逐页排版。模型只接收表格明文 `grid.rows`、非 1×1 `merged_cells`、阅读文本与身份并只回引用和应答；列宽、字体、页边距、页坐标及 `paragraph_breaks` 只留来源，由 `services/docreader/tender/authoring_export.py` 回查：
+PDF、DOCX、Excel 冻结为同一批来源对象，格式定义只在来源存一份；Word 还原来源已记录格式，不按原 PDF 逐页排版。模型只接收表格明文 `grid.rows`、非 1×1 `merged_cells`、阅读文本与身份并只回引用和应答；列宽、字体、页边距、页坐标及 `paragraph_breaks` 只留来源，由 `services/docreader/tender/authoring/export.py` 回查：
 
 | 来源里的格式 | Word |
 | --- | --- |

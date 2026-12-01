@@ -7,7 +7,7 @@ import pytest
 
 from docreader.integrations.artifacts import ArtifactStore
 from docreader.llm.request import ModelBudgetError
-from docreader.tender import authoring_pipeline as pipeline
+from docreader.tender.authoring import pipeline as pipeline
 from docreader.tender.schema import AuthoringInput, AuthoringOutline
 
 from test_authoring_pipeline_boundaries import budget, ordinary_response, payload, snapshot

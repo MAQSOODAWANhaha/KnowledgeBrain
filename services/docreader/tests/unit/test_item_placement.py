@@ -8,7 +8,7 @@ from docreader.llm.budget import RequestBudget
 from docreader.llm.request import ModelContractError, ModelWorkUnitExhausted
 from docreader.tender import item_placement as placement
 from docreader.tender.authoring_coverage import build_ledger
-from docreader.tender.authoring_export import _submission_notes
+from docreader.tender.authoring.export import _submission_notes
 
 
 ARTIFACT = {"sha256": "0" * 64, "relative_path": "00/" + "0" * 64, "size": 1, "media_type": "application/json"}
@@ -210,7 +210,7 @@ def test_batches_stop_at_half_the_input_budget_and_still_send_a_single_item():
         items[f"r{n}"] = row
 
     def fits(payload):
-        from docreader.tender.authoring_pipeline import _fits
+        from docreader.tender.authoring.pipeline import _fits
         return _fits(budget, "item_placement", payload)
 
     batches, unsent = placement.plan_batches(budget, positions, items, fits)
@@ -218,12 +218,12 @@ def test_batches_stop_at_half_the_input_budget_and_still_send_a_single_item():
     limit = budget.effective_input_budget_tokens // 2
     for batch in batches:
         payload = placement.placement_payload(positions, items, batch)
-        from docreader.tender.authoring_pipeline import _request
+        from docreader.tender.authoring.pipeline import _request
         measured = budget.require_request(_request(budget, "item_placement", payload), "item_placement")
         if len(batch) > 1:
             assert measured["input_tokens"] <= limit
     alone = placement.placement_payload(positions, items, ["r1"])
-    from docreader.tender.authoring_pipeline import _request
+    from docreader.tender.authoring.pipeline import _request
     one = budget.require_request(_request(budget, "item_placement", alone), "item_placement")
     assert one["fits"] is True
     assert any(batch[0] == "r1" for batch in batches)
@@ -291,7 +291,7 @@ CHAIN_PAGES = [
 
 async def test_generate_document_runs_the_requirement_chain(tmp_path, monkeypatch):
     from docreader.integrations.artifacts import ArtifactStore
-    from docreader.tender import authoring_pipeline
+    from docreader.tender.authoring import pipeline as authoring_pipeline
     from docreader.tender.schema import AuthoringInput
 
     ledger = [item(1, "submission_requirement", ["无关联关系承诺函"], page=0),
@@ -350,7 +350,7 @@ def test_bug332_an_amendment_restating_a_listed_form_is_kept_beside_it_as_a_conf
 
 async def test_bug332_the_requirement_chain_keeps_an_inline_amendment_form_beside_the_original(tmp_path, monkeypatch):
     from docreader.integrations.artifacts import ArtifactStore
-    from docreader.tender import authoring_pipeline
+    from docreader.tender.authoring import pipeline as authoring_pipeline
     from docreader.tender.schema import AuthoringInput
 
     amended = item(1, "submission_requirement", ["投标书"], page=0)

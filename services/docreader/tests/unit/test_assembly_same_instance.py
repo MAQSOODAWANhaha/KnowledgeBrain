@@ -10,9 +10,9 @@ from pydantic import ValidationError
 import pytest
 
 from docreader.llm.budget import RequestBudget
-from docreader.tender import authoring_pipeline as pipeline
+from docreader.tender.authoring import pipeline as pipeline
 from docreader.tender.authoring import _OutlineContext
-from docreader.tender.authoring_export import export_authoring_document
+from docreader.tender.authoring.export import export_authoring_document
 from docreader.tender.authoring_templates import load_template_part
 from docreader.tender.schema import OutlineAssemblyTarget
 from test_authoring_templates import create_context, create_source

@@ -9,7 +9,7 @@ from docreader.models.document import (
     PageTableLocator, PdfTableCell, StructuredSourceUnit, StructuredSourceUnitKind, TableGrid,
 )
 from docreader.parser import pdf_symbols
-from docreader.tender.directory_compile import _normalize_layout_symbols
+from docreader.tender.directory.layout import _normalize_layout_symbols
 from test_pdf_bullet_symbols import source as section_source
 
 

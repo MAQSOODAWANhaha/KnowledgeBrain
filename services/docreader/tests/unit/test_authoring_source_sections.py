@@ -8,7 +8,7 @@ from docreader.integrations.artifacts import ArtifactStore
 from docreader.llm.budget import RequestBudget
 from docreader.llm.wire import WirePayload
 from docreader.tender.authoring import _OutlineContext
-from docreader.tender.authoring_pipeline import _organize, _outline_payload
+from docreader.tender.authoring.pipeline import _organize, _outline_payload
 from docreader.tender.authoring_templates import prepare_template_parts
 from docreader.tender.evidence.references import SourceIndex
 from docreader.tests.submission_responses import assemble_independent_candidates

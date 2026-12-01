@@ -11,7 +11,7 @@ import pytest
 
 from docreader.models.document import DocumentLocator, PageLocator, StructuredSourceUnit, StructuredSourceUnitKind
 from docreader.parser import pdf_symbols
-from docreader.tender.directory_compile import _normalize_layout_symbols
+from docreader.tender.directory.layout import _normalize_layout_symbols
 
 
 FONT_SHA = 'fa49cf8fbc5f5f9589030eaeae9dd205f750baf282eafe44135486311b2bc268'

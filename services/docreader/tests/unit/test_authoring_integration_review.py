@@ -6,7 +6,7 @@ from docx import Document
 import pytest
 
 from docreader.integrations.artifacts import ArtifactStore
-from docreader.tender import authoring_pipeline as pipeline
+from docreader.tender.authoring import pipeline as pipeline
 from docreader.tender.authoring import _OutlineContext
 from test_authoring_pipeline_boundaries import budget, payload, snapshot
 

@@ -5,7 +5,7 @@ import pytest
 
 from docreader.llm.budget import RequestBudget
 from docreader.tender.authoring_coverage import attach_w2_proposal_answers, build_ledger, plan_queries
-from docreader.tender.authoring_pipeline import bind_writing_response, plan_writing_tasks
+from docreader.tender.authoring.pipeline import bind_writing_response, plan_writing_tasks
 from docreader.tender.item_placement import place_items
 
 
@@ -226,7 +226,7 @@ def test_text_can_be_adopted_without_certifying_an_absent_original():
 @pytest.mark.asyncio
 async def test_saved_outline_writes_readable_fields_when_the_proof_file_is_missing(tmp_path):
     from docreader.integrations.artifacts import ArtifactStore
-    from docreader.tender.authoring_pipeline import generate_document
+    from docreader.tender.authoring.pipeline import generate_document
     from docreader.tests.unit.test_authoring_grounding import budget, document_text, payload, snapshot
 
     store = ArtifactStore(tmp_path)

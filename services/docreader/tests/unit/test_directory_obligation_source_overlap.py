@@ -2,7 +2,8 @@
 
 import pytest
 
-from docreader.tender.directory_compile import _Source, _obligations
+from docreader.tender.directory.compiler import _obligations
+from docreader.tender.directory.source_binding import _Source
 
 
 def source(pages, *documents):

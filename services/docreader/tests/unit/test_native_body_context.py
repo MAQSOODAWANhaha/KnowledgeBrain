@@ -9,7 +9,7 @@ from pydantic import ValidationError
 
 from docreader.integrations.artifacts import ArtifactIntegrityError
 from docreader.tender.authoring_excerpts import source_excerpts_text
-from docreader.tender.authoring_export import export_authoring_document
+from docreader.tender.authoring.export import export_authoring_document
 from docreader.tender.authoring_structure import _structure_payload
 from docreader.tender.evidence.references import fragment, selector
 from docreader.tender.schema import AuthoringOutline, ResponseTarget

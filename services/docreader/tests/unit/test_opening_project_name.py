@@ -8,7 +8,7 @@ from docx import Document
 import pytest
 
 from docreader.integrations.artifacts import ArtifactStore
-from docreader.tender.authoring_export import export_authoring_document
+from docreader.tender.authoring.export import export_authoring_document
 from docreader.tender.evidence.references import SourceIndex, selector
 
 from test_authoring_export import chapter, writing

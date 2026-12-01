@@ -7,7 +7,7 @@ from docx.oxml.ns import qn
 
 from docreader.integrations.artifacts import ArtifactStore
 from docreader.tender.acceptance_eval import evaluate_acceptance
-from docreader.tender.authoring_export import export_authoring_document
+from docreader.tender.authoring.export import export_authoring_document
 from docreader.tender.word_navigation import bookmark_name, read_docx_outline
 
 from test_authoring_layout import native_part

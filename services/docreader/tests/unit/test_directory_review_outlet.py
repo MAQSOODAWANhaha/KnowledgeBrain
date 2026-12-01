@@ -8,8 +8,8 @@ from docx import Document
 
 from docreader.integrations.artifacts import ArtifactStore
 from docreader.tender.authoring_coverage import coverage_headline
-from docreader.tender.authoring_export import export_authoring_document
-from docreader.tender.directory_compile import compile_directory
+from docreader.tender.authoring.export import export_authoring_document
+from docreader.tender.directory.compiler import compile_directory
 
 from test_directory_compile import docs, item, node, plan, window
 

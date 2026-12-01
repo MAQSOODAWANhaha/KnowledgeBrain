@@ -21,7 +21,7 @@ from docreader.llm.client import OpenAIModel
 from docreader.llm.config import completions_url
 from docreader.llm.request import MODEL_RETRY_POLICY, ModelBudgetError, ModelConfigurationError, ModelContractError, ModelWorkUnitExhausted, build_request
 from docreader.tender.authoring import _OutlineContext
-from docreader.tender.authoring_pipeline import _batches, _load_task, _parse, plan_writing_tasks
+from docreader.tender.authoring.pipeline import _batches, _load_task, _parse, plan_writing_tasks
 from docreader.tender.document_execution import _DocumentExecutor, _usage
 from docreader.tender.schema import AuthoringReviewResponse
 from docreader.tender.status import AuthoringExecutionStatus

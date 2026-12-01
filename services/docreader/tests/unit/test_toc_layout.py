@@ -13,7 +13,7 @@ from pypdf.generic import (
 import pytest
 
 from docreader.integrations.artifacts import ArtifactStore
-from docreader.tender.authoring_export import export_authoring_document
+from docreader.tender.authoring.export import export_authoring_document
 from docreader.tender import toc_layout
 from docreader.tender.word_navigation import bookmark_name
 
