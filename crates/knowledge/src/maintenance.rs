@@ -761,7 +761,23 @@ pub struct VersionScope {
     pub version_id: Uuid,
 }
 
-pub async fn update_faq_entry(
+struct FaqUpdate {
+    owner_user_id: Uuid,
+    version_id: Uuid,
+    faq_id: Uuid,
+    document_id: Uuid,
+    chunk_id: Uuid,
+    question: String,
+    answer: String,
+    standard_citations: Vec<String>,
+    enabled: bool,
+    created_by: Uuid,
+    created_at: DateTime<Utc>,
+    refresh_chunk: bool,
+}
+
+/// Load the current FAQ and apply the optional edits. No rows are written here.
+async fn load_faq_update(
     pool: &PgPool,
     scope: VersionScope,
     faq_id: Uuid,
@@ -769,7 +785,7 @@ pub async fn update_faq_entry(
     answer: Option<&str>,
     standard_citations: Option<&[String]>,
     enabled: Option<bool>,
-) -> Result<FaqEntry, MaintenanceError> {
+) -> Result<FaqUpdate, MaintenanceError> {
     let VersionScope {
         owner_user_id,
         product_id,
@@ -788,57 +804,100 @@ pub async fn update_faq_entry(
     .await?
     .ok_or_else(|| MaintenanceError::not_found("FAQ entry not found"))?;
 
-    let doc_id: Uuid = row.try_get("document_id")?;
+    let document_id: Uuid = row.try_get("document_id")?;
     let chunk_id: Uuid = row.try_get("chunk_id")?;
     let old_q: String = row.try_get("question")?;
     let old_a: String = row.try_get("answer")?;
     let old_citations: Vec<String> =
         serde_json::from_value(row.try_get("standard_citations")?).unwrap_or_default();
     let old_enabled: bool = row.try_get("enabled")?;
+    let created_by: Uuid = row.try_get("created_by")?;
+    let created_at: DateTime<Utc> = row.try_get("created_at")?;
 
-    let new_q = question.map(str::trim).unwrap_or(&old_q);
-    let new_a = answer.map(str::trim).unwrap_or(&old_a);
+    let new_q = question.map(str::trim).unwrap_or(old_q.as_str());
+    let new_a = answer.map(str::trim).unwrap_or(old_a.as_str());
     if new_q.is_empty() || new_a.is_empty() {
         return Err(MaintenanceError::validation(
             "FAQ question and answer must be non-empty",
         ));
     }
-    let new_citations = standard_citations
+    let refresh_chunk = new_q != old_q || new_a != old_a;
+    let standard_citations = standard_citations
         .map(|s| s.to_vec())
         .unwrap_or(old_citations);
-    let new_enabled = enabled.unwrap_or(old_enabled);
 
-    if new_q != old_q || new_a != old_a {
-        let new_content = format_faq_content(new_q, new_a);
-        let rev = revise_chunk_content(
-            pool,
-            owner_user_id,
-            doc_id,
-            chunk_id,
-            &new_content,
-            "FAQ update",
-        )
-        .await?;
-        if rev.revision.index_refresh_status != "refreshed" {
-            return Err(MaintenanceError::internal(
-                rev.revision
-                    .refresh_error
-                    .unwrap_or_else(|| "FAQ index refresh failed".into()),
-            ));
-        }
+    Ok(FaqUpdate {
+        owner_user_id,
+        version_id,
+        faq_id,
+        document_id,
+        chunk_id,
+        question: new_q.to_string(),
+        answer: new_a.to_string(),
+        standard_citations,
+        enabled: enabled.unwrap_or(old_enabled),
+        created_by,
+        created_at,
+        refresh_chunk,
+    })
+}
+
+/// Refresh the FAQ chunk when its question or answer changed.
+/// That revision commits on its own. A failed refresh returns here, before the
+/// FAQ row is updated.
+async fn refresh_faq_chunk(pool: &PgPool, update: &FaqUpdate) -> Result<(), MaintenanceError> {
+    if !update.refresh_chunk {
+        return Ok(());
     }
+    let new_content = format_faq_content(&update.question, &update.answer);
+    let rev = revise_chunk_content(
+        pool,
+        update.owner_user_id,
+        update.document_id,
+        update.chunk_id,
+        &new_content,
+        "FAQ update",
+    )
+    .await?;
+    if rev.revision.index_refresh_status != "refreshed" {
+        return Err(MaintenanceError::internal(
+            rev.revision
+                .refresh_error
+                .unwrap_or_else(|| "FAQ index refresh failed".into()),
+        ));
+    }
+    Ok(())
+}
+
+async fn store_faq_update(pool: &PgPool, update: FaqUpdate) -> Result<FaqEntry, MaintenanceError> {
+    let FaqUpdate {
+        version_id,
+        faq_id,
+        document_id,
+        chunk_id,
+        question,
+        answer,
+        standard_citations,
+        enabled,
+        created_by,
+        created_at,
+        ..
+    } = update;
 
     let mut tx = pool.begin().await?;
-    let enable_str = if new_enabled { "enabled" } else { "disabled" };
+    let enable_str = if enabled { "enabled" } else { "disabled" };
     sqlx::query(
         "UPDATE knowledge_documents
          SET enable_status = $2, index_ready = $3, title = $4, updated_at = now()
          WHERE id = $1",
     )
-    .bind(doc_id)
+    .bind(document_id)
     .bind(enable_str)
-    .bind(new_enabled)
-    .bind(format!("FAQ: {}", new_q.chars().take(80).collect::<String>()))
+    .bind(enabled)
+    .bind(format!(
+        "FAQ: {}",
+        question.chars().take(80).collect::<String>()
+    ))
     .execute(&mut *tx)
     .await?;
 
@@ -849,10 +908,10 @@ pub async fn update_faq_entry(
          RETURNING updated_at",
     )
     .bind(faq_id)
-    .bind(new_q)
-    .bind(new_a)
-    .bind(serde_json::json!(&new_citations))
-    .bind(new_enabled)
+    .bind(&question)
+    .bind(&answer)
+    .bind(serde_json::json!(&standard_citations))
+    .bind(enabled)
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -860,16 +919,39 @@ pub async fn update_faq_entry(
     Ok(FaqEntry {
         id: faq_id,
         product_version_id: version_id,
-        document_id: doc_id,
+        document_id,
         chunk_id,
-        question: new_q.to_string(),
-        answer: new_a.to_string(),
-        standard_citations: new_citations,
-        enabled: new_enabled,
-        created_by: row.try_get("created_by")?,
-        created_at: row.try_get("created_at")?,
+        question,
+        answer,
+        standard_citations,
+        enabled,
+        created_by,
+        created_at,
         updated_at,
     })
+}
+
+pub async fn update_faq_entry(
+    pool: &PgPool,
+    scope: VersionScope,
+    faq_id: Uuid,
+    question: Option<&str>,
+    answer: Option<&str>,
+    standard_citations: Option<&[String]>,
+    enabled: Option<bool>,
+) -> Result<FaqEntry, MaintenanceError> {
+    let update = load_faq_update(
+        pool,
+        scope,
+        faq_id,
+        question,
+        answer,
+        standard_citations,
+        enabled,
+    )
+    .await?;
+    refresh_faq_chunk(pool, &update).await?;
+    store_faq_update(pool, update).await
 }
 
 pub async fn delete_faq_entry(
