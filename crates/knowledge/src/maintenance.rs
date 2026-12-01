@@ -906,6 +906,193 @@ pub async fn list_sync_sources(
     Ok(out)
 }
 
+async fn upsert_sync_item(
+    pool: &PgPool,
+    version_id: Uuid,
+    source_id: Uuid,
+    cursor: &str,
+    vector_on: bool,
+    keyword_on: bool,
+    item: &SyncUpsertItem,
+) -> Result<SyncItemOutcome, MaintenanceError> {
+    let ext_id = item.external_id.trim();
+    let title = item.title.trim();
+    let content = item.content.trim();
+    if ext_id.is_empty() || title.is_empty() || content.is_empty() {
+        return Err(MaintenanceError::validation(
+            "sync upsert item requires non-empty external_id, title, and content",
+        ));
+    }
+    let sha = platform::sha256_hex(content.as_bytes());
+    let existing = sqlx::query(
+        "SELECT id, content_sha256, document_id, status
+         FROM knowledge_sync_items
+         WHERE sync_source_id = $1 AND external_id = $2",
+    )
+    .bind(source_id)
+    .bind(ext_id)
+    .fetch_optional(pool)
+    .await?;
+
+    if let Some(ex) = &existing {
+        let ex_sha: String = ex.try_get("content_sha256")?;
+        let ex_status: String = ex.try_get("status")?;
+        let ex_doc: Option<Uuid> = ex.try_get("document_id")?;
+        if ex_sha == sha && ex_status == "active" && ex_doc.is_some() {
+            sqlx::query(
+                "UPDATE knowledge_sync_items SET last_cursor = $2, updated_at = now() WHERE id = $1",
+            )
+            .bind(ex.try_get::<Uuid, _>("id")?)
+            .bind(cursor)
+            .execute(pool)
+            .await?;
+            return Ok(SyncItemOutcome {
+                external_id: ext_id.to_string(),
+                action: "unchanged".into(),
+                document_id: ex_doc,
+                previous_document_id: None,
+                status: "active".into(),
+                visibility_reason: "idempotent_replay_unchanged".into(),
+            });
+        }
+    }
+
+    // A decode failure is not fatal: treat it as "no previous document", same as
+    // a NULL document_id. Do not turn this read into `?`.
+    let prev_doc_id: Option<Uuid> = existing
+        .as_ref()
+        .and_then(|ex| ex.try_get::<Option<Uuid>, _>("document_id").ok().flatten());
+    let doc_id = Uuid::new_v4();
+    let chunk_id = Uuid::new_v4();
+    let object_ref = platform::object_ref(&sha);
+    let file_name = format!("sync-{source_id}-{doc_id}.txt");
+    let chunk = Chunk {
+        id: chunk_id,
+        document_id: doc_id,
+        product_version_id: version_id,
+        chunk_type: "text".into(),
+        content: content.to_string(),
+        context_header: String::new(),
+        start_at: 0,
+        end_at: content.chars().count() as i32,
+        parent_chunk_id: None,
+        generated_questions: vec![],
+        source_locator: None,
+    };
+    let index_text = chunk.index_content(title);
+    let vector = if vector_on {
+        index::embed_index(&index_text).map_err(MaintenanceError::internal)?
+    } else {
+        Vec::new()
+    };
+
+    let mut tx = pool.begin().await?;
+    if let Some(old_doc) = prev_doc_id {
+        sqlx::query(
+            "UPDATE knowledge_documents
+             SET enable_status = 'disabled', index_ready = false, updated_at = now()
+             WHERE id = $1 AND deleted_at IS NULL",
+        )
+        .bind(old_doc)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    sqlx::query(
+        "INSERT INTO knowledge_documents (
+            id, product_version_id, title, parse_status, enable_status, index_ready,
+            file_name, byte_length, content_sha256, object_ref, document_kind
+         ) VALUES ($1,$2,$3,'completed','enabled',true,$4,$5,$6,$7,'passage')",
+    )
+    .bind(doc_id)
+    .bind(version_id)
+    .bind(title)
+    .bind(&file_name)
+    .bind(content.len() as i64)
+    .bind(&sha)
+    .bind(&object_ref)
+    .execute(&mut *tx)
+    .await?;
+
+    platform::register_knowledge_document_object_in_tx(
+        &mut tx,
+        doc_id,
+        "text/plain",
+        &format!("knowledge-document:{doc_id}"),
+    )
+    .await?;
+
+    sqlx::query(
+        "INSERT INTO knowledge_chunks (
+            id, product_version_id, document_id, generation, chunk_type, content,
+            context_header, start_offset, end_offset
+         ) VALUES ($1,$2,$3,1,'text',$4,'',0,$5)",
+    )
+    .bind(chunk_id)
+    .bind(version_id)
+    .bind(doc_id)
+    .bind(content)
+    .bind(chunk.end_at)
+    .execute(&mut *tx)
+    .await?;
+
+    if vector_on || keyword_on {
+        let lit = vector_literal(&vector);
+        sqlx::query(
+            "INSERT INTO knowledge_chunk_embeddings
+                (chunk_id, product_version_id, document_id, embedding, tsv, content)
+             VALUES ($1,$2,$3,CAST($4 AS vector),to_tsvector('simple',$5),$5)",
+        )
+        .bind(chunk_id)
+        .bind(version_id)
+        .bind(doc_id)
+        .bind(&lit)
+        .bind(&index_text)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    let is_replace = prev_doc_id.is_some();
+    let visibility_reason = if is_replace {
+        "replaced_previous_revision"
+    } else {
+        "active_source_item"
+    };
+    sqlx::query(
+        "INSERT INTO knowledge_sync_items (
+            id, sync_source_id, product_version_id, external_id, content_sha256,
+            document_id, status, visibility_reason, last_cursor
+         ) VALUES ($1,$2,$3,$4,$5,$6,'active',$7,$8)
+         ON CONFLICT (sync_source_id, external_id) DO UPDATE SET
+            content_sha256 = EXCLUDED.content_sha256,
+            document_id = EXCLUDED.document_id,
+            status = 'active',
+            visibility_reason = EXCLUDED.visibility_reason,
+            last_cursor = EXCLUDED.last_cursor,
+            updated_at = now()",
+    )
+    .bind(Uuid::new_v4())
+    .bind(source_id)
+    .bind(version_id)
+    .bind(ext_id)
+    .bind(&sha)
+    .bind(doc_id)
+    .bind(visibility_reason)
+    .bind(cursor)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    Ok(SyncItemOutcome {
+        external_id: ext_id.to_string(),
+        action: if is_replace { "replaced" } else { "created" }.into(),
+        document_id: Some(doc_id),
+        previous_document_id: prev_doc_id,
+        status: "active".into(),
+        visibility_reason: visibility_reason.into(),
+    })
+}
+
 pub async fn apply_sync_batch(
     pool: &PgPool,
     owner_user_id: Uuid,
@@ -944,187 +1131,16 @@ pub async fn apply_sync_batch(
     let mut outcomes = Vec::with_capacity(upserts.len() + deletes.len());
 
     for item in upserts {
-        let ext_id = item.external_id.trim();
-        let title = item.title.trim();
-        let content = item.content.trim();
-        if ext_id.is_empty() || title.is_empty() || content.is_empty() {
-            return Err(MaintenanceError::validation(
-                "sync upsert item requires non-empty external_id, title, and content",
-            ));
-        }
-        let sha = platform::sha256_hex(content.as_bytes());
-        let existing = sqlx::query(
-            "SELECT id, content_sha256, document_id, status
-             FROM knowledge_sync_items
-             WHERE sync_source_id = $1 AND external_id = $2",
-        )
-        .bind(source_id)
-        .bind(ext_id)
-        .fetch_optional(pool)
-        .await?;
-
-        if let Some(ex) = &existing {
-            let ex_sha: String = ex.try_get("content_sha256")?;
-            let ex_status: String = ex.try_get("status")?;
-            let ex_doc: Option<Uuid> = ex.try_get("document_id")?;
-            if ex_sha == sha && ex_status == "active" && ex_doc.is_some() {
-                sqlx::query(
-                    "UPDATE knowledge_sync_items SET last_cursor = $2, updated_at = now() WHERE id = $1",
-                )
-                .bind(ex.try_get::<Uuid, _>("id")?)
-                .bind(cursor)
-                .execute(pool)
-                .await?;
-                unchanged += 1;
-                outcomes.push(SyncItemOutcome {
-                    external_id: ext_id.to_string(),
-                    action: "unchanged".into(),
-                    document_id: ex_doc,
-                    previous_document_id: None,
-                    status: "active".into(),
-                    visibility_reason: "idempotent_replay_unchanged".into(),
-                });
-                continue;
-            }
-        }
-
-        let prev_doc_id: Option<Uuid> = existing
-            .as_ref()
-            .and_then(|ex| ex.try_get::<Option<Uuid>, _>("document_id").ok().flatten());
-        let doc_id = Uuid::new_v4();
-        let chunk_id = Uuid::new_v4();
-        let object_ref = platform::object_ref(&sha);
-        let file_name = format!("sync-{source_id}-{doc_id}.txt");
-        let chunk = Chunk {
-            id: chunk_id,
-            document_id: doc_id,
-            product_version_id: version_id,
-            chunk_type: "text".into(),
-            content: content.to_string(),
-            context_header: String::new(),
-            start_at: 0,
-            end_at: content.chars().count() as i32,
-            parent_chunk_id: None,
-            generated_questions: vec![],
-            source_locator: None,
-        };
-        let index_text = chunk.index_content(title);
-        let vector = if vector_on {
-            index::embed_index(&index_text).map_err(MaintenanceError::internal)?
-        } else {
-            Vec::new()
-        };
-
-        let mut tx = pool.begin().await?;
-        if let Some(old_doc) = prev_doc_id {
-            sqlx::query(
-                "UPDATE knowledge_documents
-                 SET enable_status = 'disabled', index_ready = false, updated_at = now()
-                 WHERE id = $1 AND deleted_at IS NULL",
-            )
-            .bind(old_doc)
-            .execute(&mut *tx)
-            .await?;
-        }
-
-        sqlx::query(
-            "INSERT INTO knowledge_documents (
-                id, product_version_id, title, parse_status, enable_status, index_ready,
-                file_name, byte_length, content_sha256, object_ref, document_kind
-             ) VALUES ($1,$2,$3,'completed','enabled',true,$4,$5,$6,$7,'passage')",
-        )
-        .bind(doc_id)
-        .bind(version_id)
-        .bind(title)
-        .bind(&file_name)
-        .bind(content.len() as i64)
-        .bind(&sha)
-        .bind(&object_ref)
-        .execute(&mut *tx)
-        .await?;
-
-        platform::register_knowledge_document_object_in_tx(
-            &mut tx,
-            doc_id,
-            "text/plain",
-            &format!("knowledge-document:{doc_id}"),
+        let outcome = upsert_sync_item(
+            pool, version_id, source_id, cursor, vector_on, keyword_on, item,
         )
         .await?;
-
-        sqlx::query(
-            "INSERT INTO knowledge_chunks (
-                id, product_version_id, document_id, generation, chunk_type, content,
-                context_header, start_offset, end_offset
-             ) VALUES ($1,$2,$3,1,'text',$4,'',0,$5)",
-        )
-        .bind(chunk_id)
-        .bind(version_id)
-        .bind(doc_id)
-        .bind(content)
-        .bind(chunk.end_at)
-        .execute(&mut *tx)
-        .await?;
-
-        if vector_on || keyword_on {
-            let lit = vector_literal(&vector);
-            sqlx::query(
-                "INSERT INTO knowledge_chunk_embeddings
-                    (chunk_id, product_version_id, document_id, embedding, tsv, content)
-                 VALUES ($1,$2,$3,CAST($4 AS vector),to_tsvector('simple',$5),$5)",
-            )
-            .bind(chunk_id)
-            .bind(version_id)
-            .bind(doc_id)
-            .bind(&lit)
-            .bind(&index_text)
-            .execute(&mut *tx)
-            .await?;
+        match outcome.action.as_str() {
+            "unchanged" => unchanged += 1,
+            "replaced" => replaced += 1,
+            _ => created += 1,
         }
-
-        let is_replace = prev_doc_id.is_some();
-        let visibility_reason = if is_replace {
-            "replaced_previous_revision"
-        } else {
-            "active_source_item"
-        };
-        sqlx::query(
-            "INSERT INTO knowledge_sync_items (
-                id, sync_source_id, product_version_id, external_id, content_sha256,
-                document_id, status, visibility_reason, last_cursor
-             ) VALUES ($1,$2,$3,$4,$5,$6,'active',$7,$8)
-             ON CONFLICT (sync_source_id, external_id) DO UPDATE SET
-                content_sha256 = EXCLUDED.content_sha256,
-                document_id = EXCLUDED.document_id,
-                status = 'active',
-                visibility_reason = EXCLUDED.visibility_reason,
-                last_cursor = EXCLUDED.last_cursor,
-                updated_at = now()",
-        )
-        .bind(Uuid::new_v4())
-        .bind(source_id)
-        .bind(version_id)
-        .bind(ext_id)
-        .bind(&sha)
-        .bind(doc_id)
-        .bind(visibility_reason)
-        .bind(cursor)
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
-
-        if is_replace {
-            replaced += 1;
-        } else {
-            created += 1;
-        }
-        outcomes.push(SyncItemOutcome {
-            external_id: ext_id.to_string(),
-            action: if is_replace { "replaced" } else { "created" }.into(),
-            document_id: Some(doc_id),
-            previous_document_id: prev_doc_id,
-            status: "active".into(),
-            visibility_reason: visibility_reason.into(),
-        });
+        outcomes.push(outcome);
     }
 
     for raw_ext_id in deletes {
