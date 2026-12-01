@@ -388,6 +388,50 @@ async fn bound_version_hard_delete_preserves_references_and_cascades_indexes() {
         "a failed parent deletion must roll back every V2 cascade"
     );
 
+    let source_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO knowledge_sync_sources(id,product_version_id,source_key,display_name)
+         VALUES(gen_random_uuid(),$1,'cleanup-fixture','Synchronized source') RETURNING id",
+    )
+    .bind(fixture.version_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let sync_item_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO knowledge_sync_items(id,sync_source_id,product_version_id,external_id,content_sha256,document_id)
+         VALUES(gen_random_uuid(),$1,$2,'document',repeat('1',64),$3) RETURNING id",
+    )
+    .bind(source_id)
+    .bind(fixture.version_id)
+    .bind(fixture.document_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let mismatch = sqlx::query(
+        "WITH other_version AS (
+             INSERT INTO knowledge_product_versions(id,product_id,label,status)
+             VALUES(gen_random_uuid(),$1,'other','active') RETURNING id
+         ), other_source AS (
+             INSERT INTO knowledge_sync_sources(id,product_version_id,source_key,display_name)
+             SELECT gen_random_uuid(),id,'other','Other version' FROM other_version
+             RETURNING id,product_version_id
+         )
+         INSERT INTO knowledge_sync_items(id,sync_source_id,product_version_id,external_id,content_sha256,document_id)
+         SELECT gen_random_uuid(),id,product_version_id,'document',repeat('1',64),$2 FROM other_source",
+    )
+    .bind(fixture.product_id)
+    .bind(fixture.document_id)
+    .execute(&pool)
+    .await
+    .unwrap_err();
+    assert_eq!(
+        mismatch
+            .as_database_error()
+            .and_then(|error| error.code())
+            .as_deref(),
+        Some("23503"),
+        "a sync item cannot link a document from another version"
+    );
+
     sqlx::query("DELETE FROM platform_object_references WHERE object_ref=$1")
         .bind(&fixture.object_ref)
         .execute(&pool)
@@ -400,6 +444,23 @@ async fn bound_version_hard_delete_preserves_references_and_cascades_indexes() {
     .execute(&pool)
     .await
     .unwrap();
+
+    let mut document_only = pool.begin().await.unwrap();
+    sqlx::query("DELETE FROM knowledge_documents WHERE id=$1")
+        .bind(fixture.document_id)
+        .execute(&mut *document_only)
+        .await
+        .expect("hard deletion must detach the synchronized document");
+    let retained: (Uuid, Uuid, Option<Uuid>) = sqlx::query_as(
+        "SELECT sync_source_id,product_version_id,document_id FROM knowledge_sync_items WHERE id=$1",
+    )
+    .bind(sync_item_id)
+    .fetch_one(&mut *document_only)
+    .await
+    .unwrap();
+    assert_eq!(retained, (source_id, fixture.version_id, None));
+    document_only.rollback().await.unwrap();
+
     assert!(
         knowledge::delete_empty_product(&pool, fixture.product_id)
             .await
@@ -407,14 +468,16 @@ async fn bound_version_hard_delete_preserves_references_and_cascades_indexes() {
         "the established empty-product hard-delete path must complete"
     );
 
-    let deleted_counts: (i64, i64, i64, i64, i64, i64) = sqlx::query_as(
+    let deleted_counts: (i64, i64, i64, i64, i64, i64, i64, i64) = sqlx::query_as(
         "SELECT
            (SELECT count(*) FROM knowledge_products WHERE id=$1),
            (SELECT count(*) FROM knowledge_product_versions WHERE id=$2),
            (SELECT count(*) FROM knowledge_documents WHERE id=$3),
            (SELECT count(*) FROM knowledge_product_version_embedding_bindings WHERE product_version_id=$2),
            (SELECT count(*) FROM knowledge_product_version_vector_generations WHERE product_version_id=$2),
-           (SELECT count(*) FROM knowledge_chunk_vector_indexes WHERE product_version_id=$2)",
+           (SELECT count(*) FROM knowledge_chunk_vector_indexes WHERE product_version_id=$2),
+           (SELECT count(*) FROM knowledge_sync_sources WHERE product_version_id=$2),
+           (SELECT count(*) FROM knowledge_sync_items WHERE product_version_id=$2)",
     )
     .bind(fixture.product_id)
     .bind(fixture.version_id)
@@ -422,7 +485,7 @@ async fn bound_version_hard_delete_preserves_references_and_cascades_indexes() {
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(deleted_counts, (0, 0, 0, 0, 0, 0));
+    assert_eq!(deleted_counts, (0, 0, 0, 0, 0, 0, 0, 0));
     let registry_retained: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM knowledge_embedding_revisions WHERE revision_sha256=$1",
     )

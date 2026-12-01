@@ -42,7 +42,7 @@
 
 | 技术栈 | 强制要求 |
 | :--- | :--- |
-| **Rust (`crates/`, `migrations/`)** | API/Worker/Retention 严禁执行业务 DDL；已提交迁移 SQL 不可改写；资源按 `owner_user_id` 严格隔离；不吞错误。 |
+| **Rust (`crates/`, `migrations/`)** | API/Worker/Retention 严禁执行业务 DDL；迁移文件和数据库标识符遵循 [共享平台与数据库](platform/README.md#数据库迁移与业务归属)；资源按 `owner_user_id` 严格隔离；不吞错误。 |
 | **Python (`services/docreader/`)** | 基准版本锁定 **Python 3.11**（对齐 `deploy/Dockerfile.docreader`）；阻塞解析/规划不得占异步事件循环；严禁模型誊写宿主已知元数据；Prompt 与宿主校验口径必须双向测试对齐。 |
 | **Web (`web/`)** | 遵循 [DESIGN.md](../DESIGN.md)；不破坏保留 `testid`；未保存编辑不得被后台轮询静默覆盖；布局改动须验证窄屏与宽屏断点。 |
 

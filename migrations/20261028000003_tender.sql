@@ -24,6 +24,7 @@ CREATE TABLE tender_documents (
   content_sha256 kb_sha256 NOT NULL,
   byte_length bigint NOT NULL CHECK (byte_length > 0),
   object_state text NOT NULL DEFAULT 'available' CHECK (object_state = 'available'),
+  source_handoff_failed_at timestamptz,
   FOREIGN KEY (object_ref, content_sha256, media_type, byte_length, object_state)
     REFERENCES platform_objects(object_ref, content_sha256, media_type, byte_length, state),
   created_at timestamptz NOT NULL DEFAULT now(),
@@ -180,7 +181,7 @@ CREATE TABLE tender_authoring_model_requests (
     sent_at timestamptz,
     finished_at timestamptz
 );
-CREATE INDEX tender_authoring_requests_execution_idx
+CREATE INDEX tender_authoring_model_requests_execution_idx
     ON tender_authoring_model_requests(execution_id, created_at);
 -- END authoring
 
@@ -208,11 +209,13 @@ CREATE TABLE tender_authoring_jobs (
     run_id text NOT NULL,
     payload jsonb NOT NULL,
     status text NOT NULL DEFAULT 'pending',
+    claim_token uuid,
     claim_until timestamptz,
     resume_keys jsonb NOT NULL DEFAULT '[]',
     error jsonb,
     created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    CONSTRAINT tender_authoring_jobs_execution_project_uidx UNIQUE (execution_id, project_id),
     FOREIGN KEY(run_id, project_id) REFERENCES tender_project_analyses(run_id, project_id)
 );
 CREATE INDEX tender_authoring_jobs_project_created_idx
@@ -233,6 +236,27 @@ CREATE TABLE tender_outline_revisions (
     UNIQUE(project_id, request_key)
 );
 -- END web
+
+-- BEGIN gap_dispositions
+CREATE TABLE tender_authoring_gap_dispositions (
+    execution_id text NOT NULL,
+    project_id uuid NOT NULL REFERENCES tender_projects(id),
+    gap_id text NOT NULL,
+    status text NOT NULL,
+    note text NOT NULL DEFAULT '',
+    updated_by_user_id uuid NOT NULL REFERENCES platform_users(id),
+    first_handled_at timestamptz,
+    handled_at timestamptz,
+    created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (execution_id, gap_id),
+    CONSTRAINT tender_authoring_gap_dispositions_job_fk
+        FOREIGN KEY (execution_id, project_id)
+        REFERENCES tender_authoring_jobs(execution_id, project_id)
+);
+CREATE INDEX tender_authoring_gap_dispositions_project_idx
+    ON tender_authoring_gap_dispositions(project_id, execution_id);
+-- END gap_dispositions
 
 -- Immutable Word drafts for the Python tender workflow. Generated candidates do
 -- not replace a selected draft; an editor save advances only its exact parent.

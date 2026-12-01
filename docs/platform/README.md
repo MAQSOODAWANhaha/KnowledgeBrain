@@ -35,19 +35,19 @@
 
 ### SQLx 版本迁移
 
-`migrations/` 是业务 DDL 的唯一来源，使用 UTC 时间戳加业务说明按版本递增执行。当前覆盖 57 张业务表（平台 10、知识库 26、招标 21）：
+`migrations/` 是业务 DDL 的唯一来源。文件名为 `<YYYYMMDDHHMMSS>_<description>.sql`，版本是唯一的 UTC 时间戳，说明使用小写 `snake_case`。增量说明采用 `<domain>_<change>`，领域前缀为 `platform`、`knowledge` 或 `tender`，例如 `knowledge_add_sync_sources`。SQLx 按版本递增执行。三个基线覆盖 61 张业务表（平台 10、知识库 30、招标 21）。
 
 ```text
 migrations/20261028000001_shared_platform.sql         # 10 张表 + platform_available_objects 视图
-migrations/20261028000002_knowledge_base.sql          # 26 张表
-migrations/20261028000003_tender.sql                  # 20 张表（含 tender_outline_revisions）
-migrations/20261125000001_tender_gap_dispositions.sql # 1 张表（tender_authoring_gap_dispositions）
+migrations/20261028000002_knowledge_base.sql          # 30 张表
+migrations/20261028000003_tender.sql                  # 21 张表
 ```
 
 SQLx 的 `_sqlx_migrations`、LangGraph 自维护的 checkpoint 表及 PostgreSQL/pgvector 扩展对象不属于业务表清单。
 
 - `migrator` 二进制（`cargo run -p platform --bin migrator`）与 Compose `migrate` 服务运行 SQLx 标准迁移器，编译时嵌入 SQL，每份 SQL 与台账在同一事务提交并通过数据库锁串行执行。
-- 已应用的迁移文件不可修改、重命名或删除，结构变化只能新增时间戳 SQL（`sqlx migrate add <说明>`）；默认前向迁移，不自动生成可能丢数据的 down 脚本。单份失败回滚该文件并保留此前成功版本，修正后继续。
+- 项目首次部署前，经维护者确认，可把开发期增量合并到对应领域的初始化基线。合并后的基线以空库为起点，旧开发库的迁移记录不能沿用。
+- 除上述基线合并外，已提交的迁移文件不可修改、重命名或删除，结构变化通过 `sqlx migrate add <description>` 新增迁移。默认前向迁移，不自动生成可能丢数据的 down 脚本。单份失败回滚该文件并保留此前成功版本，修正后继续。
 - 发布顺序固定为：数据库就绪 → `migrator` 成功 → Python checkpoint 初始化 → API / worker / retention / dispatcher。运行进程不执行业务 DDL 或在线补表。
 - 数据库只保留 PK/FK、唯一约束、简单 CHECK、索引和事务锁；**不定义业务角色、RLS、SECURITY DEFINER 授权入口、自定义业务函数或触发器**。对象引用/删除、知识库 outbox/代次隔离及派生失效全部由 Rust 事务显式维护；Python 租约、幂等、付费回执与 Word 保存并发均在服务层完整保留。
 
@@ -61,10 +61,10 @@ SQLx 的 `_sqlx_migrations`、LangGraph 自维护的 checkpoint 表及 PostgreSQ
 
 数据库内部统一 `platform_`、`knowledge_`、`tender_` 三个小写 `snake_case` 前缀，保持 `public` schema，不建兼容视图或双写；外部 HTTP / gRPC / LLM / 队列 / CAS 字段合同通过读写适配稳定保留。
 
-### 业务表分布（57 张）
+### 业务表分布（61 张）
 
 - **共享平台（10）**：`platform_users`、`platform_api_keys`、`platform_models`、`platform_audit_events`、`platform_maintenance_state`、`platform_objects`、`platform_object_references`、`platform_object_uploads`、`platform_object_deletion_requests`、`platform_object_deletion_receipts`（加视图 `platform_available_objects` 及内容 DOMAIN `kb_sha256`、`kb_object_ref`）。
-- **知识库（26）**：`knowledge_workspaces`、`knowledge_products`、`knowledge_product_versions`、`knowledge_documents`、`knowledge_tags`、`knowledge_document_tags`、`knowledge_document_processing_spans`、`knowledge_chunks`、`knowledge_image_artifact_revisions`、`knowledge_image_chunk_links`、`knowledge_chunk_embeddings`、`knowledge_embedding_revisions`、`knowledge_rerank_revisions`、`knowledge_retrieval_policies`、`knowledge_product_version_embedding_bindings`、`knowledge_chunk_keyword_indexes`、`knowledge_product_version_vector_generations`、`knowledge_product_version_keyword_generations`、`knowledge_semantic_index_intents`、`knowledge_chunk_vector_indexes`、`knowledge_graph_nodes`、`knowledge_graph_relations`、`knowledge_wiki_folders`、`knowledge_wiki_pages`、`knowledge_job_outbox`、`knowledge_job_receipts`。
+- **知识库（30）**：`knowledge_workspaces`、`knowledge_products`、`knowledge_product_versions`、`knowledge_documents`、`knowledge_tags`、`knowledge_document_tags`、`knowledge_document_processing_spans`、`knowledge_chunks`、`knowledge_image_artifact_revisions`、`knowledge_image_chunk_links`、`knowledge_chunk_embeddings`、`knowledge_embedding_revisions`、`knowledge_rerank_revisions`、`knowledge_retrieval_policies`、`knowledge_product_version_embedding_bindings`、`knowledge_chunk_keyword_indexes`、`knowledge_product_version_vector_generations`、`knowledge_product_version_keyword_generations`、`knowledge_semantic_index_intents`、`knowledge_chunk_vector_indexes`、`knowledge_graph_nodes`、`knowledge_graph_relations`、`knowledge_wiki_folders`、`knowledge_wiki_pages`、`knowledge_job_outbox`、`knowledge_job_receipts`、`knowledge_chunk_revisions`、`knowledge_faq_entries`、`knowledge_sync_sources`、`knowledge_sync_items`。
 - **招标（21）**：`tender_projects`、`tender_documents`、`tender_document_sources`、`tender_project_analyses`、`tender_analysis_runs`、`tender_analysis_source_versions`、`tender_analysis_revisions`、`tender_analysis_commands`、`tender_analysis_artifacts`、`tender_analysis_confirmations`、`tender_analysis_model_requests`、`tender_authoring_jobs`、`tender_authoring_executions`、`tender_authoring_model_requests`、`tender_outline_revisions`、`tender_draft_versions`、`tender_editor_sessions`、`tender_draft_state`、`tender_draft_saves`、`tender_draft_recoveries`、`tender_authoring_gap_dispositions`。
 
 ### 命名与类型规则
@@ -72,7 +72,8 @@ SQLx 的 `_sqlx_migrations`、LangGraph 自维护的 checkpoint 表及 PostgreSQ
 - **表与键**：实体表用复数业务名，不含接口版本（`_v2`）或调用端（`_web_`）；普通实体主键为 `id`，稳定执行身份保留 `run_id`/`command_id`/`request_id`/`execution_id`，自然键/复合键/一对一扩展表保留业务键（如 `object_ref`、`revision_sha256`、`(run_id, source_version)`）。外键统一 `<实体>_id`。
 - **统一后缀**：字节数用 `byte_length`；原始内容哈希用 `content_sha256`（不同对象哈希保留限定词，如 `request_sha256`、`policy_sha256`）；发生时间用 `_at`，租约截止用 `_until`（`lease_until`/`claim_until`），毫秒时长用 `_ms`，偏移用 `_offset`，身份用 `_id`，对象/结构化引用用 `_ref`。
 - **并发与版本词不混用**：`source_version`、`domain_revision`、`epoch`、`attempt`、`generation`、`request_key`（幂等键）与 `request_id`（调用身份）各司其职，不得互换或合并。
-- **索引与约束名**：普通索引 `<table>_<purpose>_idx`，唯一索引 `<table>_<purpose>_uidx`，组合外键 `<table>_<relation>_fk`；所有 PostgreSQL 标识符不得超过 63 字节。组合 FK 引入的唯一键已覆盖左前缀时不重复建普通索引。
+- **索引与约束名**：显式命名使用完整表名作前缀，普通索引（含 GIN/HNSW）用 `<table>_<purpose>_idx`，唯一索引和显式命名的唯一约束用 `<table>_<purpose>_uidx`，外键用 `<table>_<relation>_fk`，检查约束用 `<table>_<purpose>_check`。内联未命名约束使用 PostgreSQL 自动名称。所有标识符最多 63 字节。
+- **索引复用**：已有普通索引或约束生成的唯一索引能满足查询的过滤与排序时，复用已有索引。等值固定前导列时，B-tree 可以正向或反向扫描后续列。
 
 ### 业务状态枚举（应用层负责）
 
@@ -83,6 +84,7 @@ SQLx 的 `_sqlx_migrations`、LangGraph 自维护的 checkpoint 表及 PostgreSQ
 ### 关联约束边界
 
 - 能成立的同项目/同版本/同对象跨表关系使用组合唯一键与组合 FK（如 `(document_id, project_id)`、`(run_id, project_id)`、`(id, project_id)`、`platform_object_deletion_receipts` 四列组合 FK、`(id, product_id)`、`(document_id, product_version_id)`、`(folder_id, product_version_id)` 等；循环插入使用延迟 FK）。
+- 知识库同步条目的文档引用校验同一版本。硬删除文档时仅清空 `knowledge_sync_items.document_id`，同步条目保留来源和版本归属。删除版本时级联删除其同步条目。
 - 以下关系刻意保留在服务层管理，不机械补 FK：
   - `tender_analysis_artifacts.domain_revision = 0`（跨修订复用的来源产物）；
   - `tender_authoring_jobs.execution_id`（在执行行创建前入队预分配）；

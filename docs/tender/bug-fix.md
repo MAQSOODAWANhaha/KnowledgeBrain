@@ -314,3 +314,10 @@
 - **现象与影响。** P1 模拟召回评测短词对照中，7 条精确短查询有 6 条在 PostgreSQL 产生词面命中（原始 `ts_rank_cd` 为 `0.05`–`0.20`），全部被默认 `keyword_threshold=0.3` 丢弃；纯关键词版本查询原文中明确存在的字段（如 `Noise`）返回空命中（`knowledge_no_hits`），且混合检索在双路同时命中时仅取 `max(vec, kw)` 丢失双路一致的排序增益。
 - **根因。** `knowledge_workspaces.retrieval_config` 默认 `keyword_threshold=0.3` 面向 `[0, 1]` 词面覆盖量纲，而 `crates/knowledge/src/search/hybrid.rs` 直接把 PostgreSQL 默认权重 `D=0.1` 的原始 `ts_rank_cd` 当作 `kw_score` 返回（单次精确命中为 `0.10`、两次为 `0.20`），同时 `hybrid_search_pg` 预截断与 `crates/knowledge/src/search/mod.rs` 的 `hits_from_pg_rows` 均只取单路最大值。
 - **改法与验证。** 在 `hybrid_search_pg` 对正 `ts_rank_cd` 施加单调饱和校准 `r / (r + 0.1)` 映射到 `[0, 1)`（保留 0 分不误报，单次命中 `0.10 → 0.50`、隔词双字命中 `0.05 → 0.333` 均可过默认 `0.3` 门槛，无需迁移既有 `retrieval_config`），并在预截断与 `hits_from_pg_rows` 中对同时过阈值的向量/关键词命中施加有界 Noisy-OR 融合 `1 - (1 - v)(1 - k)`（单路命中保持原分与原 `match_type` 不变）。规则并入 [知识库领域文档](../knowledge-base/README.md#3-产品问答web-编制检索与严格证据检索)；单测与隔离 PostgreSQL 测试覆盖默认阈值下的纯关键词精确召回、负例空回包及双路融合排序增益。
+
+## BUG-368：同步条目的组合外键阻止文档硬删除
+
+- **状态。** 已修，隔离 PostgreSQL 回归通过，待 CI 复验。
+- **现象与影响。** 存在关联同步条目时，[产品清理](../../crates/knowledge/src/catalog/product.rs) 无法硬删除已归档版本的文档。
+- **根因。** [知识库基线](../../migrations/20261028000002_knowledge_base.sql) 的 `knowledge_sync_items` 用 `(document_id, product_version_id)` 引用文档。`ON DELETE SET NULL` 会同时清空两列，`product_version_id NOT NULL` 触发 SQLSTATE `23502`。
+- **改法与验证。** 外键删除行为见[关联约束边界](../platform/README.md#关联约束边界)。`bound_version_hard_delete_preserves_references_and_cascades_indexes` 在修复前于文档删除时报 `23502`，修复后通过，覆盖文档解绑后来源及版本保留、跨版本引用拒绝，以及归档版本和空产品清理。
