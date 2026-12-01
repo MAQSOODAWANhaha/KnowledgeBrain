@@ -397,3 +397,6 @@ mod tests {
         assert!(parse_jwt(&tok, "other").is_err());
     }
 }
+
+mod identity;
+pub use identity::*;

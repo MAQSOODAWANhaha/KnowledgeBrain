@@ -321,3 +321,17 @@
 - **现象与影响。** 存在关联同步条目时，[产品清理](../../crates/knowledge/src/catalog/product.rs) 无法硬删除已归档版本的文档。
 - **根因。** [知识库基线](../../migrations/20261028000002_knowledge_base.sql) 的 `knowledge_sync_items` 用 `(document_id, product_version_id)` 引用文档。`ON DELETE SET NULL` 会同时清空两列，`product_version_id NOT NULL` 触发 SQLSTATE `23502`。
 - **改法与验证。** 外键删除行为见[关联约束边界](../platform/README.md#关联约束边界)。`bound_version_hard_delete_preserves_references_and_cascades_indexes` 在修复前于文档删除时报 `23502`，修复后通过，覆盖文档解绑后来源及版本保留、跨版本引用拒绝，以及归档版本和空产品清理。
+
+## BUG-369：知识库维护与检索代码阻断 Rust 静态门禁
+
+- **状态。** 已修，本地门禁和隔离回归通过，待 CI 复验。
+- **现象与影响。** 整仓 `cargo fmt --check` 和 `cargo clippy -D warnings` 失败，阻断本地门禁和 CI 的 Rust 构建。
+- **根因。** API 路由、知识库维护与检索各有格式差异。FAQ 更新和批量同步分别传入 9 个和 8 个参数，超过 Clippy 的参数数量限制。
+- **改法与验证。** 使用仓库工具链格式化，按[知识库维护边界](../knowledge-base/README.md#5-cratesknowledge-真源与目录边界)传递版本归属范围。原实现触发 `rustfmt` 差异和 `clippy::too_many_arguments`，修复后 `scripts/pre_push_check.sh`、Rust 全仓测试及隔离库的维护、归属与迁移回归通过。
+
+## BUG-373：知识库维护的并发提交破坏可见版本
+
+- **状态。** 已修，隔离 PostgreSQL 回归通过，待 CI 复验。
+- **现象与影响。** 同步批次可能同时生成两份可检索文档。FAQ 更新中途失败可能让条目、正文和索引指向不同内容。
+- **根因。** 同步读取和提交之间没有复核来源游标及条目身份。FAQ 内容刷新和条目更新使用独立事务。
+- **改法与验证。** 按来源和条目复核状态并拒绝过期写入。FAQ 在一个事务发布正文、索引、修订和条目。双会话替换、批次中断和 FAQ 更新失败覆盖提交边界。

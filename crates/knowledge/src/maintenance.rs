@@ -10,8 +10,16 @@ use crate::catalog::vector_literal;
 use crate::{Chunk, index, version_indexing_flags};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::{PgPool, Row};
+use sqlx::postgres::PgRow;
+use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
+
+#[derive(Clone, Copy)]
+pub struct VersionScope {
+    pub owner_user_id: Uuid,
+    pub product_id: Uuid,
+    pub version_id: Uuid,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MaintenanceError {
@@ -104,6 +112,38 @@ pub async fn revise_chunk_content(
     revised_content: &str,
     reason: &str,
 ) -> Result<ReviseChunkResult, MaintenanceError> {
+    let prepared = prepare_chunk_revision(
+        pool,
+        owner_user_id,
+        document_id,
+        chunk_id,
+        revised_content,
+        None,
+    )
+    .await?;
+    let mut tx = pool.begin().await?;
+    let result = write_chunk_revision(&mut tx, prepared, reason).await?;
+    tx.commit().await?;
+    Ok(result)
+}
+
+struct PreparedChunkRevision {
+    editor: Uuid,
+    chunk: Chunk,
+    previous_content: String,
+    index_text: String,
+    vector: Result<Vec<f32>, String>,
+    indexed: bool,
+}
+
+async fn prepare_chunk_revision(
+    pool: &PgPool,
+    owner_user_id: Uuid,
+    document_id: Uuid,
+    chunk_id: Uuid,
+    revised_content: &str,
+    faq_question: Option<&str>,
+) -> Result<PreparedChunkRevision, MaintenanceError> {
     let revised = revised_content.trim();
     if revised.is_empty() {
         return Err(MaintenanceError::validation(
@@ -144,7 +184,10 @@ pub async fn revise_chunk_content(
     let product_version_id: Uuid = row.try_get("product_version_id")?;
     let previous_content: String = row.try_get("content")?;
     let context_header: String = row.try_get("context_header")?;
-    let title: String = row.try_get("title")?;
+    let title: String = match faq_question {
+        Some(question) => format!("FAQ: {}", question.chars().take(80).collect::<String>()),
+        None => row.try_get("title")?,
+    };
     if revised == previous_content.trim() {
         return Err(MaintenanceError::validation(
             "revised content matches current chunk content",
@@ -162,11 +205,14 @@ pub async fn revise_chunk_content(
         start_at: row.try_get("start_offset")?,
         end_at: row.try_get("end_offset")?,
         parent_chunk_id: row.try_get("parent_chunk_id")?,
-        generated_questions: row
-            .try_get::<serde_json::Value, _>("generated_questions")
-            .ok()
-            .and_then(|v| serde_json::from_value(v).ok())
-            .unwrap_or_default(),
+        generated_questions: match faq_question {
+            Some(question) => vec![question.to_string()],
+            None => row
+                .try_get::<serde_json::Value, _>("generated_questions")
+                .ok()
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default(),
+        },
         source_locator: row.try_get("source_locator")?,
     };
     let index_text = updated_chunk.index_content(&title);
@@ -182,7 +228,50 @@ pub async fn revise_chunk_content(
         Ok(Vec::new())
     };
 
-    let mut tx = pool.begin().await?;
+    Ok(PreparedChunkRevision {
+        editor: owner_user_id,
+        chunk: updated_chunk,
+        previous_content,
+        index_text,
+        vector: embedded_vector,
+        indexed: vector_on || keyword_on,
+    })
+}
+
+async fn write_chunk_revision(
+    tx: &mut Transaction<'_, Postgres>,
+    prepared: PreparedChunkRevision,
+    reason: &str,
+) -> Result<ReviseChunkResult, MaintenanceError> {
+    let PreparedChunkRevision {
+        editor,
+        chunk,
+        previous_content,
+        index_text,
+        vector,
+        indexed,
+    } = prepared;
+    let Chunk {
+        id: chunk_id,
+        document_id,
+        product_version_id,
+        content: revised,
+        ..
+    } = &chunk;
+    let current: Option<String> = sqlx::query_scalar(
+        "SELECT c.content FROM knowledge_chunks c JOIN knowledge_documents d ON d.id=c.document_id
+         WHERE c.id=$1 AND d.id=$2 AND c.generation=d.active_generation AND d.deleted_at IS NULL
+           AND d.parse_status NOT IN ('deleting','deleted','cancelled') FOR UPDATE OF c,d",
+    )
+    .bind(chunk_id)
+    .bind(document_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if current.as_deref() != Some(&previous_content) {
+        return Err(MaintenanceError::conflict(
+            "chunk changed during index preparation",
+        ));
+    }
     let prev_rev = sqlx::query(
         "SELECT revision_no, original_content
          FROM knowledge_chunk_revisions
@@ -191,7 +280,7 @@ pub async fn revise_chunk_content(
          LIMIT 1",
     )
     .bind(chunk_id)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut **tx)
     .await?;
 
     let (revision_no, original_content) = match prev_rev {
@@ -203,14 +292,17 @@ pub async fn revise_chunk_content(
     };
 
     let rev_id = Uuid::new_v4();
-    let (refresh_status, refresh_error, current_content) = match embedded_vector {
+    let (refresh_status, refresh_error, current_content) = match vector {
         Ok(vec_data) => {
-            sqlx::query("UPDATE knowledge_chunks SET content = $2 WHERE id = $1")
-                .bind(chunk_id)
-                .bind(revised)
-                .execute(&mut *tx)
-                .await?;
-            if vector_on || keyword_on {
+            sqlx::query(
+                "UPDATE knowledge_chunks SET content = $2, generated_questions = $3 WHERE id = $1",
+            )
+            .bind(chunk_id)
+            .bind(revised)
+            .bind(serde_json::json!(chunk.generated_questions))
+            .execute(&mut **tx)
+            .await?;
+            if indexed {
                 let lit = vector_literal(&vec_data);
                 sqlx::query(
                     "INSERT INTO knowledge_chunk_embeddings
@@ -226,12 +318,16 @@ pub async fn revise_chunk_content(
                 .bind(document_id)
                 .bind(&lit)
                 .bind(&index_text)
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await?;
             }
             ("refreshed".to_string(), None, revised.to_string())
         }
-        Err(err_msg) => ("failed".to_string(), Some(err_msg), previous_content.clone()),
+        Err(err_msg) => (
+            "failed".to_string(),
+            Some(err_msg),
+            previous_content.clone(),
+        ),
     };
 
     let created_at: DateTime<Utc> = sqlx::query_scalar(
@@ -251,28 +347,27 @@ pub async fn revise_chunk_content(
     .bind(&previous_content)
     .bind(revised)
     .bind(reason.trim())
-    .bind(owner_user_id)
+    .bind(editor)
     .bind(&refresh_status)
     .bind(&refresh_error)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut **tx)
     .await?;
-    tx.commit().await?;
 
     Ok(ReviseChunkResult {
-        chunk_id,
-        document_id,
+        chunk_id: *chunk_id,
+        document_id: *document_id,
         current_content,
         revision: ChunkRevisionRecord {
             id: rev_id,
-            chunk_id,
-            document_id,
-            product_version_id,
+            chunk_id: *chunk_id,
+            document_id: *document_id,
+            product_version_id: *product_version_id,
             revision_no,
             original_content,
             previous_content,
             revised_content: revised.to_string(),
             reason: reason.trim().to_string(),
-            editor_user_id: owner_user_id,
+            editor_user_id: editor,
             index_refresh_status: refresh_status,
             refresh_error,
             created_at,
@@ -373,12 +468,7 @@ fn format_faq_content(question: &str, answer: &str) -> String {
     format!("Q: {}\nA: {}", question.trim(), answer.trim())
 }
 
-async fn require_owned_version(
-    pool: &PgPool,
-    owner_user_id: Uuid,
-    product_id: Uuid,
-    version_id: Uuid,
-) -> Result<(), MaintenanceError> {
+async fn require_owned_version(pool: &PgPool, scope: VersionScope) -> Result<(), MaintenanceError> {
     let ok: bool = sqlx::query_scalar(
         "SELECT EXISTS(
             SELECT 1
@@ -390,27 +480,28 @@ async fn require_owned_version(
               AND w.owner_user_id = $3 AND w.deleted_at IS NULL
          )",
     )
-    .bind(version_id)
-    .bind(product_id)
-    .bind(owner_user_id)
+    .bind(scope.version_id)
+    .bind(scope.product_id)
+    .bind(scope.owner_user_id)
     .fetch_one(pool)
     .await?;
     if !ok {
-        return Err(MaintenanceError::not_found("active product version not found"));
+        return Err(MaintenanceError::not_found(
+            "active product version not found",
+        ));
     }
     Ok(())
 }
 
 pub async fn create_faq_entry(
     pool: &PgPool,
-    owner_user_id: Uuid,
-    product_id: Uuid,
-    version_id: Uuid,
+    scope: VersionScope,
     question: &str,
     answer: &str,
     standard_citations: &[String],
 ) -> Result<FaqEntry, MaintenanceError> {
-    require_owned_version(pool, owner_user_id, product_id, version_id).await?;
+    require_owned_version(pool, scope).await?;
+    let version_id = scope.version_id;
     let q = question.trim();
     let a = answer.trim();
     if q.is_empty() || a.is_empty() {
@@ -524,7 +615,7 @@ pub async fn create_faq_entry(
     .bind(q)
     .bind(a)
     .bind(&citations_json)
-    .bind(owner_user_id)
+    .bind(scope.owner_user_id)
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -538,7 +629,7 @@ pub async fn create_faq_entry(
         answer: a.to_string(),
         standard_citations: standard_citations.to_vec(),
         enabled: true,
-        created_by: owner_user_id,
+        created_by: scope.owner_user_id,
         created_at: ts.try_get("created_at")?,
         updated_at: ts.try_get("updated_at")?,
     })
@@ -546,11 +637,9 @@ pub async fn create_faq_entry(
 
 pub async fn list_faq_entries(
     pool: &PgPool,
-    owner_user_id: Uuid,
-    product_id: Uuid,
-    version_id: Uuid,
+    scope: VersionScope,
 ) -> Result<Vec<FaqEntry>, MaintenanceError> {
-    require_owned_version(pool, owner_user_id, product_id, version_id).await?;
+    require_owned_version(pool, scope).await?;
     let rows = sqlx::query(
         "SELECT id, product_version_id, document_id, chunk_id, question, answer,
                 standard_citations, enabled, created_by, created_at, updated_at
@@ -558,7 +647,7 @@ pub async fn list_faq_entries(
          WHERE product_version_id = $1
          ORDER BY created_at ASC",
     )
-    .bind(version_id)
+    .bind(scope.version_id)
     .fetch_all(pool)
     .await?;
     let mut out = Vec::with_capacity(rows.len());
@@ -583,19 +672,18 @@ pub async fn list_faq_entries(
 
 pub async fn update_faq_entry(
     pool: &PgPool,
-    owner_user_id: Uuid,
-    product_id: Uuid,
-    version_id: Uuid,
+    scope: VersionScope,
     faq_id: Uuid,
     question: Option<&str>,
     answer: Option<&str>,
     standard_citations: Option<&[String]>,
     enabled: Option<bool>,
 ) -> Result<FaqEntry, MaintenanceError> {
-    require_owned_version(pool, owner_user_id, product_id, version_id).await?;
+    require_owned_version(pool, scope).await?;
+    let version_id = scope.version_id;
     let row = sqlx::query(
         "SELECT id, product_version_id, document_id, chunk_id, question, answer,
-                standard_citations, enabled, created_by, created_at
+                standard_citations, enabled, created_by, created_at, updated_at
          FROM knowledge_faq_entries
          WHERE id = $1 AND product_version_id = $2",
     )
@@ -625,27 +713,53 @@ pub async fn update_faq_entry(
         .unwrap_or(old_citations);
     let new_enabled = enabled.unwrap_or(old_enabled);
 
-    if new_q != old_q || new_a != old_a {
+    let prepared = if new_q != old_q || new_a != old_a {
         let new_content = format_faq_content(new_q, new_a);
-        let rev = revise_chunk_content(
+        let prepared = prepare_chunk_revision(
             pool,
-            owner_user_id,
+            scope.owner_user_id,
             doc_id,
             chunk_id,
             &new_content,
-            "FAQ update",
+            Some(new_q),
         )
         .await?;
-        if rev.revision.index_refresh_status != "refreshed" {
+        if prepared.vector.is_err() {
+            let mut tx = pool.begin().await?;
+            let failed = write_chunk_revision(&mut tx, prepared, "FAQ update").await?;
+            tx.commit().await?;
             return Err(MaintenanceError::internal(
-                rev.revision
+                failed
+                    .revision
                     .refresh_error
                     .unwrap_or_else(|| "FAQ index refresh failed".into()),
             ));
         }
-    }
+        Some(prepared)
+    } else {
+        None
+    };
 
     let mut tx = pool.begin().await?;
+    let previous_update: DateTime<Utc> = row.try_get("updated_at")?;
+    let updated_at: DateTime<Utc> = sqlx::query_scalar(
+        "UPDATE knowledge_faq_entries
+         SET question = $2, answer = $3, standard_citations = $4, enabled = $5, updated_at = clock_timestamp()
+         WHERE id = $1 AND updated_at = $6
+         RETURNING updated_at",
+    )
+    .bind(faq_id)
+    .bind(new_q)
+    .bind(new_a)
+    .bind(serde_json::json!(&new_citations))
+    .bind(new_enabled)
+    .bind(previous_update)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| MaintenanceError::conflict("FAQ changed during index preparation"))?;
+    if let Some(prepared) = prepared {
+        write_chunk_revision(&mut tx, prepared, "FAQ update").await?;
+    }
     let enable_str = if new_enabled { "enabled" } else { "disabled" };
     sqlx::query(
         "UPDATE knowledge_documents
@@ -655,23 +769,13 @@ pub async fn update_faq_entry(
     .bind(doc_id)
     .bind(enable_str)
     .bind(new_enabled)
-    .bind(format!("FAQ: {}", new_q.chars().take(80).collect::<String>()))
+    .bind(format!(
+        "FAQ: {}",
+        new_q.chars().take(80).collect::<String>()
+    ))
     .execute(&mut *tx)
     .await?;
 
-    let updated_at: DateTime<Utc> = sqlx::query_scalar(
-        "UPDATE knowledge_faq_entries
-         SET question = $2, answer = $3, standard_citations = $4, enabled = $5, updated_at = now()
-         WHERE id = $1
-         RETURNING updated_at",
-    )
-    .bind(faq_id)
-    .bind(new_q)
-    .bind(new_a)
-    .bind(serde_json::json!(&new_citations))
-    .bind(new_enabled)
-    .fetch_one(&mut *tx)
-    .await?;
     tx.commit().await?;
 
     Ok(FaqEntry {
@@ -691,18 +795,16 @@ pub async fn update_faq_entry(
 
 pub async fn delete_faq_entry(
     pool: &PgPool,
-    owner_user_id: Uuid,
-    product_id: Uuid,
-    version_id: Uuid,
+    scope: VersionScope,
     faq_id: Uuid,
 ) -> Result<(), MaintenanceError> {
-    require_owned_version(pool, owner_user_id, product_id, version_id).await?;
+    require_owned_version(pool, scope).await?;
     let mut tx = pool.begin().await?;
     let doc_id: Option<Uuid> = sqlx::query_scalar(
         "DELETE FROM knowledge_faq_entries WHERE id = $1 AND product_version_id = $2 RETURNING document_id",
     )
     .bind(faq_id)
-    .bind(version_id)
+    .bind(scope.version_id)
     .fetch_optional(&mut *tx)
     .await?;
     let doc_id = doc_id.ok_or_else(|| MaintenanceError::not_found("FAQ entry not found"))?;
@@ -734,6 +836,20 @@ pub struct SyncSource {
     pub last_synced_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+fn sync_source_from_row(row: PgRow) -> Result<SyncSource, MaintenanceError> {
+    Ok(SyncSource {
+        id: row.try_get("id")?,
+        product_version_id: row.try_get("product_version_id")?,
+        source_key: row.try_get("source_key")?,
+        display_name: row.try_get("display_name")?,
+        delete_policy: row.try_get("delete_policy")?,
+        cursor: row.try_get("cursor")?,
+        last_synced_at: row.try_get("last_synced_at")?,
+        created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -779,14 +895,12 @@ fn validate_delete_policy(policy: &str) -> Result<&'static str, MaintenanceError
 
 pub async fn register_sync_source(
     pool: &PgPool,
-    owner_user_id: Uuid,
-    product_id: Uuid,
-    version_id: Uuid,
+    scope: VersionScope,
     source_key: &str,
     display_name: &str,
     delete_policy: &str,
 ) -> Result<SyncSource, MaintenanceError> {
-    require_owned_version(pool, owner_user_id, product_id, version_id).await?;
+    require_owned_version(pool, scope).await?;
     let key = source_key.trim();
     let name = display_name.trim();
     if key.is_empty() || name.is_empty() {
@@ -807,33 +921,21 @@ pub async fn register_sync_source(
                    cursor, last_synced_at, created_at, updated_at",
     )
     .bind(id)
-    .bind(version_id)
+    .bind(scope.version_id)
     .bind(key)
     .bind(name)
     .bind(policy)
     .fetch_one(pool)
     .await?;
 
-    Ok(SyncSource {
-        id: row.try_get("id")?,
-        product_version_id: row.try_get("product_version_id")?,
-        source_key: row.try_get("source_key")?,
-        display_name: row.try_get("display_name")?,
-        delete_policy: row.try_get("delete_policy")?,
-        cursor: row.try_get("cursor")?,
-        last_synced_at: row.try_get("last_synced_at")?,
-        created_at: row.try_get("created_at")?,
-        updated_at: row.try_get("updated_at")?,
-    })
+    sync_source_from_row(row)
 }
 
 pub async fn list_sync_sources(
     pool: &PgPool,
-    owner_user_id: Uuid,
-    product_id: Uuid,
-    version_id: Uuid,
+    scope: VersionScope,
 ) -> Result<Vec<SyncSource>, MaintenanceError> {
-    require_owned_version(pool, owner_user_id, product_id, version_id).await?;
+    require_owned_version(pool, scope).await?;
     let rows = sqlx::query(
         "SELECT id, product_version_id, source_key, display_name, delete_policy,
                 cursor, last_synced_at, created_at, updated_at
@@ -841,39 +943,63 @@ pub async fn list_sync_sources(
          WHERE product_version_id = $1
          ORDER BY created_at ASC",
     )
-    .bind(version_id)
+    .bind(scope.version_id)
     .fetch_all(pool)
     .await?;
-    let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
-        out.push(SyncSource {
-            id: row.try_get("id")?,
-            product_version_id: row.try_get("product_version_id")?,
-            source_key: row.try_get("source_key")?,
-            display_name: row.try_get("display_name")?,
-            delete_policy: row.try_get("delete_policy")?,
-            cursor: row.try_get("cursor")?,
-            last_synced_at: row.try_get("last_synced_at")?,
-            created_at: row.try_get("created_at")?,
-            updated_at: row.try_get("updated_at")?,
-        });
+    rows.into_iter().map(sync_source_from_row).collect()
+}
+
+struct SyncBasis {
+    source_id: Uuid,
+    updated_at: DateTime<Utc>,
+}
+
+impl SyncBasis {
+    async fn lock(&self, tx: &mut Transaction<'_, Postgres>) -> Result<(), MaintenanceError> {
+        let current: Option<DateTime<Utc>> = sqlx::query_scalar(
+            "SELECT updated_at FROM knowledge_sync_sources WHERE id=$1 FOR UPDATE",
+        )
+        .bind(self.source_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+        if current != Some(self.updated_at) {
+            return Err(MaintenanceError::conflict(
+                "sync source changed during the batch; refresh and retry",
+            ));
+        }
+        Ok(())
     }
-    Ok(out)
+}
+
+type SyncItemSnapshot = (Uuid, String, Option<Uuid>, String);
+
+async fn sync_item(
+    conn: &mut sqlx::PgConnection,
+    source_id: Uuid,
+    external_id: &str,
+) -> Result<Option<SyncItemSnapshot>, MaintenanceError> {
+    Ok(sqlx::query_as(
+        "SELECT id, content_sha256::text, document_id, status FROM knowledge_sync_items
+         WHERE sync_source_id=$1 AND external_id=$2",
+    )
+    .bind(source_id)
+    .bind(external_id)
+    .fetch_optional(conn)
+    .await?)
 }
 
 pub async fn apply_sync_batch(
     pool: &PgPool,
-    owner_user_id: Uuid,
-    product_id: Uuid,
-    version_id: Uuid,
+    scope: VersionScope,
     source_id: Uuid,
     cursor: &str,
     upserts: &[SyncUpsertItem],
     deletes: &[String],
 ) -> Result<SyncBatchReceipt, MaintenanceError> {
-    require_owned_version(pool, owner_user_id, product_id, version_id).await?;
+    require_owned_version(pool, scope).await?;
+    let version_id = scope.version_id;
     let src_row = sqlx::query(
-        "SELECT id, source_key, delete_policy
+        "SELECT source_key, delete_policy, updated_at
          FROM knowledge_sync_sources
          WHERE id = $1 AND product_version_id = $2",
     )
@@ -884,6 +1010,10 @@ pub async fn apply_sync_batch(
     .ok_or_else(|| MaintenanceError::not_found("sync source not found"))?;
     let source_key: String = src_row.try_get("source_key")?;
     let delete_policy: String = src_row.try_get("delete_policy")?;
+    let basis = SyncBasis {
+        source_id,
+        updated_at: src_row.try_get("updated_at")?,
+    };
     let (vector_on, keyword_on) = version_indexing_flags(pool, version_id).await?;
 
     if vector_on && !upserts.is_empty() && index::embedding_http_configured() {
@@ -892,12 +1022,56 @@ pub async fn apply_sync_batch(
             .map_err(MaintenanceError::conflict)?;
     }
 
-    let mut created = 0usize;
-    let mut unchanged = 0usize;
-    let mut replaced = 0usize;
-    let mut deleted = 0usize;
-    let mut outcomes = Vec::with_capacity(upserts.len() + deletes.len());
+    let mut receipt = SyncBatchReceipt {
+        source_id,
+        source_key,
+        cursor: cursor.to_string(),
+        delete_policy,
+        created: 0,
+        unchanged: 0,
+        replaced: 0,
+        deleted: 0,
+        items: Vec::with_capacity(upserts.len() + deletes.len()),
+    };
+    apply_sync_upserts(
+        pool,
+        version_id,
+        upserts,
+        vector_on,
+        keyword_on,
+        &basis,
+        &mut receipt,
+    )
+    .await?;
+    apply_sync_deletions(pool, deletes, &basis, &mut receipt).await?;
+    let mut tx = pool.begin().await?;
+    basis.lock(&mut tx).await?;
 
+    sqlx::query(
+        "UPDATE knowledge_sync_sources
+         SET cursor = $2, last_synced_at = clock_timestamp(), updated_at = clock_timestamp()
+         WHERE id = $1",
+    )
+    .bind(source_id)
+    .bind(cursor)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    Ok(receipt)
+}
+
+async fn apply_sync_upserts(
+    pool: &PgPool,
+    version_id: Uuid,
+    upserts: &[SyncUpsertItem],
+    vector_on: bool,
+    keyword_on: bool,
+    basis: &SyncBasis,
+    receipt: &mut SyncBatchReceipt,
+) -> Result<(), MaintenanceError> {
+    let source_id = receipt.source_id;
+    let cursor = receipt.cursor.as_str();
     for item in upserts {
         let ext_id = item.external_id.trim();
         let title = item.title.trim();
@@ -908,44 +1082,42 @@ pub async fn apply_sync_batch(
             ));
         }
         let sha = platform::sha256_hex(content.as_bytes());
-        let existing = sqlx::query(
-            "SELECT id, content_sha256, document_id, status
-             FROM knowledge_sync_items
-             WHERE sync_source_id = $1 AND external_id = $2",
-        )
-        .bind(source_id)
-        .bind(ext_id)
-        .fetch_optional(pool)
-        .await?;
+        let mut conn = pool.acquire().await?;
+        let existing = sync_item(&mut conn, source_id, ext_id).await?;
+        drop(conn);
 
-        if let Some(ex) = &existing {
-            let ex_sha: String = ex.try_get("content_sha256")?;
-            let ex_status: String = ex.try_get("status")?;
-            let ex_doc: Option<Uuid> = ex.try_get("document_id")?;
-            if ex_sha == sha && ex_status == "active" && ex_doc.is_some() {
-                sqlx::query(
+        if let Some((item_id, existing_sha, Some(document_id), status)) = &existing
+            && existing_sha == &sha
+            && status == "active"
+        {
+            let mut tx = pool.begin().await?;
+            basis.lock(&mut tx).await?;
+            if sync_item(&mut tx, source_id, ext_id).await? != existing {
+                return Err(MaintenanceError::conflict(
+                    "sync item changed during the batch; refresh and retry",
+                ));
+            }
+            sqlx::query(
                     "UPDATE knowledge_sync_items SET last_cursor = $2, updated_at = now() WHERE id = $1",
                 )
-                .bind(ex.try_get::<Uuid, _>("id")?)
+                .bind(item_id)
                 .bind(cursor)
-                .execute(pool)
+                .execute(&mut *tx)
                 .await?;
-                unchanged += 1;
-                outcomes.push(SyncItemOutcome {
-                    external_id: ext_id.to_string(),
-                    action: "unchanged".into(),
-                    document_id: ex_doc,
-                    previous_document_id: None,
-                    status: "active".into(),
-                    visibility_reason: "idempotent_replay_unchanged".into(),
-                });
-                continue;
-            }
+            tx.commit().await?;
+            receipt.unchanged += 1;
+            receipt.items.push(SyncItemOutcome {
+                external_id: ext_id.to_string(),
+                action: "unchanged".into(),
+                document_id: Some(*document_id),
+                previous_document_id: None,
+                status: "active".into(),
+                visibility_reason: "idempotent_replay_unchanged".into(),
+            });
+            continue;
         }
+        let previous_document_id = existing.as_ref().and_then(|item| item.2);
 
-        let prev_doc_id: Option<Uuid> = existing
-            .as_ref()
-            .and_then(|ex| ex.try_get::<Option<Uuid>, _>("document_id").ok().flatten());
         let doc_id = Uuid::new_v4();
         let chunk_id = Uuid::new_v4();
         let object_ref = platform::object_ref(&sha);
@@ -971,7 +1143,13 @@ pub async fn apply_sync_batch(
         };
 
         let mut tx = pool.begin().await?;
-        if let Some(old_doc) = prev_doc_id {
+        basis.lock(&mut tx).await?;
+        if sync_item(&mut tx, source_id, ext_id).await? != existing {
+            return Err(MaintenanceError::conflict(
+                "sync item changed during the batch; refresh and retry",
+            ));
+        }
+        if let Some(old_doc) = previous_document_id {
             sqlx::query(
                 "UPDATE knowledge_documents
                  SET enable_status = 'disabled', index_ready = false, updated_at = now()
@@ -1036,7 +1214,7 @@ pub async fn apply_sync_batch(
             .await?;
         }
 
-        let is_replace = prev_doc_id.is_some();
+        let is_replace = previous_document_id.is_some();
         let visibility_reason = if is_replace {
             "replaced_previous_revision"
         } else {
@@ -1068,35 +1246,48 @@ pub async fn apply_sync_batch(
         tx.commit().await?;
 
         if is_replace {
-            replaced += 1;
+            receipt.replaced += 1;
         } else {
-            created += 1;
+            receipt.created += 1;
         }
-        outcomes.push(SyncItemOutcome {
+        receipt.items.push(SyncItemOutcome {
             external_id: ext_id.to_string(),
             action: if is_replace { "replaced" } else { "created" }.into(),
             document_id: Some(doc_id),
-            previous_document_id: prev_doc_id,
+            previous_document_id,
             status: "active".into(),
             visibility_reason: visibility_reason.into(),
         });
     }
 
+    Ok(())
+}
+
+async fn apply_sync_deletions(
+    pool: &PgPool,
+    deletes: &[String],
+    basis: &SyncBasis,
+    receipt: &mut SyncBatchReceipt,
+) -> Result<(), MaintenanceError> {
+    let source_id = receipt.source_id;
+    let cursor = receipt.cursor.as_str();
     for raw_ext_id in deletes {
         let ext_id = raw_ext_id.trim();
         if ext_id.is_empty() {
             continue;
         }
+        let mut tx = pool.begin().await?;
+        basis.lock(&mut tx).await?;
         let existing = sqlx::query(
             "SELECT id, document_id FROM knowledge_sync_items
              WHERE sync_source_id = $1 AND external_id = $2",
         )
         .bind(source_id)
         .bind(ext_id)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *tx)
         .await?;
         let Some(ex) = existing else {
-            outcomes.push(SyncItemOutcome {
+            receipt.items.push(SyncItemOutcome {
                 external_id: ext_id.to_string(),
                 action: "not_found".into(),
                 document_id: None,
@@ -1108,38 +1299,33 @@ pub async fn apply_sync_batch(
         };
         let item_id: Uuid = ex.try_get("id")?;
         let doc_id: Option<Uuid> = ex.try_get("document_id")?;
-        let (new_status, visibility_reason) = match delete_policy.as_str() {
-            "soft_delete" => ("deleted_soft", "source_deleted_soft_deleted"),
-            "retain" => ("deleted_retained", "source_deleted_retained_by_policy"),
-            _ => ("deleted_disabled", "source_deleted_disabled_from_live_search"),
-        };
-        let mut tx = pool.begin().await?;
-        if let Some(did) = doc_id {
-            match delete_policy.as_str() {
-                "soft_delete" => {
-                    sqlx::query(
-                        "UPDATE knowledge_documents
+        let (new_status, visibility_reason, document_update) = match receipt.delete_policy.as_str() {
+            "soft_delete" => (
+                "deleted_soft",
+                "source_deleted_soft_deleted",
+                Some(
+                    "UPDATE knowledge_documents
                          SET deleted_at = now(), parse_status = 'deleted', enable_status = 'disabled',
                              index_ready = false, updated_at = now()
                          WHERE id = $1",
-                    )
-                    .bind(did)
-                    .execute(&mut *tx)
-                    .await?;
-                }
-                "disable" => {
-                    sqlx::query(
-                        "UPDATE knowledge_documents
+                ),
+            ),
+            "retain" => ("deleted_retained", "source_deleted_retained_by_policy", None),
+            policy => (
+                "deleted_disabled",
+                "source_deleted_disabled_from_live_search",
+                (policy == "disable").then_some(
+                    "UPDATE knowledge_documents
                          SET enable_status = 'disabled', index_ready = false, updated_at = now()
                          WHERE id = $1",
-                    )
-                    .bind(did)
-                    .execute(&mut *tx)
-                    .await?;
-                }
-                "retain" => {}
-                _ => {}
-            }
+                ),
+            ),
+        };
+        if let (Some(document_id), Some(update)) = (doc_id, document_update) {
+            sqlx::query(update)
+                .bind(document_id)
+                .execute(&mut *tx)
+                .await?;
         }
         sqlx::query(
             "UPDATE knowledge_sync_items
@@ -1154,8 +1340,8 @@ pub async fn apply_sync_batch(
         .await?;
         tx.commit().await?;
 
-        deleted += 1;
-        outcomes.push(SyncItemOutcome {
+        receipt.deleted += 1;
+        receipt.items.push(SyncItemOutcome {
             external_id: ext_id.to_string(),
             action: "deleted".into(),
             document_id: doc_id,
@@ -1165,27 +1351,7 @@ pub async fn apply_sync_batch(
         });
     }
 
-    sqlx::query(
-        "UPDATE knowledge_sync_sources
-         SET cursor = $2, last_synced_at = now(), updated_at = now()
-         WHERE id = $1",
-    )
-    .bind(source_id)
-    .bind(cursor)
-    .execute(pool)
-    .await?;
-
-    Ok(SyncBatchReceipt {
-        source_id,
-        source_key,
-        cursor: cursor.to_string(),
-        delete_policy,
-        created,
-        unchanged,
-        replaced,
-        deleted,
-        items: outcomes,
-    })
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1218,7 +1384,10 @@ mod tests {
     fn delete_policy_validation_and_faq_formatting() {
         assert_eq!(validate_delete_policy("").unwrap(), "disable");
         assert_eq!(validate_delete_policy("disable").unwrap(), "disable");
-        assert_eq!(validate_delete_policy("soft_delete").unwrap(), "soft_delete");
+        assert_eq!(
+            validate_delete_policy("soft_delete").unwrap(),
+            "soft_delete"
+        );
         assert_eq!(validate_delete_policy("retain").unwrap(), "retain");
         assert!(validate_delete_policy("purge").is_err());
         assert_eq!(
@@ -1396,20 +1565,27 @@ mod tests {
         assert_eq!(hit_sib.hits[0].id, c2);
 
         // --- Pillar 2: FAQ entry create, search, update, disable, delete ---
+        let scope = VersionScope {
+            owner_user_id: owner,
+            product_id: pid,
+            version_id: vid,
+        };
         let faq = create_faq_entry(
             &pool,
-            owner,
-            pid,
-            vid,
+            scope,
             "应急响应现场到场SLA多久",
             "北京市内现场到场不超过2小时，远程响应不超过15分钟。",
             &["manual#p1".into()],
         )
         .await
         .unwrap();
-        let faq_hit = crate::search::assembly_pg(&pool, &mk_search("应急响应现场到场SLA多久"), owner)
-            .await
-            .unwrap();
+        let listed_faqs = list_faq_entries(&pool, scope).await.unwrap();
+        assert_eq!(listed_faqs.len(), 1);
+        assert_eq!(listed_faqs[0].id, faq.id);
+        let faq_hit =
+            crate::search::assembly_pg(&pool, &mk_search("应急响应现场到场SLA多久"), owner)
+                .await
+                .unwrap();
         assert_eq!(faq_hit.hits.len(), 1);
         assert_eq!(faq_hit.hits[0].chunk_type, "faq");
         // FAQ is a retrieval clue, not a direct tender primary evidence replacement.
@@ -1417,9 +1593,7 @@ mod tests {
 
         let updated_faq = update_faq_entry(
             &pool,
-            owner,
-            pid,
-            vid,
+            scope,
             faq.id,
             None,
             Some("UpdatedFAQToken777 现场到场不超过90分钟"),
@@ -1434,9 +1608,28 @@ mod tests {
             .unwrap();
         assert_eq!(faq_hit2.hits.len(), 1);
 
-        delete_faq_entry(&pool, owner, pid, vid, faq.id)
+        sqlx::query("ALTER TABLE knowledge_faq_entries ADD CONSTRAINT test_atomic_faq CHECK (answer <> 'AtomicFailureFAQ883')")
+            .execute(&pool).await.unwrap();
+        let failure = update_faq_entry(
+            &pool,
+            scope,
+            faq.id,
+            None,
+            Some("AtomicFailureFAQ883"),
+            None,
+            None,
+        )
+        .await;
+        sqlx::query("ALTER TABLE knowledge_faq_entries DROP CONSTRAINT test_atomic_faq")
+            .execute(&pool)
             .await
             .unwrap();
+        assert!(failure.is_err());
+        let after_failure = list_chunk_revisions(&pool, owner, faq.document_id, faq.chunk_id)
+            .await
+            .unwrap();
+
+        delete_faq_entry(&pool, scope, faq.id).await.unwrap();
         let faq_after_del =
             crate::search::assembly_pg(&pool, &mk_search("UpdatedFAQToken777"), owner)
                 .await
@@ -1446,20 +1639,21 @@ mod tests {
         // --- Pillar 3: External incremental sync (idempotent replay, replace, delete policies) ---
         let src = register_sync_source(
             &pool,
-            owner,
-            pid,
-            vid,
+            scope,
             "confluence-secops",
             "Confluence 安全运维库",
             "disable",
         )
         .await
         .unwrap();
+        let listed_sources = list_sync_sources(&pool, scope).await.unwrap();
+        assert_eq!(
+            serde_json::to_value(listed_sources).unwrap(),
+            serde_json::json!([src]),
+        );
         let batch1 = apply_sync_batch(
             &pool,
-            owner,
-            pid,
-            vid,
+            scope,
             src.id,
             "cursor-001",
             &[SyncUpsertItem {
@@ -1478,9 +1672,7 @@ mod tests {
         // Replay identical batch -> strictly idempotent, 0 duplicates!
         let replay = apply_sync_batch(
             &pool,
-            owner,
-            pid,
-            vid,
+            scope,
             src.id,
             "cursor-001",
             &[SyncUpsertItem {
@@ -1499,9 +1691,7 @@ mod tests {
         // Replace content -> old doc disabled, new doc searchable, previous_document_id recorded!
         let batch2 = apply_sync_batch(
             &pool,
-            owner,
-            pid,
-            vid,
+            scope,
             src.id,
             "cursor-002",
             &[SyncUpsertItem {
@@ -1534,9 +1724,7 @@ mod tests {
         // Delete item under policy='disable' -> excluded from live search with explainable reason!
         let batch3 = apply_sync_batch(
             &pool,
-            owner,
-            pid,
-            vid,
+            scope,
             src.id,
             "cursor-003",
             &[],
@@ -1559,22 +1747,12 @@ mod tests {
         );
 
         // Retain policy keeps item searchable with explicit visibility_reason!
-        let src_retain = register_sync_source(
-            &pool,
-            owner,
-            pid,
-            vid,
-            "archive-kb",
-            "保留策略库",
-            "retain",
-        )
-        .await
-        .unwrap();
+        let src_retain = register_sync_source(&pool, scope, "archive-kb", "保留策略库", "retain")
+            .await
+            .unwrap();
         apply_sync_batch(
             &pool,
-            owner,
-            pid,
-            vid,
+            scope,
             src_retain.id,
             "r-1",
             &[SyncUpsertItem {
@@ -1588,9 +1766,7 @@ mod tests {
         .unwrap();
         let del_retain = apply_sync_batch(
             &pool,
-            owner,
-            pid,
-            vid,
+            scope,
             src_retain.id,
             "r-2",
             &[],
@@ -1610,6 +1786,172 @@ mod tests {
                 .hits
                 .len(),
             1
+        );
+
+        let soft_source = register_sync_source(
+            &pool,
+            scope,
+            &src_retain.source_key,
+            &src_retain.display_name,
+            "soft_delete",
+        )
+        .await
+        .unwrap();
+        let soft_delete = apply_sync_batch(
+            &pool,
+            scope,
+            soft_source.id,
+            "r-3",
+            &[],
+            &["doc-keep".into()],
+        )
+        .await
+        .unwrap();
+        assert_eq!(soft_delete.deleted, 1);
+        let item = &soft_delete.items[0];
+        assert_eq!(item.status, "deleted_soft");
+        assert_eq!(item.visibility_reason, "source_deleted_soft_deleted");
+        let state: (String, String, bool, bool) = sqlx::query_as(
+            "SELECT parse_status, enable_status, index_ready, deleted_at IS NOT NULL
+             FROM knowledge_documents WHERE id = $1",
+        )
+        .bind(item.document_id.unwrap())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(state, ("deleted".into(), "disabled".into(), false, true));
+
+        let valid = SyncUpsertItem {
+            external_id: "page-partial-batch".into(),
+            title: "Partial batch document".into(),
+            content: "Persisted before a later item fails".into(),
+        };
+        let invalid = SyncUpsertItem {
+            external_id: " ".into(),
+            ..valid.clone()
+        };
+        let deletes = [valid.external_id.clone()];
+        let failure = apply_sync_batch(
+            &pool,
+            scope,
+            src.id,
+            "partial-cursor",
+            &[valid.clone(), invalid],
+            &deletes,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(failure.code, "VALIDATION");
+        let cursors_and_status: (String, String, String) = sqlx::query_as(
+            "SELECT item.last_cursor, source.cursor, item.status
+             FROM knowledge_sync_items item
+             JOIN knowledge_sync_sources source ON source.id = item.sync_source_id
+             WHERE source.id = $1 AND item.external_id = $2",
+        )
+        .bind(src.id)
+        .bind(&valid.external_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            cursors_and_status,
+            (
+                "partial-cursor".into(),
+                "cursor-003".into(),
+                "active".into()
+            )
+        );
+
+        let retry = apply_sync_batch(&pool, scope, src.id, "retry-cursor", &[valid], &deletes)
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                retry.created,
+                retry.unchanged,
+                retry.replaced,
+                retry.deleted
+            ),
+            (0, 1, 0, 1)
+        );
+        assert_eq!(retry.items[0].action, "unchanged");
+        assert_eq!(retry.items[1].action, "deleted");
+        let cursor: String =
+            sqlx::query_scalar("SELECT cursor FROM knowledge_sync_sources WHERE id = $1")
+                .bind(src.id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(cursor, "retry-cursor");
+
+        let current: Uuid = sqlx::query_scalar(
+            "SELECT document_id FROM knowledge_sync_items WHERE sync_source_id=$1 AND external_id='page-100'",
+        ).bind(src.id).fetch_one(&pool).await.unwrap();
+        let mut blocker = pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM knowledge_documents WHERE id=$1 FOR UPDATE")
+            .bind(current)
+            .execute(&mut *blocker)
+            .await
+            .unwrap();
+        let replace = |cursor: &'static str| {
+            let pool = pool.clone();
+            let source = src.id;
+            tokio::spawn(async move {
+                apply_sync_batch(
+                    &pool,
+                    scope,
+                    source,
+                    cursor,
+                    &[SyncUpsertItem {
+                        external_id: "page-100".into(),
+                        title: "Concurrent replacement".into(),
+                        content: cursor.into(),
+                    }],
+                    &[],
+                )
+                .await
+            })
+        };
+        let first = replace("concurrent alpha");
+        let second = replace("concurrent beta");
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let blocked: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock'
+                     AND (query LIKE 'UPDATE knowledge_documents%' OR query LIKE 'SELECT updated_at FROM knowledge_sync_sources%')",
+                ).fetch_one(&pool).await.unwrap();
+                if blocked >= 2 || blocked == 1 && (first.is_finished() || second.is_finished()) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }).await.unwrap();
+        blocker.commit().await.unwrap();
+        let outcomes = [first.await.unwrap(), second.await.unwrap()];
+        assert_eq!(
+            outcomes
+                .iter()
+                .find_map(|outcome| outcome.as_ref().err())
+                .map(|error| error.code),
+            Some("CONFLICT")
+        );
+        let visible: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM knowledge_documents WHERE product_version_id=$1
+             AND title='Concurrent replacement' AND enable_status='enabled' AND index_ready",
+        )
+        .bind(vid)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            (
+                after_failure.current_content.contains("UpdatedFAQToken777"),
+                after_failure.revisions.len(),
+                outcomes.iter().filter(|outcome| outcome.is_ok()).count(),
+                visible
+            ),
+            (true, 1, 1, 1),
+            "FAQ content preserved, committed FAQ revisions, successful concurrent batches, visible replacements"
         );
     }
 }

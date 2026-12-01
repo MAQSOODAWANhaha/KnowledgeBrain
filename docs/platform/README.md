@@ -11,7 +11,7 @@
 
 ### 拥有
 
-- LDAP/本地登录、JWT 与 API Key 身份认证；业务服务按创建人校验资源归属，API Key 沿用所属用户身份。
+- LDAP/本地登录、JWT 与 API Key 身份认证。用户与密钥持久化由 [platform/auth](../../crates/platform/src/auth/identity.rs) 管理，HTTP 认证和凭据入口由 [API identity](../../crates/api/src/http/identity.rs) 管理。业务服务按创建人校验资源归属，API Key 沿用所属用户身份。
 - API / worker / retention / docreader 进程拓扑与队列注册；Oxana 负责 transport retry / resurrection / dead queue；招标模型调用租约与回执由 Python 维护，不镜像 Oxana 状态。
 - 通用审计事件（`platform_audit_events`）；实际命令的幂等结果归各业务持久化模块。
 - `ObjectRegistry`（`platform_objects`）、不可变 deletion identity、Oxana typed retention job 与 owner-fenced 删除回执。
