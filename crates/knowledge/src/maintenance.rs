@@ -777,6 +777,51 @@ fn validate_delete_policy(policy: &str) -> Result<&'static str, MaintenanceError
     }
 }
 
+struct SourceDeleteEffect {
+    status: &'static str,
+    visibility_reason: &'static str,
+    /// `None` leaves the live document row unchanged.
+    document_sql: Option<&'static str>,
+}
+
+/// Sync-item status and optional document update for one stored delete policy.
+/// Registration and the column check only store `disable`, `soft_delete`, and
+/// `retain`. Any other value still marks the sync item disabled, but does not
+/// rewrite the document; only the explicit `disable` policy does that.
+fn source_delete_effect(policy: &str) -> SourceDeleteEffect {
+    match policy {
+        "soft_delete" => SourceDeleteEffect {
+            status: "deleted_soft",
+            visibility_reason: "source_deleted_soft_deleted",
+            document_sql: Some(
+                "UPDATE knowledge_documents
+                 SET deleted_at = now(), parse_status = 'deleted', enable_status = 'disabled',
+                     index_ready = false, updated_at = now()
+                 WHERE id = $1",
+            ),
+        },
+        "retain" => SourceDeleteEffect {
+            status: "deleted_retained",
+            visibility_reason: "source_deleted_retained_by_policy",
+            document_sql: None,
+        },
+        "disable" => SourceDeleteEffect {
+            status: "deleted_disabled",
+            visibility_reason: "source_deleted_disabled_from_live_search",
+            document_sql: Some(
+                "UPDATE knowledge_documents
+                 SET enable_status = 'disabled', index_ready = false, updated_at = now()
+                 WHERE id = $1",
+            ),
+        },
+        _ => SourceDeleteEffect {
+            status: "deleted_disabled",
+            visibility_reason: "source_deleted_disabled_from_live_search",
+            document_sql: None,
+        },
+    }
+}
+
 pub async fn register_sync_source(
     pool: &PgPool,
     owner_user_id: Uuid,
@@ -1108,38 +1153,10 @@ pub async fn apply_sync_batch(
         };
         let item_id: Uuid = ex.try_get("id")?;
         let doc_id: Option<Uuid> = ex.try_get("document_id")?;
-        let (new_status, visibility_reason) = match delete_policy.as_str() {
-            "soft_delete" => ("deleted_soft", "source_deleted_soft_deleted"),
-            "retain" => ("deleted_retained", "source_deleted_retained_by_policy"),
-            _ => ("deleted_disabled", "source_deleted_disabled_from_live_search"),
-        };
+        let effect = source_delete_effect(delete_policy.as_str());
         let mut tx = pool.begin().await?;
-        if let Some(did) = doc_id {
-            match delete_policy.as_str() {
-                "soft_delete" => {
-                    sqlx::query(
-                        "UPDATE knowledge_documents
-                         SET deleted_at = now(), parse_status = 'deleted', enable_status = 'disabled',
-                             index_ready = false, updated_at = now()
-                         WHERE id = $1",
-                    )
-                    .bind(did)
-                    .execute(&mut *tx)
-                    .await?;
-                }
-                "disable" => {
-                    sqlx::query(
-                        "UPDATE knowledge_documents
-                         SET enable_status = 'disabled', index_ready = false, updated_at = now()
-                         WHERE id = $1",
-                    )
-                    .bind(did)
-                    .execute(&mut *tx)
-                    .await?;
-                }
-                "retain" => {}
-                _ => {}
-            }
+        if let (Some(did), Some(sql)) = (doc_id, effect.document_sql) {
+            sqlx::query(sql).bind(did).execute(&mut *tx).await?;
         }
         sqlx::query(
             "UPDATE knowledge_sync_items
@@ -1147,8 +1164,8 @@ pub async fn apply_sync_batch(
              WHERE id = $1",
         )
         .bind(item_id)
-        .bind(new_status)
-        .bind(visibility_reason)
+        .bind(effect.status)
+        .bind(effect.visibility_reason)
         .bind(cursor)
         .execute(&mut *tx)
         .await?;
@@ -1160,8 +1177,8 @@ pub async fn apply_sync_batch(
             action: "deleted".into(),
             document_id: doc_id,
             previous_document_id: None,
-            status: new_status.into(),
-            visibility_reason: visibility_reason.into(),
+            status: effect.status.into(),
+            visibility_reason: effect.visibility_reason.into(),
         });
     }
 
