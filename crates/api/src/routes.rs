@@ -2999,9 +2999,11 @@ async fn patch_faq(
     let pool = pg().await?;
     let entry = knowledge::maintenance::update_faq_entry(
         &pool,
-        actor.user_id(),
-        product_id,
-        version_id,
+        knowledge::maintenance::VersionScope {
+            owner_user_id: actor.user_id(),
+            product_id,
+            version_id,
+        },
         faq_id,
         body.question.as_deref(),
         body.answer.as_deref(),
@@ -3096,9 +3098,11 @@ async fn apply_sync(
     let pool = pg().await?;
     let receipt = knowledge::maintenance::apply_sync_batch(
         &pool,
-        actor.user_id(),
-        product_id,
-        version_id,
+        knowledge::maintenance::VersionScope {
+            owner_user_id: actor.user_id(),
+            product_id,
+            version_id,
+        },
         source_id,
         &body.cursor,
         &body.upserts,

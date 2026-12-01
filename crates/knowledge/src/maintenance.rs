@@ -581,17 +581,27 @@ pub async fn list_faq_entries(
     Ok(out)
 }
 
+#[derive(Clone, Copy)]
+pub struct VersionScope {
+    pub owner_user_id: Uuid,
+    pub product_id: Uuid,
+    pub version_id: Uuid,
+}
+
 pub async fn update_faq_entry(
     pool: &PgPool,
-    owner_user_id: Uuid,
-    product_id: Uuid,
-    version_id: Uuid,
+    scope: VersionScope,
     faq_id: Uuid,
     question: Option<&str>,
     answer: Option<&str>,
     standard_citations: Option<&[String]>,
     enabled: Option<bool>,
 ) -> Result<FaqEntry, MaintenanceError> {
+    let VersionScope {
+        owner_user_id,
+        product_id,
+        version_id,
+    } = scope;
     require_owned_version(pool, owner_user_id, product_id, version_id).await?;
     let row = sqlx::query(
         "SELECT id, product_version_id, document_id, chunk_id, question, answer,
@@ -1095,14 +1105,17 @@ async fn upsert_sync_item(
 
 pub async fn apply_sync_batch(
     pool: &PgPool,
-    owner_user_id: Uuid,
-    product_id: Uuid,
-    version_id: Uuid,
+    scope: VersionScope,
     source_id: Uuid,
     cursor: &str,
     upserts: &[SyncUpsertItem],
     deletes: &[String],
 ) -> Result<SyncBatchReceipt, MaintenanceError> {
+    let VersionScope {
+        owner_user_id,
+        product_id,
+        version_id,
+    } = scope;
     require_owned_version(pool, owner_user_id, product_id, version_id).await?;
     let src_row = sqlx::query(
         "SELECT id, source_key, delete_policy
@@ -1448,11 +1461,14 @@ mod tests {
         // FAQ is a retrieval clue, not a direct tender primary evidence replacement.
         assert!(!faq_hit.hits[0].evidence.as_ref().unwrap().usable);
 
+        let scope = VersionScope {
+            owner_user_id: owner,
+            product_id: pid,
+            version_id: vid,
+        };
         let updated_faq = update_faq_entry(
             &pool,
-            owner,
-            pid,
-            vid,
+            scope,
             faq.id,
             None,
             Some("UpdatedFAQToken777 现场到场不超过90分钟"),
@@ -1490,9 +1506,7 @@ mod tests {
         .unwrap();
         let batch1 = apply_sync_batch(
             &pool,
-            owner,
-            pid,
-            vid,
+            scope,
             src.id,
             "cursor-001",
             &[SyncUpsertItem {
@@ -1511,9 +1525,7 @@ mod tests {
         // Replay identical batch -> strictly idempotent, 0 duplicates!
         let replay = apply_sync_batch(
             &pool,
-            owner,
-            pid,
-            vid,
+            scope,
             src.id,
             "cursor-001",
             &[SyncUpsertItem {
@@ -1532,9 +1544,7 @@ mod tests {
         // Replace content -> old doc disabled, new doc searchable, previous_document_id recorded!
         let batch2 = apply_sync_batch(
             &pool,
-            owner,
-            pid,
-            vid,
+            scope,
             src.id,
             "cursor-002",
             &[SyncUpsertItem {
@@ -1567,9 +1577,7 @@ mod tests {
         // Delete item under policy='disable' -> excluded from live search with explainable reason!
         let batch3 = apply_sync_batch(
             &pool,
-            owner,
-            pid,
-            vid,
+            scope,
             src.id,
             "cursor-003",
             &[],
@@ -1605,9 +1613,7 @@ mod tests {
         .unwrap();
         apply_sync_batch(
             &pool,
-            owner,
-            pid,
-            vid,
+            scope,
             src_retain.id,
             "r-1",
             &[SyncUpsertItem {
@@ -1621,9 +1627,7 @@ mod tests {
         .unwrap();
         let del_retain = apply_sync_batch(
             &pool,
-            owner,
-            pid,
-            vid,
+            scope,
             src_retain.id,
             "r-2",
             &[],
