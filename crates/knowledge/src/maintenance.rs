@@ -832,6 +832,20 @@ fn source_delete_effect(policy: &str) -> SourceDeleteEffect {
     }
 }
 
+fn sync_source_from_row(row: &sqlx::postgres::PgRow) -> Result<SyncSource, MaintenanceError> {
+    Ok(SyncSource {
+        id: row.try_get("id")?,
+        product_version_id: row.try_get("product_version_id")?,
+        source_key: row.try_get("source_key")?,
+        display_name: row.try_get("display_name")?,
+        delete_policy: row.try_get("delete_policy")?,
+        cursor: row.try_get("cursor")?,
+        last_synced_at: row.try_get("last_synced_at")?,
+        created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
+    })
+}
+
 pub async fn register_sync_source(
     pool: &PgPool,
     owner_user_id: Uuid,
@@ -869,17 +883,7 @@ pub async fn register_sync_source(
     .fetch_one(pool)
     .await?;
 
-    Ok(SyncSource {
-        id: row.try_get("id")?,
-        product_version_id: row.try_get("product_version_id")?,
-        source_key: row.try_get("source_key")?,
-        display_name: row.try_get("display_name")?,
-        delete_policy: row.try_get("delete_policy")?,
-        cursor: row.try_get("cursor")?,
-        last_synced_at: row.try_get("last_synced_at")?,
-        created_at: row.try_get("created_at")?,
-        updated_at: row.try_get("updated_at")?,
-    })
+    sync_source_from_row(&row)
 }
 
 pub async fn list_sync_sources(
@@ -901,17 +905,7 @@ pub async fn list_sync_sources(
     .await?;
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
-        out.push(SyncSource {
-            id: row.try_get("id")?,
-            product_version_id: row.try_get("product_version_id")?,
-            source_key: row.try_get("source_key")?,
-            display_name: row.try_get("display_name")?,
-            delete_policy: row.try_get("delete_policy")?,
-            cursor: row.try_get("cursor")?,
-            last_synced_at: row.try_get("last_synced_at")?,
-            created_at: row.try_get("created_at")?,
-            updated_at: row.try_get("updated_at")?,
-        });
+        out.push(sync_source_from_row(&row)?);
     }
     Ok(out)
 }
