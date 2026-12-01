@@ -401,6 +401,32 @@ async fn require_owned_version(
     Ok(())
 }
 
+/// Insert the embedding for a chunk that has no row yet.
+/// Revision refresh updates an existing row and must not use this statement.
+async fn insert_chunk_embedding(
+    conn: &mut sqlx::PgConnection,
+    chunk_id: Uuid,
+    version_id: Uuid,
+    document_id: Uuid,
+    vector: &[f32],
+    index_text: &str,
+) -> Result<(), MaintenanceError> {
+    let lit = vector_literal(vector);
+    sqlx::query(
+        "INSERT INTO knowledge_chunk_embeddings
+            (chunk_id, product_version_id, document_id, embedding, tsv, content)
+         VALUES ($1,$2,$3,CAST($4 AS vector),to_tsvector('simple',$5),$5)",
+    )
+    .bind(chunk_id)
+    .bind(version_id)
+    .bind(document_id)
+    .bind(&lit)
+    .bind(index_text)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
 pub async fn create_faq_entry(
     pool: &PgPool,
     owner_user_id: Uuid,
@@ -494,19 +520,7 @@ pub async fn create_faq_entry(
     .await?;
 
     if vector_on || keyword_on {
-        let lit = vector_literal(&vector);
-        sqlx::query(
-            "INSERT INTO knowledge_chunk_embeddings
-                (chunk_id, product_version_id, document_id, embedding, tsv, content)
-             VALUES ($1,$2,$3,CAST($4 AS vector),to_tsvector('simple',$5),$5)",
-        )
-        .bind(chunk_id)
-        .bind(version_id)
-        .bind(doc_id)
-        .bind(&lit)
-        .bind(&index_text)
-        .execute(&mut *tx)
-        .await?;
+        insert_chunk_embedding(&mut tx, chunk_id, version_id, doc_id, &vector, &index_text).await?;
     }
 
     let citations_json = serde_json::json!(standard_citations);
@@ -1041,19 +1055,7 @@ async fn upsert_sync_item(
     .await?;
 
     if vector_on || keyword_on {
-        let lit = vector_literal(&vector);
-        sqlx::query(
-            "INSERT INTO knowledge_chunk_embeddings
-                (chunk_id, product_version_id, document_id, embedding, tsv, content)
-             VALUES ($1,$2,$3,CAST($4 AS vector),to_tsvector('simple',$5),$5)",
-        )
-        .bind(chunk_id)
-        .bind(version_id)
-        .bind(doc_id)
-        .bind(&lit)
-        .bind(&index_text)
-        .execute(&mut *tx)
-        .await?;
+        insert_chunk_embedding(&mut tx, chunk_id, version_id, doc_id, &vector, &index_text).await?;
     }
 
     let is_replace = prev_doc_id.is_some();
