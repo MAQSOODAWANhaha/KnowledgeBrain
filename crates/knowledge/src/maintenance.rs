@@ -495,7 +495,31 @@ async fn insert_chunk_embedding(
     Ok(())
 }
 
-pub async fn create_faq_entry(
+struct NewFaqDraft {
+    owner_user_id: Uuid,
+    version_id: Uuid,
+    faq_id: Uuid,
+    doc_id: Uuid,
+    chunk_id: Uuid,
+    question: String,
+    answer: String,
+    content: String,
+    sha: String,
+    object_ref: String,
+    title: String,
+    file_name: String,
+    end_at: i32,
+    index_text: String,
+    vector: Vec<f32>,
+    vector_on: bool,
+    keyword_on: bool,
+    standard_citations: Vec<String>,
+}
+
+/// Validate one FAQ and embed its index text before any row is written.
+/// An embedding or model-freeze failure aborts here. Chunk revision is different:
+/// it still records a failed refresh and leaves the live chunk unchanged.
+async fn prepare_new_faq(
     pool: &PgPool,
     owner_user_id: Uuid,
     product_id: Uuid,
@@ -503,7 +527,7 @@ pub async fn create_faq_entry(
     question: &str,
     answer: &str,
     standard_citations: &[String],
-) -> Result<FaqEntry, MaintenanceError> {
+) -> Result<NewFaqDraft, MaintenanceError> {
     require_owned_version(pool, owner_user_id, product_id, version_id).await?;
     let q = question.trim();
     let a = answer.trim();
@@ -547,6 +571,51 @@ pub async fn create_faq_entry(
         Vec::new()
     };
 
+    Ok(NewFaqDraft {
+        owner_user_id,
+        version_id,
+        faq_id,
+        doc_id,
+        chunk_id,
+        question: q.to_string(),
+        answer: a.to_string(),
+        content,
+        sha,
+        object_ref,
+        title,
+        file_name,
+        end_at: chunk.end_at,
+        index_text,
+        vector,
+        vector_on,
+        keyword_on,
+        standard_citations: standard_citations.to_vec(),
+    })
+}
+
+/// Insert the manual FAQ document, its single chunk, and the FAQ row.
+async fn insert_new_faq(pool: &PgPool, draft: NewFaqDraft) -> Result<FaqEntry, MaintenanceError> {
+    let NewFaqDraft {
+        owner_user_id,
+        version_id,
+        faq_id,
+        doc_id,
+        chunk_id,
+        question,
+        answer,
+        content,
+        sha,
+        object_ref,
+        title,
+        file_name,
+        end_at,
+        index_text,
+        vector,
+        vector_on,
+        keyword_on,
+        standard_citations,
+    } = draft;
+
     let mut tx = pool.begin().await?;
     sqlx::query(
         "INSERT INTO knowledge_documents (
@@ -582,8 +651,8 @@ pub async fn create_faq_entry(
     .bind(version_id)
     .bind(doc_id)
     .bind(&content)
-    .bind(chunk.end_at)
-    .bind(serde_json::json!([q]))
+    .bind(end_at)
+    .bind(serde_json::json!([question.as_str()]))
     .execute(&mut *tx)
     .await?;
 
@@ -591,7 +660,7 @@ pub async fn create_faq_entry(
         insert_chunk_embedding(&mut tx, chunk_id, version_id, doc_id, &vector, &index_text).await?;
     }
 
-    let citations_json = serde_json::json!(standard_citations);
+    let citations_json = serde_json::json!(standard_citations.as_slice());
     let ts = sqlx::query(
         "INSERT INTO knowledge_faq_entries (
             id, product_version_id, document_id, chunk_id, question, answer,
@@ -603,8 +672,8 @@ pub async fn create_faq_entry(
     .bind(version_id)
     .bind(doc_id)
     .bind(chunk_id)
-    .bind(q)
-    .bind(a)
+    .bind(&question)
+    .bind(&answer)
     .bind(&citations_json)
     .bind(owner_user_id)
     .fetch_one(&mut *tx)
@@ -616,14 +685,36 @@ pub async fn create_faq_entry(
         product_version_id: version_id,
         document_id: doc_id,
         chunk_id,
-        question: q.to_string(),
-        answer: a.to_string(),
-        standard_citations: standard_citations.to_vec(),
+        question,
+        answer,
+        standard_citations,
         enabled: true,
         created_by: owner_user_id,
         created_at: ts.try_get("created_at")?,
         updated_at: ts.try_get("updated_at")?,
     })
+}
+
+pub async fn create_faq_entry(
+    pool: &PgPool,
+    owner_user_id: Uuid,
+    product_id: Uuid,
+    version_id: Uuid,
+    question: &str,
+    answer: &str,
+    standard_citations: &[String],
+) -> Result<FaqEntry, MaintenanceError> {
+    let draft = prepare_new_faq(
+        pool,
+        owner_user_id,
+        product_id,
+        version_id,
+        question,
+        answer,
+        standard_citations,
+    )
+    .await?;
+    insert_new_faq(pool, draft).await
 }
 
 pub async fn list_faq_entries(
