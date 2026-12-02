@@ -784,82 +784,38 @@ pub async fn matching_pg(
         keys.truncate(50);
         by_product.retain(|k, _| keys.contains(k));
     }
-    for (pid, vers) in by_product {
+    for (product_id, versions) in by_product {
         let mut best: Option<Candidate> = None;
-        let pname = vers
+        let product_title = versions
             .first()
-            .map(|v| v.product_name.clone())
+            .map(|version| version.product_name.clone())
             .unwrap_or_default();
-        for v in &vers {
-            let mut req_results = Vec::new();
-            let mut weighted = 0.0;
-            let mut wsum = 0.0;
-            let mut hit_w = 0.0;
-            let mut unmet = Vec::new();
-            for r in &requirements {
-                let mut hits =
-                    match pg_version_hits(pool, v.version_id, &v.emb, &r.text, req, &r.tag_ids)
-                        .await
-                    {
-                        Ok(h) => h,
-                        Err(e) => {
-                            warnings.push(e.message);
-                            Vec::new()
-                        }
-                    };
-                if req.include_library || r.use_library {
-                    for lid in &lib_ids {
-                        match pg_version_hits(pool, *lid, &v.emb, &r.text, req, &r.tag_ids).await {
-                            Ok(mut extra) => hits.append(&mut extra),
-                            Err(e) => warnings.push(e.message),
-                        }
-                    }
-                }
-                hits.sort_by(|a, b| {
-                    b.score
-                        .partial_cmp(&a.score)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                });
-                hits.truncate(req.match_count.max(1));
-                let score = hits.first().map(|h| h.score).unwrap_or(0.0);
-                let hit = score > 0.0;
-                if r.must && !hit {
-                    unmet.push(r.id.clone());
-                }
-                weighted += r.weight * score;
-                wsum += r.weight;
-                if hit {
-                    hit_w += r.weight;
-                }
-                req_results.push(ReqResult {
-                    id: r.id.clone(),
-                    hit,
-                    score,
-                    hits,
-                });
-            }
-            let score = if wsum == 0.0 { 0.0 } else { weighted / wsum };
-            let coverage = if wsum == 0.0 { 0.0 } else { hit_w / wsum };
-            let cand = Candidate {
-                product_id: pid,
-                product_title: pname.clone(),
-                matched_version_id: v.version_id,
-                matched_version_label: v.version_label.clone(),
-                score,
-                coverage,
-                unmet_must: unmet,
-                requirements: req_results,
-            };
+        for version in &versions {
+            let (candidate, version_warnings) = candidate_for_version(
+                pool,
+                MatchingVersion {
+                    product_id,
+                    product_title: &product_title,
+                    version_id: version.version_id,
+                    version_label: &version.version_label,
+                    embedding_model_id: &version.emb,
+                },
+                &requirements,
+                req,
+                &lib_ids,
+            )
+            .await;
+            warnings.extend(version_warnings);
             let replace = match &best {
                 None => true,
-                Some(b) => cand.score > b.score,
+                Some(current) => candidate.score > current.score,
             };
             if replace {
-                best = Some(cand);
+                best = Some(candidate);
             }
         }
-        if let Some(c) = best {
-            candidates.push(c);
+        if let Some(candidate) = best {
+            candidates.push(candidate);
         }
     }
     candidates.sort_by(|a, b| {
@@ -882,6 +838,110 @@ pub async fn matching_pg(
         clauses: Vec::new(),
         warnings,
     })
+}
+
+struct MatchingVersion<'a> {
+    product_id: Uuid,
+    product_title: &'a str,
+    version_id: Uuid,
+    version_label: &'a str,
+    embedding_model_id: &'a str,
+}
+
+async fn candidate_for_version(
+    pool: &sqlx::PgPool,
+    version: MatchingVersion<'_>,
+    requirements: &[Requirement],
+    req: &SearchRequest,
+    library_version_ids: &[Uuid],
+) -> (Candidate, Vec<String>) {
+    let mut warnings = Vec::new();
+    let mut requirement_results = Vec::new();
+    let mut weighted = 0.0;
+    let mut weight_sum = 0.0;
+    let mut hit_weight = 0.0;
+    let mut unmet_must = Vec::new();
+    for requirement in requirements {
+        let mut hits = match pg_version_hits(
+            pool,
+            version.version_id,
+            version.embedding_model_id,
+            &requirement.text,
+            req,
+            &requirement.tag_ids,
+        )
+        .await
+        {
+            Ok(hits) => hits,
+            Err(error) => {
+                warnings.push(error.message);
+                Vec::new()
+            }
+        };
+        if req.include_library || requirement.use_library {
+            for library_version_id in library_version_ids {
+                match pg_version_hits(
+                    pool,
+                    *library_version_id,
+                    version.embedding_model_id,
+                    &requirement.text,
+                    req,
+                    &requirement.tag_ids,
+                )
+                .await
+                {
+                    Ok(mut extra) => hits.append(&mut extra),
+                    Err(error) => warnings.push(error.message),
+                }
+            }
+        }
+        hits.sort_by(|left, right| {
+            right
+                .score
+                .partial_cmp(&left.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        hits.truncate(req.match_count.max(1));
+        let score = hits.first().map(|hit| hit.score).unwrap_or(0.0);
+        let hit = score > 0.0;
+        if requirement.must && !hit {
+            unmet_must.push(requirement.id.clone());
+        }
+        weighted += requirement.weight * score;
+        weight_sum += requirement.weight;
+        if hit {
+            hit_weight += requirement.weight;
+        }
+        requirement_results.push(ReqResult {
+            id: requirement.id.clone(),
+            hit,
+            score,
+            hits,
+        });
+    }
+    let score = if weight_sum == 0.0 {
+        0.0
+    } else {
+        weighted / weight_sum
+    };
+    let coverage = if weight_sum == 0.0 {
+        0.0
+    } else {
+        hit_weight / weight_sum
+    };
+    (
+        Candidate {
+            product_id: version.product_id,
+            product_title: version.product_title.to_string(),
+            matched_version_id: version.version_id,
+            matched_version_label: version.version_label.to_string(),
+            score,
+            coverage,
+            unmet_must,
+            requirements: requirement_results,
+        },
+        warnings,
+    )
 }
 
 async fn check_product_line_thresholds_pg(
