@@ -657,33 +657,104 @@ pub async fn matching_pg(
     if req.scope.as_deref() == Some("company") {
         return matching_company_pg(pool, req, owner_user_id).await;
     }
-    let scoped_lines = req.scope.as_deref() == Some("product_lines");
-    let workspace_id = if scoped_lines {
-        req.workspace_id.unwrap_or(Uuid::nil())
-    } else {
-        req.workspace_id.ok_or(SearchError {
+    let target = matching_target(req)?;
+    if let MatchingTarget::Workspace(workspace_id) = target {
+        require_owned_workspace(pool, workspace_id, owner_user_id).await?;
+    }
+    let requirements = resolve_matching_requirements(pool, req, target).await?;
+    let all_active = req.version_scope == "all_active";
+    if matches!(target, MatchingTarget::ProductLines) {
+        check_product_line_thresholds_pg(pool, owner_user_id).await?;
+    }
+    let versions = load_matching_product_versions(
+        pool,
+        matching_version_scope(target, owner_user_id, all_active),
+        &req.product_ids,
+    )
+    .await?;
+    let mut seen_embedding = None;
+    for version in &versions {
+        require_same_embedding_model(&mut seen_embedding, &version.embedding_model_id)?;
+    }
+    let library_ids =
+        matching_library_versions(pool, req, target, &requirements, &mut seen_embedding).await?;
+    let (candidates, warnings) =
+        best_candidates_by_product(pool, req, target, &requirements, versions, &library_ids).await;
+    finish_matching(candidates, warnings)
+}
+
+/// Product-line matching has no workspace. Every other non-company scope names one.
+#[derive(Clone, Copy)]
+enum MatchingTarget {
+    ProductLines,
+    Workspace(Uuid),
+}
+
+fn matching_target(req: &SearchRequest) -> Result<MatchingTarget, SearchError> {
+    if req.scope.as_deref() == Some("product_lines") {
+        return Ok(MatchingTarget::ProductLines);
+    }
+    req.workspace_id
+        .map(MatchingTarget::Workspace)
+        .ok_or(SearchError {
             code: "VALIDATION",
             message: "workspace required".into(),
-        })?
-    };
-    if !scoped_lines {
-        let owned: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM knowledge_workspaces WHERE id=$1 AND owner_user_id=$2 AND deleted_at IS NULL)",
-        ).bind(workspace_id).bind(owner_user_id).fetch_one(pool).await.map_err(|e| SearchError {
-            code: "INTERNAL", message: e.to_string(),
-        })?;
-        if !owned {
-            return Err(SearchError {
-                code: "NOT_FOUND",
-                message: "workspace not found".into(),
-            });
-        }
+        })
+}
+
+fn matching_version_scope(
+    target: MatchingTarget,
+    owner_user_id: Uuid,
+    all_active: bool,
+) -> MatchingVersionScope {
+    match target {
+        MatchingTarget::ProductLines => MatchingVersionScope::ProductLines {
+            owner_user_id,
+            all_active,
+        },
+        MatchingTarget::Workspace(workspace_id) => MatchingVersionScope::Workspace {
+            workspace_id,
+            all_active,
+        },
     }
+}
+
+async fn require_owned_workspace(
+    pool: &sqlx::PgPool,
+    workspace_id: Uuid,
+    owner_user_id: Uuid,
+) -> Result<(), SearchError> {
+    let owned: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM knowledge_workspaces WHERE id=$1 AND owner_user_id=$2 AND deleted_at IS NULL)",
+    )
+    .bind(workspace_id)
+    .bind(owner_user_id)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| SearchError {
+        code: "INTERNAL",
+        message: e.to_string(),
+    })?;
+    if !owned {
+        return Err(SearchError {
+            code: "NOT_FOUND",
+            message: "workspace not found".into(),
+        });
+    }
+    Ok(())
+}
+
+/// Explicit requirements, else a tender split, else one requirement from `query`.
+async fn resolve_matching_requirements(
+    pool: &sqlx::PgPool,
+    req: &SearchRequest,
+    target: MatchingTarget,
+) -> Result<Vec<Requirement>, SearchError> {
     let mut requirements = req.requirements.clone();
-    if !scoped_lines
+    if let MatchingTarget::Workspace(workspace_id) = target
         && requirements.is_empty()
-        && let Some(t) = &req.tender_text
-        && !t.trim().is_empty()
+        && let Some(tender) = &req.tender_text
+        && !tender.trim().is_empty()
     {
         let model: String = sqlx::query_scalar(
             "SELECT COALESCE(pv.summary_model_id, 'stub-chat')
@@ -698,15 +769,15 @@ pub async fn matching_pg(
         .ok()
         .flatten()
         .unwrap_or_else(|| "stub-chat".into());
-        requirements = requirements_from_tender(t, &model, &req.tag_ids);
+        requirements = requirements_from_tender(tender, &model, &req.tag_ids);
     }
     if requirements.is_empty()
-        && let Some(q) = &req.query
-        && !q.trim().is_empty()
+        && let Some(query) = &req.query
+        && !query.trim().is_empty()
     {
         requirements.push(Requirement {
             id: "q0".into(),
-            text: q.clone(),
+            text: query.clone(),
             weight: 1.0,
             must: false,
             tag_ids: req.tag_ids.clone(),
@@ -719,77 +790,86 @@ pub async fn matching_pg(
             message: "requirements must have 1–30 items".into(),
         });
     }
-    for r in &requirements {
-        if r.text.trim().is_empty() {
+    for requirement in &requirements {
+        if requirement.text.trim().is_empty() {
             return Err(SearchError {
                 code: "VALIDATION",
                 message: "requirement text empty".into(),
             });
         }
     }
-    let all_active = req.version_scope == "all_active";
-    if scoped_lines {
-        check_product_line_thresholds_pg(pool, owner_user_id).await?;
+    Ok(requirements)
+}
+
+/// Active library versions for a workspace match that asked for them.
+/// A failed library read is an empty set, not an error.
+async fn matching_library_versions(
+    pool: &sqlx::PgPool,
+    req: &SearchRequest,
+    target: MatchingTarget,
+    requirements: &[Requirement],
+    seen_embedding: &mut Option<String>,
+) -> Result<Vec<Uuid>, SearchError> {
+    let MatchingTarget::Workspace(workspace_id) = target else {
+        return Ok(Vec::new());
+    };
+    if !(req.include_library
+        || requirements
+            .iter()
+            .any(|requirement| requirement.use_library))
+    {
+        return Ok(Vec::new());
     }
-    let versions = load_matching_product_versions(
-        pool,
-        if scoped_lines {
-            MatchingVersionScope::ProductLines {
-                owner_user_id,
-                all_active,
-            }
-        } else {
-            MatchingVersionScope::Workspace {
-                workspace_id,
-                all_active,
-            }
-        },
-        &req.product_ids,
-    )
-    .await?;
-    let mut seen: Option<String> = None;
-    for version in &versions {
-        require_same_embedding_model(&mut seen, &version.embedding_model_id)?;
-    }
-    let lib_ids: Vec<Uuid> =
-        if !scoped_lines && (req.include_library || requirements.iter().any(|r| r.use_library)) {
-            sqlx::query_scalar(
-                "SELECT p.current_version_id FROM knowledge_products p
+    let library_ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT p.current_version_id FROM knowledge_products p
              JOIN knowledge_product_versions pv ON pv.id = p.current_version_id
              WHERE p.workspace_id = $1 AND p.kind = 'library'
                AND pv.status = 'active' AND pv.deleted_at IS NULL",
-            )
-            .bind(workspace_id)
-            .fetch_all(pool)
-            .await
-            .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-    if !lib_ids.is_empty() {
-        let libs = crate::embedding_models_for_versions(pool, &lib_ids)
+    )
+    .bind(workspace_id)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+    if !library_ids.is_empty() {
+        let libraries = crate::embedding_models_for_versions(pool, &library_ids)
             .await
             .map_err(|e| SearchError {
                 code: "INTERNAL",
                 message: e.to_string(),
             })?;
-        for (_, model_id) in libs {
-            require_same_embedding_model(&mut seen, &model_id)?;
+        for (_, model_id) in libraries {
+            require_same_embedding_model(seen_embedding, &model_id)?;
         }
     }
-    let mut candidates = Vec::new();
+    Ok(library_ids)
+}
+
+/// One candidate per product: the highest-scoring version. A workspace match
+/// keeps the first 50 product ids in sorted order.
+async fn best_candidates_by_product(
+    pool: &sqlx::PgPool,
+    req: &SearchRequest,
+    target: MatchingTarget,
+    requirements: &[Requirement],
+    versions: Vec<MatchingProductVersion>,
+    library_ids: &[Uuid],
+) -> (Vec<Candidate>, Vec<String>) {
     let mut warnings = Vec::new();
     let mut by_product: std::collections::HashMap<Uuid, Vec<MatchingProductVersion>> =
         std::collections::HashMap::new();
-    for v in versions {
-        by_product.entry(v.product_id).or_default().push(v);
+    for version in versions {
+        by_product
+            .entry(version.product_id)
+            .or_default()
+            .push(version);
     }
-    if !scoped_lines && by_product.len() > 50 {
+    if matches!(target, MatchingTarget::Workspace(_)) && by_product.len() > 50 {
         let mut keys: Vec<Uuid> = by_product.keys().copied().collect();
         keys.sort();
         keys.truncate(50);
-        by_product.retain(|k, _| keys.contains(k));
+        by_product.retain(|product_id, _| keys.contains(product_id));
     }
+    let mut candidates = Vec::new();
     for (product_id, versions) in by_product {
         let mut best: Option<Candidate> = None;
         let product_title = versions
@@ -806,9 +886,9 @@ pub async fn matching_pg(
                     version_label: &version.version_label,
                     embedding_model_id: &version.embedding_model_id,
                 },
-                &requirements,
+                requirements,
                 req,
-                &lib_ids,
+                library_ids,
             )
             .await;
             warnings.extend(version_warnings);
@@ -824,12 +904,22 @@ pub async fn matching_pg(
             candidates.push(candidate);
         }
     }
-    candidates.sort_by(|a, b| {
-        let au = a.unmet_must.is_empty();
-        let bu = b.unmet_must.is_empty();
-        bu.cmp(&au).then(
-            b.score
-                .partial_cmp(&a.score)
+    (candidates, warnings)
+}
+
+/// Met must-requirements rank first, then score. Warnings with no candidate
+/// are an upstream failure.
+fn finish_matching(
+    mut candidates: Vec<Candidate>,
+    warnings: Vec<String>,
+) -> Result<MatchingResponse, SearchError> {
+    candidates.sort_by(|left, right| {
+        let left_met = left.unmet_must.is_empty();
+        let right_met = right.unmet_must.is_empty();
+        right_met.cmp(&left_met).then(
+            right
+                .score
+                .partial_cmp(&left.score)
                 .unwrap_or(std::cmp::Ordering::Equal),
         )
     });
