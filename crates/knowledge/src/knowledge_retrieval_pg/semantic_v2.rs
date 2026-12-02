@@ -647,15 +647,43 @@ fn fold_snapshot_candidates(
     normalized_requirement: &str,
     recall: &SnapshotRecall,
 ) -> Result<Vec<SemanticCandidateV2>, KnowledgeRetrievalError> {
-    // This set is deliberately derived from every live trusted source in the
-    // recall snapshot, not from quota-truncated exact A/B results or a caller.
-    let exact_source_chunk_ids = recall
+    let folded = fold_channel_ranks(
+        recall,
+        &exact_requirement_sources(recall, normalized_requirement),
+    )?;
+    let mut candidates = Vec::with_capacity(folded.len());
+    for (source_id, ranks) in folded {
+        let source = recall
+            .sources
+            .get(&source_id)
+            .ok_or_else(|| integrity("folded source left snapshot scope"))?;
+        candidates.push(semantic_candidate(policy, source, ranks)?);
+    }
+    candidates.sort_by(compare_candidates);
+    candidates.truncate(policy.rerank.top_k as usize);
+    assign_pre_rerank_ranks(&mut candidates)?;
+    Ok(candidates)
+}
+
+/// Exact requirement matches come from every live trusted source in the recall
+/// snapshot, not from quota-truncated exact A/B results or a caller.
+fn exact_requirement_sources(
+    recall: &SnapshotRecall,
+    normalized_requirement: &str,
+) -> HashSet<Uuid> {
+    recall
         .sources
         .values()
         .filter(|source| normalize_exact_v2(&source.content).contains(normalized_requirement))
         .map(|source| source.id)
-        .collect::<HashSet<_>>();
+        .collect()
+}
 
+/// Several signals may name one source. Each channel keeps its closer rank.
+fn fold_channel_ranks(
+    recall: &SnapshotRecall,
+    exact_source_chunk_ids: &HashSet<Uuid>,
+) -> Result<HashMap<Uuid, FoldedRanks>, KnowledgeRetrievalError> {
     let mut folded = HashMap::<Uuid, FoldedRanks>::new();
     for signal_id in &recall.active_signal_ids {
         let Some(signal) = recall.signals.get(signal_id) else {
@@ -675,50 +703,60 @@ fn fold_snapshot_candidates(
             continue;
         }
         let ranks = folded.entry(source_id).or_default();
-        if let Some(rank) = recall.vector_ranks.get(signal_id) {
-            ranks.vector_rank = Some(ranks.vector_rank.map_or(*rank, |old| old.min(*rank)));
-        }
-        if let Some(rank) = recall.keyword_ranks.get(signal_id) {
-            ranks.keyword_rank = Some(ranks.keyword_rank.map_or(*rank, |old| old.min(*rank)));
-        }
+        keep_closer_rank(&mut ranks.vector_rank, recall.vector_ranks.get(signal_id));
+        keep_closer_rank(&mut ranks.keyword_rank, recall.keyword_ranks.get(signal_id));
     }
+    Ok(folded)
+}
 
-    let mut candidates = Vec::with_capacity(folded.len());
-    for (source_id, ranks) in folded {
-        let source = recall
-            .sources
-            .get(&source_id)
-            .ok_or_else(|| integrity("folded source left snapshot scope"))?;
-        let score = rrf_score(policy, ranks.vector_rank, ranks.keyword_rank)?;
-        let source_type = match source.chunk_type.as_str() {
-            "text" => KnowledgeSourceTypeV2::Text,
-            "parent_text" => KnowledgeSourceTypeV2::ParentText,
-            "image_ocr" => KnowledgeSourceTypeV2::ImageOcr,
-            _ => return Err(integrity("folded source is not trusted")),
-        };
-        candidates.push(SemanticCandidateV2 {
-            document_id: source.document_id,
-            source_chunk_id: source.id,
-            product_id: source.product_id,
-            product_version_id: source.version_id,
-            frozen_document_display_name: source.file_name.clone(),
-            chunk_utf8: source.content.clone(),
-            chunk_sha256: hex::encode(Sha256::digest(source.content.as_bytes())),
-            chunk_byte_length: source.content.len() as u64,
-            source_type,
-            vector_rank: ranks.vector_rank,
-            keyword_rank: ranks.keyword_rank,
-            exact_rrf_score: score,
-            pre_rerank_rrf_rank: 0,
-        });
+/// A smaller rank is closer to the query. A missing rank stays missing.
+fn keep_closer_rank(current: &mut Option<u32>, incoming: Option<&u32>) {
+    if let Some(rank) = incoming.copied() {
+        *current = Some(current.map_or(rank, |old| old.min(rank)));
     }
-    candidates.sort_by(compare_candidates);
-    candidates.truncate(policy.rerank.top_k as usize);
+}
+
+fn semantic_candidate(
+    policy: &RetrievalPolicyV2,
+    source: &Source,
+    ranks: FoldedRanks,
+) -> Result<SemanticCandidateV2, KnowledgeRetrievalError> {
+    let score = rrf_score(policy, ranks.vector_rank, ranks.keyword_rank)?;
+    let source_type = trusted_source_type(&source.chunk_type)?;
+    Ok(SemanticCandidateV2 {
+        document_id: source.document_id,
+        source_chunk_id: source.id,
+        product_id: source.product_id,
+        product_version_id: source.version_id,
+        frozen_document_display_name: source.file_name.clone(),
+        chunk_utf8: source.content.clone(),
+        chunk_sha256: hex::encode(Sha256::digest(source.content.as_bytes())),
+        chunk_byte_length: source.content.len() as u64,
+        source_type,
+        vector_rank: ranks.vector_rank,
+        keyword_rank: ranks.keyword_rank,
+        exact_rrf_score: score,
+        pre_rerank_rrf_rank: 0,
+    })
+}
+
+fn trusted_source_type(chunk_type: &str) -> Result<KnowledgeSourceTypeV2, KnowledgeRetrievalError> {
+    match chunk_type {
+        "text" => Ok(KnowledgeSourceTypeV2::Text),
+        "parent_text" => Ok(KnowledgeSourceTypeV2::ParentText),
+        "image_ocr" => Ok(KnowledgeSourceTypeV2::ImageOcr),
+        _ => Err(integrity("folded source is not trusted")),
+    }
+}
+
+fn assign_pre_rerank_ranks(
+    candidates: &mut [SemanticCandidateV2],
+) -> Result<(), KnowledgeRetrievalError> {
     for (index, candidate) in candidates.iter_mut().enumerate() {
         candidate.pre_rerank_rrf_rank =
             u32::try_from(index + 1).map_err(|_| integrity("pre-rerank rank overflow"))?;
     }
-    Ok(candidates)
+    Ok(())
 }
 
 struct SemanticGenerationMarker {
