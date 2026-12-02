@@ -53,6 +53,18 @@ struct RetrievalQuery<'a> {
     policy: &'a RetrievalPolicyIdentityV1,
 }
 
+/// V2 retrieval inputs. `frozen` is absent for a live supported policy and
+/// present only when replaying a canonical frozen identity.
+struct RetrievalQueryV2<'a> {
+    workspace_kind: &'static str,
+    request_schema_version: u16,
+    requirement_identity_sha256: &'a str,
+    requirement_text: &'a str,
+    selected_versions: &'a [Uuid],
+    policy: &'a RetrievalPolicyIdentityV1,
+    frozen: Option<&'a crate::knowledge_retrieval::FrozenRetrievalPolicyIdentityV1>,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum RetrievalContract {
     LexicalV1,
@@ -443,17 +455,19 @@ impl KnowledgeRetrievalPort for PostgresKnowledgeRetrievalAdapter {
 }
 
 impl PostgresKnowledgeRetrievalAdapter {
-    #[allow(clippy::too_many_arguments)]
     async fn retrieve_v2(
         &self,
-        workspace_kind: &'static str,
-        request_schema_version: u16,
-        requirement_identity_sha256: &str,
-        requirement_text: &str,
-        selected_versions: &[Uuid],
-        policy: &RetrievalPolicyIdentityV1,
-        frozen: Option<&crate::knowledge_retrieval::FrozenRetrievalPolicyIdentityV1>,
+        query: RetrievalQueryV2<'_>,
     ) -> Result<KnowledgeEvidenceBatchV3, KnowledgeRetrievalError> {
+        let RetrievalQueryV2 {
+            workspace_kind,
+            request_schema_version,
+            requirement_identity_sha256,
+            requirement_text,
+            selected_versions,
+            policy,
+            frozen,
+        } = query;
         validate_request_v2(
             request_schema_version,
             requirement_identity_sha256,
@@ -838,27 +852,27 @@ impl KnowledgeRetrievalPortV3 for PostgresKnowledgeRetrievalAdapter {
     ) -> Result<KnowledgeEvidenceBatchV3, KnowledgeRetrievalError> {
         match scope {
             KnowledgeEvidenceScopeV2::ProductLine(request) => {
-                self.retrieve_v2(
-                    "product_line",
-                    request.schema_version,
-                    &request.requirement_identity_sha256,
-                    &request.requirement_text,
-                    &request.product_version_ids,
-                    &request.retrieval_policy,
-                    None,
-                )
+                self.retrieve_v2(RetrievalQueryV2 {
+                    workspace_kind: "product_line",
+                    request_schema_version: request.schema_version,
+                    requirement_identity_sha256: &request.requirement_identity_sha256,
+                    requirement_text: &request.requirement_text,
+                    selected_versions: &request.product_version_ids,
+                    policy: &request.retrieval_policy,
+                    frozen: None,
+                })
                 .await
             }
             KnowledgeEvidenceScopeV2::Company(request) => {
-                self.retrieve_v2(
-                    "company",
-                    request.schema_version,
-                    &request.requirement_identity_sha256,
-                    &request.requirement_text,
-                    &request.library_version_ids,
-                    &request.retrieval_policy,
-                    None,
-                )
+                self.retrieve_v2(RetrievalQueryV2 {
+                    workspace_kind: "company",
+                    request_schema_version: request.schema_version,
+                    requirement_identity_sha256: &request.requirement_identity_sha256,
+                    requirement_text: &request.requirement_text,
+                    selected_versions: &request.library_version_ids,
+                    policy: &request.retrieval_policy,
+                    frozen: None,
+                })
                 .await
             }
         }
@@ -894,30 +908,30 @@ impl PostgresKnowledgeRetrievalAdapter {
                 if request.product_version_ids == frozen.product_version_ids
                     && request.retrieval_policy == policy =>
             {
-                self.retrieve_v2(
-                    "product_line",
-                    request.schema_version,
-                    &request.requirement_identity_sha256,
-                    &request.requirement_text,
-                    &request.product_version_ids,
-                    &policy,
-                    Some(frozen),
-                )
+                self.retrieve_v2(RetrievalQueryV2 {
+                    workspace_kind: "product_line",
+                    request_schema_version: request.schema_version,
+                    requirement_identity_sha256: &request.requirement_identity_sha256,
+                    requirement_text: &request.requirement_text,
+                    selected_versions: &request.product_version_ids,
+                    policy: &policy,
+                    frozen: Some(frozen),
+                })
                 .await
             }
             KnowledgeEvidenceScopeV2::Company(request)
                 if request.library_version_ids == frozen.library_version_ids
                     && request.retrieval_policy == policy =>
             {
-                self.retrieve_v2(
-                    "company",
-                    request.schema_version,
-                    &request.requirement_identity_sha256,
-                    &request.requirement_text,
-                    &request.library_version_ids,
-                    &policy,
-                    Some(frozen),
-                )
+                self.retrieve_v2(RetrievalQueryV2 {
+                    workspace_kind: "company",
+                    request_schema_version: request.schema_version,
+                    requirement_identity_sha256: &request.requirement_identity_sha256,
+                    requirement_text: &request.requirement_text,
+                    selected_versions: &request.library_version_ids,
+                    policy: &policy,
+                    frozen: Some(frozen),
+                })
                 .await
             }
             _ => Err(KnowledgeRetrievalError::DigestMismatch(
