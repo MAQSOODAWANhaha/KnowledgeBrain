@@ -48,46 +48,66 @@ pub(super) fn fit_budget(chunks: Vec<TextChunk>, budget: usize) -> Vec<TextChunk
     if budget == 0 {
         return chunks;
     }
-    let mut out = Vec::new();
+    let mut fitted = Vec::new();
     for mut chunk in chunks {
-        if chunk.embedding_content().chars().count() <= budget {
-            chunk.seq = out.len();
-            out.push(chunk);
-            continue;
-        }
-        let chars: Vec<_> = chunk.content.chars().collect();
-        let prefix_len = chars.len().saturating_sub(chunk.end - chunk.start);
-        let (prefix, body) = chars.split_at(prefix_len);
-        let mut overhead = if chunk.context_header.is_empty() {
-            0
+        if embedding_fits(&chunk, budget) {
+            chunk.seq = fitted.len();
+            fitted.push(chunk);
         } else {
-            chunk.context_header.chars().count() + 2
-        };
-        if overhead + prefix_len >= budget {
-            chunk.context_header.clear();
-            overhead = 0;
-        }
-        let prefix: String = if prefix_len < budget - overhead {
-            prefix.iter().collect()
-        } else {
-            String::new()
-        };
-        let room = budget - overhead - prefix.chars().count();
-        let mut start = chunk.start;
-        for part in body.chunks(room) {
-            let mut content = prefix.clone();
-            content.extend(part);
-            out.push(TextChunk {
-                content,
-                context_header: chunk.context_header.clone(),
-                seq: out.len(),
-                start,
-                end: start + part.len(),
-            });
-            start += part.len();
+            slice_over_budget(&mut fitted, chunk, budget);
         }
     }
-    out
+    fitted
+}
+
+fn embedding_fits(chunk: &TextChunk, budget: usize) -> bool {
+    chunk.embedding_content().chars().count() <= budget
+}
+
+fn slice_over_budget(out: &mut Vec<TextChunk>, mut chunk: TextChunk, budget: usize) {
+    let chars: Vec<char> = chunk.content.chars().collect();
+    let prefix_len = chars.len().saturating_sub(chunk.end - chunk.start);
+    let (prefix, source) = chars.split_at(prefix_len);
+    let overhead = header_overhead(&mut chunk, prefix_len, budget);
+    let prefix = prefix_within_budget(prefix, budget, overhead);
+    let room = budget - overhead - prefix.chars().count();
+    let mut start = chunk.start;
+    for part in source.chunks(room) {
+        let mut content = prefix.clone();
+        content.extend(part);
+        out.push(TextChunk {
+            content,
+            context_header: chunk.context_header.clone(),
+            seq: out.len(),
+            start,
+            end: start + part.len(),
+        });
+        start += part.len();
+    }
+}
+
+/// Embedding text joins a non-empty context header with `\n\n`.
+/// A header that leaves no room for the repeated source prefix is dropped.
+fn header_overhead(chunk: &mut TextChunk, prefix_len: usize, budget: usize) -> usize {
+    let overhead = if chunk.context_header.is_empty() {
+        0
+    } else {
+        chunk.context_header.chars().count() + 2
+    };
+    if overhead + prefix_len >= budget {
+        chunk.context_header.clear();
+        0
+    } else {
+        overhead
+    }
+}
+
+fn prefix_within_budget(prefix: &[char], budget: usize, overhead: usize) -> String {
+    if prefix.len() < budget - overhead {
+        prefix.iter().collect()
+    } else {
+        String::new()
+    }
 }
 
 pub fn resolve_chain(strategy: &str, text: &str) -> Vec<&'static str> {
