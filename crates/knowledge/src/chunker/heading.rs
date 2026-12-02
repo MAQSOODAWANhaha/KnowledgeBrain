@@ -16,6 +16,13 @@ struct SectionBreadcrumb {
     breadcrumb: String,
 }
 
+struct HeadingSplit<'a> {
+    runes: &'a [char],
+    bounds: &'a [HeadingBoundary],
+    primary_level: usize,
+    cfg: &'a SplitterConfig,
+}
+
 pub fn split_by_headings(
     text: &str,
     cfg: &SplitterConfig,
@@ -26,7 +33,7 @@ pub fn split_by_headings(
     }
     let owned;
     let profile = match profile {
-        Some(p) => p,
+        Some(profile) => profile,
         None => {
             owned = profile_document(text);
             &owned
@@ -34,72 +41,85 @@ pub fn split_by_headings(
     };
     let primary_level = profile.dominant_heading_level();
     if primary_level == 0 {
-        return split_text(text, cfg.chunk_size, cfg.chunk_overlap, &cfg.seps());
+        return split_to_budget(text, cfg);
     }
     let bounds = find_heading_boundaries(text, primary_level);
     if bounds.len() <= 1 {
-        return split_text(text, cfg.chunk_size, cfg.chunk_overlap, &cfg.seps());
+        return split_to_budget(text, cfg);
     }
 
     let runes: Vec<char> = text.chars().collect();
+    let split = HeadingSplit {
+        runes: &runes,
+        bounds: &bounds,
+        primary_level,
+        cfg,
+    };
     let mut hierarchy = HeadingHierarchy::new();
     let mut out = Vec::new();
-    let mut seq = 0usize;
-
-    for (i, b) in bounds.iter().enumerate() {
-        let end_rune = bounds
-            .get(i + 1)
-            .map(|n| n.rune_start)
-            .unwrap_or(runes.len());
-        if !b.line.is_empty() {
-            hierarchy.observe(&b.line);
-        }
-        let breadcrumb = hierarchy.breadcrumb_with_hashes();
-        let section_start = hierarchy.clone();
-        observe_sub_headings(
-            &runes[b.rune_start..end_rune],
-            primary_level,
-            &mut hierarchy,
-        );
-
-        if b.rune_start >= end_rune {
-            continue;
-        }
-        let section_runes = &runes[b.rune_start..end_rune];
-        let section_content: String = section_runes.iter().collect();
-        let sec_len = section_runes.len();
-        let bc_len = breadcrumb.chars().count();
-        if bc_len + 2 + sec_len <= cfg.chunk_size {
-            out.push(TextChunk {
-                content: section_content,
-                context_header: breadcrumb,
-                seq,
-                start: b.rune_start,
-                end: end_rune,
-            });
-            seq += 1;
-            continue;
-        }
-
-        let sub_breadcrumbs = section_breadcrumbs(section_runes, primary_level, section_start);
-        let sub_chunks = split_text(
-            &section_content,
-            cfg.chunk_size,
-            cfg.chunk_overlap,
-            &cfg.seps(),
-        );
-        for sub in sub_chunks {
-            out.push(TextChunk {
-                content: sub.content,
-                context_header: breadcrumb_at_offset(&sub_breadcrumbs, sub.start, &breadcrumb),
-                seq,
-                start: b.rune_start + sub.start,
-                end: b.rune_start + sub.end,
-            });
-            seq += 1;
-        }
+    for index in 0..bounds.len() {
+        append_heading_section(&mut out, &split, index, &mut hierarchy);
     }
     coalesce_tiny_chunks(out, cfg.chunk_size)
+}
+
+fn split_to_budget(text: &str, cfg: &SplitterConfig) -> Vec<TextChunk> {
+    split_text(text, cfg.chunk_size, cfg.chunk_overlap, &cfg.seps())
+}
+
+fn append_heading_section(
+    out: &mut Vec<TextChunk>,
+    split: &HeadingSplit<'_>,
+    index: usize,
+    hierarchy: &mut HeadingHierarchy,
+) {
+    let boundary = &split.bounds[index];
+    let end_rune = split
+        .bounds
+        .get(index + 1)
+        .map(|next| next.rune_start)
+        .unwrap_or(split.runes.len());
+    if !boundary.line.is_empty() {
+        hierarchy.observe(&boundary.line);
+    }
+    let breadcrumb = hierarchy.breadcrumb_with_hashes();
+    let section_start = hierarchy.clone();
+    observe_sub_headings(
+        &split.runes[boundary.rune_start..end_rune],
+        split.primary_level,
+        hierarchy,
+    );
+    if boundary.rune_start >= end_rune {
+        return;
+    }
+    let section_runes = &split.runes[boundary.rune_start..end_rune];
+    let section_content: String = section_runes.iter().collect();
+    if heading_section_fits(&breadcrumb, section_runes.len(), split.cfg.chunk_size) {
+        out.push(TextChunk {
+            content: section_content,
+            context_header: breadcrumb,
+            seq: out.len(),
+            start: boundary.rune_start,
+            end: end_rune,
+        });
+        return;
+    }
+    let sub_breadcrumbs = section_breadcrumbs(section_runes, split.primary_level, section_start);
+    for sub in split_to_budget(&section_content, split.cfg) {
+        out.push(TextChunk {
+            content: sub.content,
+            context_header: breadcrumb_at_offset(&sub_breadcrumbs, sub.start, &breadcrumb),
+            seq: out.len(),
+            start: boundary.rune_start + sub.start,
+            end: boundary.rune_start + sub.end,
+        });
+    }
+}
+
+/// Breadcrumb characters, the two-character embedding separator, and the section.
+/// An empty breadcrumb still counts that separator.
+fn heading_section_fits(breadcrumb: &str, section_len: usize, chunk_size: usize) -> bool {
+    breadcrumb.chars().count() + 2 + section_len <= chunk_size
 }
 
 fn open_heading_level(line: &MarkdownLine<'_>) -> Option<usize> {
