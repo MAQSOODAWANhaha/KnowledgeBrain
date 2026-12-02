@@ -146,7 +146,17 @@ pub fn resolve_process_config(
     base: &ProductVersion,
     overrides: Option<&ProcessOverrides>,
 ) -> EffectiveProcessConfig {
-    let mut eff = EffectiveProcessConfig {
+    let mut effective = effective_config_from_version(base);
+    if let Some(overrides) = overrides {
+        apply_process_overrides(&mut effective, overrides);
+    }
+    // Extract off forces graph off, with or without an upload override.
+    effective.graph_enabled = effective.graph_enabled && effective.extract_enabled;
+    effective
+}
+
+fn effective_config_from_version(base: &ProductVersion) -> EffectiveProcessConfig {
+    EffectiveProcessConfig {
         chunk_size: base.chunk_size,
         chunk_overlap: base.chunk_overlap,
         chunk_strategy: base.chunk_strategy.clone(),
@@ -166,77 +176,98 @@ pub fn resolve_process_config(
         question_count: base.question_count(),
         question_custom_instructions: base.question_custom_instructions.clone(),
         asr_enabled: base.asr_enabled,
-    };
-    let Some(o) = overrides else {
-        eff.graph_enabled = eff.graph_enabled && eff.extract_enabled;
-        return eff;
-    };
-    if let Some(c) = &o.chunking_config {
-        if let Some(n) = c.chunk_size.filter(|n| *n > 0) {
-            eff.chunk_size = n;
-        }
-        if let Some(n) = c.chunk_overlap.filter(|n| *n > 0) {
-            eff.chunk_overlap = n;
-        }
-        if let Some(s) = c.strategy.as_ref().filter(|s| !s.is_empty()) {
-            eff.chunk_strategy = s.clone();
-        }
-        eff.enable_parent_child = c.enable_parent_child;
-        if let Some(n) = c.parent_chunk_size.filter(|n| *n > 0) {
-            eff.parent_chunk_size = n;
-        }
-        if let Some(n) = c.child_chunk_size.filter(|n| *n > 0) {
-            eff.child_chunk_size = n;
-        }
-        if !c.separators.is_empty() {
-            eff.chunk_separators = c.separators.clone();
-        }
-        if let Some(n) = c.token_limit.filter(|n| *n > 0) {
-            eff.chunk_token_limit = n;
-        }
-        if !c.languages.is_empty() {
-            eff.chunk_languages = c.languages.clone();
-        }
-        if !c.parser_engine_rules.is_empty() {
-            eff.parser_engine_rules = c.parser_engine_rules.clone();
-        }
-        if !c.table_metadata_instructions.trim().is_empty() {
-            eff.table_metadata_instructions = c.table_metadata_instructions.clone();
-        }
     }
-    if !o.parser_engine_rules.is_empty() {
-        eff.parser_engine_rules = o.parser_engine_rules.clone();
+}
+
+/// Upload overrides win in this order: chunking fields, then the top-level
+/// parser table, then multimodal, graph, extract, questions, and ASR.
+fn apply_process_overrides(effective: &mut EffectiveProcessConfig, overrides: &ProcessOverrides) {
+    if let Some(chunking) = &overrides.chunking_config {
+        apply_chunking_override(effective, chunking);
     }
-    if let Some(v) = o.enable_multimodel {
-        eff.enable_multimodel = v;
+    if !overrides.parser_engine_rules.is_empty() {
+        effective.parser_engine_rules = overrides.parser_engine_rules.clone();
     }
-    if let Some(v) = o.graph_enabled {
-        eff.graph_enabled = v;
+    if let Some(enabled) = overrides.enable_multimodel {
+        effective.enable_multimodel = enabled;
     }
-    if let Some(ex) = &o.extract_config {
-        eff.extract_enabled = ex.enabled;
-        if !ex.text.is_empty() {
-            eff.extract_custom_instructions = ex.text.clone();
-        }
+    if let Some(enabled) = overrides.graph_enabled {
+        effective.graph_enabled = enabled;
     }
-    if let Some(q) = &o.question_generation_config {
-        if let Some(v) = q.enabled {
-            eff.question_enabled = v;
-        }
-        if let Some(n) = q.question_count.filter(|n| *n > 0) {
-            eff.question_count = n.min(10);
-        }
-        if let Some(s) = q.custom_instructions.as_ref().filter(|s| !s.is_empty()) {
-            eff.question_custom_instructions = s.clone();
-        }
+    if let Some(extract) = &overrides.extract_config {
+        apply_extract_override(effective, extract);
     }
-    if let Some(a) = &o.asr_config
-        && let Some(v) = a.enabled
+    if let Some(questions) = &overrides.question_generation_config {
+        apply_question_override(effective, questions);
+    }
+    if let Some(asr) = &overrides.asr_config
+        && let Some(enabled) = asr.enabled
     {
-        eff.asr_enabled = v;
+        effective.asr_enabled = enabled;
     }
-    eff.graph_enabled = eff.graph_enabled && eff.extract_enabled;
-    eff
+}
+
+/// Zero sizes and empty lists keep the version value. Parent/child is replaced
+/// whenever a chunking override is present.
+fn apply_chunking_override(effective: &mut EffectiveProcessConfig, chunking: &ChunkingOverride) {
+    if let Some(size) = chunking.chunk_size.filter(|size| *size > 0) {
+        effective.chunk_size = size;
+    }
+    if let Some(overlap) = chunking.chunk_overlap.filter(|overlap| *overlap > 0) {
+        effective.chunk_overlap = overlap;
+    }
+    if let Some(strategy) = chunking
+        .strategy
+        .as_ref()
+        .filter(|strategy| !strategy.is_empty())
+    {
+        effective.chunk_strategy = strategy.clone();
+    }
+    effective.enable_parent_child = chunking.enable_parent_child;
+    if let Some(size) = chunking.parent_chunk_size.filter(|size| *size > 0) {
+        effective.parent_chunk_size = size;
+    }
+    if let Some(size) = chunking.child_chunk_size.filter(|size| *size > 0) {
+        effective.child_chunk_size = size;
+    }
+    if !chunking.separators.is_empty() {
+        effective.chunk_separators = chunking.separators.clone();
+    }
+    if let Some(limit) = chunking.token_limit.filter(|limit| *limit > 0) {
+        effective.chunk_token_limit = limit;
+    }
+    if !chunking.languages.is_empty() {
+        effective.chunk_languages = chunking.languages.clone();
+    }
+    if !chunking.parser_engine_rules.is_empty() {
+        effective.parser_engine_rules = chunking.parser_engine_rules.clone();
+    }
+    if !chunking.table_metadata_instructions.trim().is_empty() {
+        effective.table_metadata_instructions = chunking.table_metadata_instructions.clone();
+    }
+}
+
+fn apply_extract_override(effective: &mut EffectiveProcessConfig, extract: &ExtractOverride) {
+    effective.extract_enabled = extract.enabled;
+    if !extract.text.is_empty() {
+        effective.extract_custom_instructions = extract.text.clone();
+    }
+}
+
+fn apply_question_override(effective: &mut EffectiveProcessConfig, questions: &QuestionOverride) {
+    if let Some(enabled) = questions.enabled {
+        effective.question_enabled = enabled;
+    }
+    if let Some(count) = questions.question_count.filter(|count| *count > 0) {
+        effective.question_count = count.min(10);
+    }
+    if let Some(instructions) = questions
+        .custom_instructions
+        .as_ref()
+        .filter(|instructions| !instructions.is_empty())
+    {
+        effective.question_custom_instructions = instructions.clone();
+    }
 }
 
 pub fn engine_for_file(rules: &[ParserEngineRule], file_type: &str) -> String {
