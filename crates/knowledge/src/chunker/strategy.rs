@@ -66,7 +66,7 @@ fn embedding_fits(chunk: &TextChunk, budget: usize) -> bool {
 
 fn slice_over_budget(out: &mut Vec<TextChunk>, mut chunk: TextChunk, budget: usize) {
     let chars: Vec<char> = chunk.content.chars().collect();
-    let prefix_len = chars.len().saturating_sub(chunk.end - chunk.start);
+    let prefix_len = source_prefix_len(&chunk);
     let (prefix, source) = chars.split_at(prefix_len);
     let overhead = header_overhead(&mut chunk, prefix_len, budget);
     let prefix = prefix_within_budget(prefix, budget, overhead);
@@ -84,6 +84,15 @@ fn slice_over_budget(out: &mut Vec<TextChunk>, mut chunk: TextChunk, budget: usi
         });
         start += part.len();
     }
+}
+
+/// Characters of display text before the source span. That prefix is a repeated header.
+fn source_prefix_len(chunk: &TextChunk) -> usize {
+    chunk
+        .content
+        .chars()
+        .count()
+        .saturating_sub(chunk.end - chunk.start)
 }
 
 /// Embedding text joins a non-empty context header with `\n\n`.
@@ -232,24 +241,14 @@ pub(super) fn split_parent_child_with_budget(
     let mut children = Vec::new();
     let mut child_seq = 0usize;
     for parent in parents {
-        let prefix = parent
-            .content
-            .chars()
-            .count()
-            .saturating_sub(parent.end - parent.start);
-        let mut subs = split_with_budget(&parent.content, child_cfg.clone(), 0);
-        subs.retain_mut(|sub| {
-            sub.start = parent.start + sub.start.saturating_sub(prefix);
-            sub.end = parent.start + sub.end.saturating_sub(prefix);
-            sub.context_header = merge_breadcrumbs(&parent.context_header, &sub.context_header);
-            sub.end > sub.start
-        });
-        let subs = fit_budget(subs, budget);
-        let mut parent_index = None;
-        if subs.len() > 1 || (subs.len() == 1 && subs[0].content != parent.content) {
-            parent_index = Some(new_parents.len());
-            new_parents.push(parent.clone());
-        }
+        let subs = child_slices(&parent, &child_cfg, budget);
+        let parent_index = if child_split_keeps_parent(&parent, &subs) {
+            let index = new_parents.len();
+            new_parents.push(parent);
+            Some(index)
+        } else {
+            None
+        };
         for mut sub in subs {
             sub.seq = child_seq;
             children.push(ChildChunk {
@@ -263,6 +262,31 @@ pub(super) fn split_parent_child_with_budget(
         parents: new_parents,
         children,
     }
+}
+
+/// Split the parent display text, then keep the children that still cover source text.
+fn child_slices(parent: &TextChunk, child_cfg: &SplitterConfig, budget: usize) -> Vec<TextChunk> {
+    let mut subs = split_with_budget(&parent.content, child_cfg.clone(), 0);
+    subs.retain_mut(|sub| place_child_on_parent(parent, sub));
+    fit_budget(subs, budget)
+}
+
+/// Child offsets start on display text. Shift them onto the parent's source span
+/// and drop a slice that no longer covers any source character.
+fn place_child_on_parent(parent: &TextChunk, sub: &mut TextChunk) -> bool {
+    let prefix = source_prefix_len(parent);
+    sub.start = parent.start + sub.start.saturating_sub(prefix);
+    sub.end = parent.start + sub.end.saturating_sub(prefix);
+    sub.context_header = merge_breadcrumbs(&parent.context_header, &sub.context_header);
+    sub.end > sub.start
+}
+
+/// Store the parent only when the child split is not the parent text itself.
+fn child_split_keeps_parent(parent: &TextChunk, subs: &[TextChunk]) -> bool {
+    subs.len() > 1
+        || subs
+            .first()
+            .is_some_and(|sub| sub.content != parent.content)
 }
 
 #[cfg(test)]
