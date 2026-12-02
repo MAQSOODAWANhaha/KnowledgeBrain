@@ -304,25 +304,7 @@ async fn chat_sse_turn_bytes(
     allow_empty: bool,
 ) -> Result<ChatTurn, ChatTransportError> {
     let started = Instant::now();
-    let mut request = async_client()
-        .map_err(ChatTransportError::Unavailable)?
-        .post(url)
-        .timeout(timeout)
-        .header(ACCEPT, "text/event-stream")
-        .header(CONTENT_TYPE, "application/json")
-        .body(body.to_vec());
-    if !api_key.is_empty() {
-        request = request.bearer_auth(api_key);
-    }
-    let mut response = request.send().await.map_err(|error| {
-        let timed_out = error.is_timeout();
-        let message = format_reqwest(error);
-        if timed_out {
-            ChatTransportError::Timeout(message)
-        } else {
-            ChatTransportError::Unavailable(message)
-        }
-    })?;
+    let mut response = send_chat_sse(url, api_key, body, timeout).await?;
     let status = response.status();
     tracing::info!(
         event = "llm_response_headers",
@@ -334,21 +316,96 @@ async fn chat_sse_turn_bytes(
         // bodies may echo request text or credentials, so do not include them.
         return Err(ChatTransportError::HttpStatus(status));
     }
-    let mut bytes = Vec::new();
-    let mut line_start = 0;
-    let mut event_data_lines = 0;
-    let mut event_done = false;
-    let mut terminal_seen = false;
-    let mut first_chunk_received = false;
-    'body: while let Some(chunk) = response.chunk().await.map_err(|error| {
-        let timed_out = error.is_timeout();
-        let message = format_reqwest(error);
-        if timed_out {
-            ChatTransportError::Timeout(message)
-        } else {
-            ChatTransportError::Unavailable(message)
+    let bytes = read_terminal_sse(&mut response, started).await?;
+    complete_sse_turn(bytes, allow_empty, started)
+}
+
+fn chat_transport_error(error: reqwest::Error) -> ChatTransportError {
+    let timed_out = error.is_timeout();
+    let message = format_reqwest(error);
+    if timed_out {
+        ChatTransportError::Timeout(message)
+    } else {
+        ChatTransportError::Unavailable(message)
+    }
+}
+
+async fn send_chat_sse(
+    url: &str,
+    api_key: &str,
+    body: &[u8],
+    timeout: Duration,
+) -> Result<reqwest::Response, ChatTransportError> {
+    let mut request = async_client()
+        .map_err(ChatTransportError::Unavailable)?
+        .post(url)
+        .timeout(timeout)
+        .header(ACCEPT, "text/event-stream")
+        .header(CONTENT_TYPE, "application/json")
+        .body(body.to_vec());
+    if !api_key.is_empty() {
+        request = request.bearer_auth(api_key);
+    }
+    request.send().await.map_err(chat_transport_error)
+}
+
+/// Bytes accepted while scanning for one complete `data: [DONE]` event.
+struct SseTerminalScan {
+    bytes: Vec<u8>,
+    line_start: usize,
+    event_data_lines: usize,
+    event_done: bool,
+}
+
+impl SseTerminalScan {
+    fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            line_start: 0,
+            event_data_lines: 0,
+            event_done: false,
         }
-    })? {
+    }
+
+    /// Append one HTTP chunk. `true` means the body now ends on the terminal event.
+    fn push_chunk(&mut self, chunk: &[u8]) -> bool {
+        let offset = self.bytes.len();
+        self.bytes.extend_from_slice(chunk);
+        for (index, byte) in chunk.iter().enumerate() {
+            if *byte != b'\n' {
+                continue;
+            }
+            let end = offset + index;
+            let line = self.bytes[self.line_start..end]
+                .strip_suffix(b"\r")
+                .unwrap_or(&self.bytes[self.line_start..end]);
+            if line.is_empty() {
+                // SSE completion is independent of HTTP EOF. Require the
+                // complete terminal event, not a marker inside JSON or an
+                // unfinished data line. Preserve the existing turn parser.
+                if self.event_data_lines == 1 && self.event_done {
+                    self.bytes.truncate(end + 1);
+                    return true;
+                }
+                self.event_data_lines = 0;
+                self.event_done = false;
+            } else if let Some(data) = line.strip_prefix(b"data:") {
+                self.event_data_lines += 1;
+                self.event_done = data.trim_ascii() == b"[DONE]";
+            }
+            self.line_start = end + 1;
+        }
+        false
+    }
+}
+
+async fn read_terminal_sse(
+    response: &mut reqwest::Response,
+    started: Instant,
+) -> Result<Vec<u8>, ChatTransportError> {
+    let mut scan = SseTerminalScan::new();
+    let mut first_chunk_received = false;
+    while let Some(chunk) = response.chunk().await.map_err(chat_transport_error)? {
         if !first_chunk_received {
             first_chunk_received = true;
             // This is the first HTTP body chunk, not necessarily a model token:
@@ -358,39 +415,20 @@ async fn chat_sse_turn_bytes(
                 elapsed_ms = started.elapsed().as_millis() as u64,
             );
         }
-        let offset = bytes.len();
-        bytes.extend_from_slice(&chunk);
-        for (index, byte) in chunk.iter().enumerate() {
-            if *byte != b'\n' {
-                continue;
-            }
-            let end = offset + index;
-            let line = bytes[line_start..end]
-                .strip_suffix(b"\r")
-                .unwrap_or(&bytes[line_start..end]);
-            if line.is_empty() {
-                // SSE completion is independent of HTTP EOF. Require the
-                // complete terminal event, not a marker inside JSON or an
-                // unfinished data line. Preserve the existing turn parser.
-                if event_data_lines == 1 && event_done {
-                    bytes.truncate(end + 1);
-                    terminal_seen = true;
-                    break 'body;
-                }
-                event_data_lines = 0;
-                event_done = false;
-            } else if let Some(data) = line.strip_prefix(b"data:") {
-                event_data_lines += 1;
-                event_done = data.trim_ascii() == b"[DONE]";
-            }
-            line_start = end + 1;
+        if scan.push_chunk(&chunk) {
+            return Ok(scan.bytes);
         }
     }
-    if !terminal_seen {
-        return Err(ChatTransportError::Response(
-            "incomplete SSE response: missing terminal event".into(),
-        ));
-    }
+    Err(ChatTransportError::Response(
+        "incomplete SSE response: missing terminal event".into(),
+    ))
+}
+
+fn complete_sse_turn(
+    bytes: Vec<u8>,
+    allow_empty: bool,
+    started: Instant,
+) -> Result<ChatTurn, ChatTransportError> {
     let text = String::from_utf8(bytes.clone())
         .map_err(|e| ChatTransportError::Response(format!("invalid UTF-8 SSE response: {e}")))?;
     let turn = sse::collect_chat_turn(&text).map_err(ChatTransportError::Response)?;
