@@ -246,92 +246,148 @@ fn merge_units(units: &[SplitUnit], chunk_size: usize, chunk_overlap: usize) -> 
     if units.is_empty() {
         return Vec::new();
     }
-    let mut ht = HeaderTracker::new();
-    let mut chunks = Vec::new();
-    let mut current: Vec<SplitUnit> = Vec::new();
-    let mut cur_len = 0usize;
-
-    for u in units {
-        let u_len = rune_len(&u.text);
-        if u_len > HARD_CAP {
-            if !current.is_empty() {
-                chunks.push(build_chunk(&current, chunks.len()));
-                current.clear();
-                cur_len = 0;
-            }
-            ht.update(&u.text);
-            for piece in force_split_runes(&u.text, u.start) {
-                chunks.push(TextChunk {
-                    content: piece.text,
-                    context_header: String::new(),
-                    seq: chunks.len(),
-                    start: piece.start,
-                    end: piece.end,
-                });
-            }
+    let mut tracker = HeaderTracker::new();
+    let mut merge = UnitMerge::default();
+    for unit in units {
+        let unit_len = rune_len(&unit.text);
+        if unit_len > HARD_CAP {
+            merge.split_oversized(&mut tracker, unit);
             continue;
         }
-
-        ht.update(&u.text);
-        if ht.header_ended_this_unit && !current.is_empty() {
-            chunks.push(build_chunk(&current, chunks.len()));
-            current.clear();
-            cur_len = 0;
+        tracker.update(&unit.text);
+        if tracker.header_ended_this_unit {
+            merge.close_open();
         }
-        let mut headers = ht.get_headers();
-        let mut headers_len = rune_len(&headers);
-        if headers_len > chunk_size {
-            headers.clear();
-            headers_len = 0;
+        let (headers, headers_len) = headers_within_budget(&tracker, chunk_size);
+        merge.roll_when_full(OverlapBudget {
+            chunk_size,
+            chunk_overlap,
+            headers: &headers,
+            headers_len,
+            next: unit,
+            next_len: unit_len,
+        });
+        if merge.open_len + unit_len > HARD_CAP {
+            merge.close_open();
         }
+        merge.push_unit(unit, unit_len);
+    }
+    merge.close_open();
+    merge.chunks
+}
 
-        if cur_len + u_len + headers_len > chunk_size && !current.is_empty() {
-            chunks.push(build_chunk(&current, chunks.len()));
-            let (ov, ov_len) = compute_overlap(&current, chunk_overlap, chunk_size, u_len);
-            current = ov;
-            cur_len = ov_len;
+/// Open units plus the chunks already closed from them.
+#[derive(Default)]
+struct UnitMerge {
+    chunks: Vec<TextChunk>,
+    open: Vec<SplitUnit>,
+    open_len: usize,
+}
 
-            if !headers.is_empty() && headers_len + u_len <= chunk_size {
-                while !current.is_empty() && cur_len + u_len + headers_len > chunk_size {
-                    cur_len -= rune_len(&current[0].text);
-                    current.remove(0);
-                }
-                let overlap_text = units_text(&current);
-                if !header_already_present(&headers, &overlap_text, &u.text)
-                    && !header_column_mismatch(&headers, &u.text)
-                {
-                    let start_pos = if current.is_empty() {
-                        u.start
-                    } else {
-                        current[0].start
-                    };
-                    current.insert(
-                        0,
-                        SplitUnit {
-                            text: headers.clone(),
-                            start: start_pos,
-                            end: start_pos,
-                        },
-                    );
-                    cur_len += headers_len;
-                }
-            }
+/// Sizes used when the next unit no longer fits in the open chunk.
+struct OverlapBudget<'a> {
+    chunk_size: usize,
+    chunk_overlap: usize,
+    headers: &'a str,
+    headers_len: usize,
+    next: &'a SplitUnit,
+    next_len: usize,
+}
+
+impl UnitMerge {
+    fn close_open(&mut self) {
+        if self.open.is_empty() {
+            return;
         }
-
-        if cur_len + u_len > HARD_CAP && !current.is_empty() {
-            chunks.push(build_chunk(&current, chunks.len()));
-            current.clear();
-            cur_len = 0;
-        }
-
-        current.push(u.clone());
-        cur_len += u_len;
+        let seq = self.chunks.len();
+        self.chunks.push(build_chunk(&self.open, seq));
+        self.open.clear();
+        self.open_len = 0;
     }
 
-    if !current.is_empty() {
-        chunks.push(build_chunk(&current, chunks.len()));
+    fn push_unit(&mut self, unit: &SplitUnit, unit_len: usize) {
+        self.open.push(unit.clone());
+        self.open_len += unit_len;
     }
-    chunks
+
+    /// A unit past the hard cap is force-split on its own. The tracker still
+    /// sees the original text so a later row can inherit its table header.
+    fn split_oversized(&mut self, tracker: &mut HeaderTracker, unit: &SplitUnit) {
+        self.close_open();
+        tracker.update(&unit.text);
+        for piece in force_split_runes(&unit.text, unit.start) {
+            self.chunks.push(TextChunk {
+                content: piece.text,
+                context_header: String::new(),
+                seq: self.chunks.len(),
+                start: piece.start,
+                end: piece.end,
+            });
+        }
+    }
+
+    fn roll_when_full(&mut self, budget: OverlapBudget<'_>) {
+        if self.open_len + budget.next_len + budget.headers_len <= budget.chunk_size
+            || self.open.is_empty()
+        {
+            return;
+        }
+        let seq = self.chunks.len();
+        self.chunks.push(build_chunk(&self.open, seq));
+        let (overlap, overlap_len) = compute_overlap(
+            &self.open,
+            budget.chunk_overlap,
+            budget.chunk_size,
+            budget.next_len,
+        );
+        self.open = overlap;
+        self.open_len = overlap_len;
+        self.prepend_header(&budget);
+    }
+
+    /// Keep the active table header on the overlap when the next row still fits
+    /// and that header is not already present or column-incompatible.
+    fn prepend_header(&mut self, budget: &OverlapBudget<'_>) {
+        if budget.headers.is_empty() || budget.headers_len + budget.next_len > budget.chunk_size {
+            return;
+        }
+        while !self.open.is_empty()
+            && self.open_len + budget.next_len + budget.headers_len > budget.chunk_size
+        {
+            self.open_len -= rune_len(&self.open[0].text);
+            self.open.remove(0);
+        }
+        let overlap_text = units_text(&self.open);
+        if header_already_present(budget.headers, &overlap_text, &budget.next.text)
+            || header_column_mismatch(budget.headers, &budget.next.text)
+        {
+            return;
+        }
+        let start = self
+            .open
+            .first()
+            .map(|unit| unit.start)
+            .unwrap_or(budget.next.start);
+        self.open.insert(
+            0,
+            SplitUnit {
+                text: budget.headers.to_string(),
+                start,
+                end: start,
+            },
+        );
+        self.open_len += budget.headers_len;
+    }
+}
+
+fn headers_within_budget(tracker: &HeaderTracker, chunk_size: usize) -> (String, usize) {
+    let mut headers = tracker.get_headers();
+    let mut headers_len = rune_len(&headers);
+    if headers_len > chunk_size {
+        headers.clear();
+        headers_len = 0;
+    }
+    (headers, headers_len)
 }
 
 fn units_text(units: &[SplitUnit]) -> String {
