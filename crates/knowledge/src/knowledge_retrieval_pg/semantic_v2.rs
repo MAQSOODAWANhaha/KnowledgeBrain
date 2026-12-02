@@ -31,6 +31,9 @@ const SIGNAL_TYPES: [&str; 8] = [
     "wiki_page",
 ];
 
+/// Chunk types a signal may fold onto. Derived rows are not evidence themselves.
+const TRUSTED_SOURCE_TYPES: [&str; 3] = ["text", "parent_text", "image_ocr"];
+
 #[derive(Clone, Debug)]
 pub(crate) struct QueryEmbeddingV2 {
     revision_sha256: String,
@@ -789,35 +792,91 @@ ORDER BY c.id",
     Ok(())
 }
 
+/// Live indexed chunks for one workspace kind and version set.
+/// `$1` workspace kind, `$2` version ids, `$3` chunk types.
+/// Image OCR counts only when an image-chunk link exists.
+const LIVE_INDEXED_CHUNKS_SQL: &str = "\
+SELECT c.id, c.product_version_id, c.document_id, c.chunk_type, c.content,
+       c.context_header, c.parent_chunk_id, p.id AS product_id, d.file_name
+  FROM knowledge_chunks c
+  JOIN knowledge_documents d ON d.id = c.document_id AND d.product_version_id = c.product_version_id
+  JOIN knowledge_product_versions pv ON pv.id = c.product_version_id
+  JOIN knowledge_products p ON p.id = pv.product_id
+  JOIN knowledge_workspaces w ON w.id = p.workspace_id
+ WHERE w.kind = $1
+   AND c.product_version_id = ANY($2::uuid[])
+   AND d.deleted_at IS NULL
+   AND d.parse_status NOT IN ('deleting', 'deleted', 'cancelled')
+   AND c.generation = d.active_generation
+   AND d.enable_status = 'enabled'
+   AND d.index_ready
+   AND c.chunk_type = ANY($3::text[])
+   AND (c.chunk_type <> 'image_ocr' OR EXISTS (
+        SELECT 1 FROM knowledge_image_chunk_links mapping WHERE mapping.chunk_id = c.id))";
+
+struct LiveIndexedChunk {
+    id: Uuid,
+    product_id: Uuid,
+    version_id: Uuid,
+    document_id: Uuid,
+    chunk_type: String,
+    content: String,
+    context_header: String,
+    parent_chunk_id: Option<Uuid>,
+    file_name: String,
+}
+
+fn live_indexed_chunk(row: &sqlx::postgres::PgRow) -> LiveIndexedChunk {
+    LiveIndexedChunk {
+        id: row.get("id"),
+        product_id: row.get("product_id"),
+        version_id: row.get("product_version_id"),
+        document_id: row.get("document_id"),
+        chunk_type: row.get("chunk_type"),
+        content: row.get("content"),
+        context_header: row.get("context_header"),
+        parent_chunk_id: row.get("parent_chunk_id"),
+        file_name: row.get("file_name"),
+    }
+}
+
+async fn load_live_indexed_chunks(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_kind: &str,
+    versions: &[Uuid],
+    chunk_types: &[&str],
+) -> Result<Vec<LiveIndexedChunk>, KnowledgeRetrievalError> {
+    let rows = sqlx::query(LIVE_INDEXED_CHUNKS_SQL)
+        .bind(workspace_kind)
+        .bind(versions)
+        .bind(chunk_types)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(db)?;
+    Ok(rows.iter().map(live_indexed_chunk).collect())
+}
+
 async fn load_signals(
     tx: &mut Transaction<'_, Postgres>,
     workspace_kind: &str,
     versions: &[Uuid],
 ) -> Result<HashMap<Uuid, Signal>, KnowledgeRetrievalError> {
-    let rows = sqlx::query(
-        "SELECT c.id,c.product_version_id,c.document_id,c.chunk_type,c.content,c.context_header,c.parent_chunk_id,
-                p.id AS product_id,d.file_name
-           FROM knowledge_chunks c JOIN knowledge_documents d ON d.id=c.document_id AND d.product_version_id=c.product_version_id
-           JOIN knowledge_product_versions pv ON pv.id=c.product_version_id JOIN knowledge_products p ON p.id=pv.product_id
-           JOIN knowledge_workspaces w ON w.id=p.workspace_id
-          WHERE w.kind=$1 AND c.product_version_id=ANY($2::uuid[]) AND d.deleted_at IS NULL AND d.parse_status NOT IN ('deleting','deleted','cancelled') AND c.generation=d.active_generation
-            AND d.enable_status='enabled' AND d.index_ready AND c.chunk_type=ANY($3::text[])
-            AND (c.chunk_type<>'image_ocr' OR EXISTS (SELECT 1 FROM knowledge_image_chunk_links mapping WHERE mapping.chunk_id=c.id))"
-    ).bind(workspace_kind).bind(versions).bind(SIGNAL_TYPES.as_slice()).fetch_all(&mut **tx).await.map_err(db)?;
-    Ok(rows
+    let chunks =
+        load_live_indexed_chunks(tx, workspace_kind, versions, SIGNAL_TYPES.as_slice()).await?;
+    Ok(chunks
         .into_iter()
-        .map(|row| {
-            let id = row.get("id");
+        .map(|chunk| {
+            let id = chunk.id;
             (
                 id,
                 Signal {
                     id,
-                    product_id: row.get("product_id"),
-                    version_id: row.get("product_version_id"),
-                    document_id: row.get("document_id"),
-                    chunk_type: row.get("chunk_type"),
-                    context_header: row.get("context_header"),
-                    parent_chunk_id: row.get("parent_chunk_id"),
+                    product_id: chunk.product_id,
+                    version_id: chunk.version_id,
+                    document_id: chunk.document_id,
+                    chunk_type: chunk.chunk_type,
+                    context_header: chunk.context_header,
+                    parent_chunk_id: chunk.parent_chunk_id,
                 },
             )
         })
@@ -829,26 +888,25 @@ async fn load_sources(
     workspace_kind: &str,
     versions: &[Uuid],
 ) -> Result<Vec<Source>, KnowledgeRetrievalError> {
-    let rows=sqlx::query(
-        "SELECT c.id,c.product_version_id,c.document_id,c.chunk_type,c.content,c.context_header,c.parent_chunk_id,p.id AS product_id,d.file_name
-           FROM knowledge_chunks c JOIN knowledge_documents d ON d.id=c.document_id AND d.product_version_id=c.product_version_id
-           JOIN knowledge_product_versions pv ON pv.id=c.product_version_id JOIN knowledge_products p ON p.id=pv.product_id JOIN knowledge_workspaces w ON w.id=p.workspace_id
-          WHERE w.kind=$1 AND c.product_version_id=ANY($2::uuid[]) AND d.deleted_at IS NULL AND d.parse_status NOT IN ('deleting','deleted','cancelled') AND c.generation=d.active_generation AND d.enable_status='enabled' AND d.index_ready
-            AND c.chunk_type=ANY($3::text[])
-            AND (c.chunk_type<>'image_ocr' OR EXISTS (SELECT 1 FROM knowledge_image_chunk_links mapping WHERE mapping.chunk_id=c.id))"
-    ).bind(workspace_kind).bind(versions).bind(["text","parent_text","image_ocr"].as_slice()).fetch_all(&mut **tx).await.map_err(db)?;
-    Ok(rows
+    let chunks = load_live_indexed_chunks(
+        tx,
+        workspace_kind,
+        versions,
+        TRUSTED_SOURCE_TYPES.as_slice(),
+    )
+    .await?;
+    Ok(chunks
         .into_iter()
-        .map(|row| Source {
-            product_id: row.get("product_id"),
-            version_id: row.get("product_version_id"),
-            document_id: row.get("document_id"),
-            id: row.get("id"),
-            chunk_type: row.get("chunk_type"),
-            content: row.get("content"),
-            file_name: row.get("file_name"),
-            context_header: row.get("context_header"),
-            parent_chunk_id: row.get("parent_chunk_id"),
+        .map(|chunk| Source {
+            product_id: chunk.product_id,
+            version_id: chunk.version_id,
+            document_id: chunk.document_id,
+            id: chunk.id,
+            chunk_type: chunk.chunk_type,
+            content: chunk.content,
+            file_name: chunk.file_name,
+            context_header: chunk.context_header,
+            parent_chunk_id: chunk.parent_chunk_id,
         })
         .collect())
 }
