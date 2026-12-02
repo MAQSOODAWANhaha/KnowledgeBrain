@@ -621,6 +621,28 @@ async fn freeze_vector_index_snapshot_v2(
     tx: &mut Transaction<'_, Postgres>,
     product_version_id: Uuid,
 ) -> Result<FrozenVectorIndexSnapshotV2, VectorIndexErrorV2> {
+    let binding = supported_embedding_binding(tx, product_version_id).await?;
+    let inputs = indexable_embedding_inputs(tx, product_version_id).await?;
+    validate_input_bounds(&inputs)?;
+    Ok(FrozenVectorIndexSnapshotV2 {
+        source_snapshot_sha256: source_snapshot_sha256_v2(&binding.revision_sha256, &inputs),
+        revision: binding.revision,
+        revision_sha256: binding.revision_sha256,
+        credential_ref: binding.credential_ref,
+        inputs,
+    })
+}
+
+struct SupportedEmbeddingBinding {
+    revision: EmbeddingRevisionV2,
+    revision_sha256: String,
+    credential_ref: String,
+}
+
+async fn supported_embedding_binding(
+    tx: &mut Transaction<'_, Postgres>,
+    product_version_id: Uuid,
+) -> Result<SupportedEmbeddingBinding, VectorIndexErrorV2> {
     let row = sqlx::query(
         "SELECT binding.embedding_revision_sha256,revision.canonical_revision_payload,revision.credential_ref
            FROM public.knowledge_product_versions version
@@ -642,9 +664,23 @@ async fn freeze_vector_index_snapshot_v2(
         )
     })?;
     let revision_sha256 = row.get::<String, _>("embedding_revision_sha256");
-    let revision_payload = row.get::<Vec<u8>, _>("canonical_revision_payload");
+    let revision = canonical_embedding_revision(
+        &row.get::<Vec<u8>, _>("canonical_revision_payload"),
+        &revision_sha256,
+    )?;
+    Ok(SupportedEmbeddingBinding {
+        revision,
+        revision_sha256,
+        credential_ref: row.get("credential_ref"),
+    })
+}
+
+fn canonical_embedding_revision(
+    revision_payload: &[u8],
+    revision_sha256: &str,
+) -> Result<EmbeddingRevisionV2, VectorIndexErrorV2> {
     let revision =
-        serde_json::from_slice::<EmbeddingRevisionV2>(&revision_payload).map_err(|error| {
+        serde_json::from_slice::<EmbeddingRevisionV2>(revision_payload).map_err(|error| {
             VectorIndexErrorV2::InvalidConfiguration(format!(
                 "invalid embedding revision artifact: {error}"
             ))
@@ -660,6 +696,14 @@ async fn freeze_vector_index_snapshot_v2(
             "non-canonical embedding revision artifact".into(),
         ));
     }
+    Ok(revision)
+}
+
+/// Live enabled chunks. OCR text counts only after its artifact link exists.
+async fn indexable_embedding_inputs(
+    tx: &mut Transaction<'_, Postgres>,
+    product_version_id: Uuid,
+) -> Result<Vec<VectorEmbeddingInputV2>, VectorIndexErrorV2> {
     let rows = sqlx::query(
         "SELECT chunk.id,chunk.context_header,chunk.content
            FROM public.knowledge_chunks chunk
@@ -680,31 +724,20 @@ async fn freeze_vector_index_snapshot_v2(
     .fetch_all(&mut **tx)
     .await
     .map_err(VectorIndexErrorV2::Database)?;
-    let inputs = rows
+    Ok(rows
         .into_iter()
         .map(|row| {
-            let chunk_id = row.get("id");
             let canonical_input = canonical_embedding_input_v2(
                 row.get::<String, _>("context_header").as_str(),
                 row.get::<String, _>("content").as_str(),
             );
             VectorEmbeddingInputV2 {
-                chunk_id,
+                chunk_id: row.get("id"),
                 indexed_content_sha256: canonical_sha256(&canonical_input),
                 canonical_input,
             }
         })
-        .collect::<Vec<_>>();
-    validate_input_bounds(&inputs)?;
-    let source_snapshot_sha256 = source_snapshot_sha256_v2(&revision_sha256, &inputs);
-    let credential_ref = row.get::<String, _>("credential_ref");
-    Ok(FrozenVectorIndexSnapshotV2 {
-        revision,
-        revision_sha256,
-        credential_ref,
-        inputs,
-        source_snapshot_sha256,
-    })
+        .collect())
 }
 
 pub fn canonical_embedding_input_v2(context_header: &str, content: &str) -> String {
