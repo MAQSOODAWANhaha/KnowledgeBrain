@@ -299,71 +299,104 @@ pub async fn resolve_pg_assembly_targets(
     version_id: Option<&str>,
     include_library: bool,
 ) -> Result<Vec<Uuid>, sqlx::Error> {
-    let mut targets = Vec::new();
-    if let Some(vs) = version_id {
-        if vs == "current" {
-            let id = sqlx::query_scalar::<_, Option<Uuid>>(
-                "SELECT current_version_id FROM knowledge_products WHERE id = $1",
-            )
-            .bind(product_id)
-            .fetch_optional(pool)
-            .await?
-            .flatten();
-            let Some(id) = id else {
-                return Ok(Vec::new());
-            };
-            targets.push(id);
-        } else if let Ok(id) = Uuid::parse_str(vs) {
-            let ok: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM knowledge_product_versions WHERE id = $1 AND product_id = $2)",
-            )
-            .bind(id)
-            .bind(product_id)
-            .fetch_one(pool)
-            .await?;
-            if ok {
-                targets.push(id);
-            }
-        }
-    } else {
-        let ids: Vec<Uuid> = sqlx::query_scalar(
-            "SELECT id FROM knowledge_product_versions
-             WHERE product_id = $1 AND status = 'active' AND deleted_at IS NULL",
-        )
-        .bind(product_id)
-        .fetch_all(pool)
-        .await?;
-        targets.extend(ids);
-    }
+    let mut targets = match version_id {
+        Some(label) => match requested_assembly_versions(pool, product_id, label).await? {
+            RequestedAssemblyVersions::MissingCurrent => return Ok(Vec::new()),
+            RequestedAssemblyVersions::Selected(versions) => versions,
+        },
+        None => active_assembly_versions(pool, product_id).await?,
+    };
     if include_library {
-        let kind: Option<String> =
-            sqlx::query_scalar("SELECT kind FROM knowledge_products WHERE id = $1")
-                .bind(product_id)
-                .fetch_optional(pool)
-                .await?;
-        if kind.as_deref() != Some("library") {
-            let ws: Option<Uuid> =
-                sqlx::query_scalar("SELECT workspace_id FROM knowledge_products WHERE id = $1")
-                    .bind(product_id)
-                    .fetch_optional(pool)
-                    .await?;
-            if let Some(ws) = ws {
-                let libs: Vec<Uuid> = sqlx::query_scalar(
-                    "SELECT p.current_version_id FROM knowledge_products p
-                     JOIN knowledge_product_versions pv ON pv.id = p.current_version_id
-                     WHERE p.workspace_id = $1 AND p.kind = 'library'
-                       AND pv.status = 'active' AND pv.deleted_at IS NULL",
-                )
-                .bind(ws)
-                .fetch_all(pool)
-                .await?;
-                targets.extend(libs);
-            }
-        }
+        targets.extend(library_assembly_versions(pool, product_id).await?);
     }
     targets.sort();
     targets.dedup();
     Ok(targets)
+}
+
+/// A missing `current` pointer stops the lookup before library versions are added.
+enum RequestedAssemblyVersions {
+    MissingCurrent,
+    Selected(Vec<Uuid>),
+}
+
+async fn requested_assembly_versions(
+    pool: &PgPool,
+    product_id: Uuid,
+    label: &str,
+) -> Result<RequestedAssemblyVersions, sqlx::Error> {
+    if label == "current" {
+        let id = sqlx::query_scalar::<_, Option<Uuid>>(
+            "SELECT current_version_id FROM knowledge_products WHERE id = $1",
+        )
+        .bind(product_id)
+        .fetch_optional(pool)
+        .await?
+        .flatten();
+        return Ok(match id {
+            Some(id) => RequestedAssemblyVersions::Selected(vec![id]),
+            None => RequestedAssemblyVersions::MissingCurrent,
+        });
+    }
+    let mut versions = Vec::new();
+    if let Ok(id) = Uuid::parse_str(label) {
+        let belongs: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM knowledge_product_versions WHERE id = $1 AND product_id = $2)",
+        )
+        .bind(id)
+        .bind(product_id)
+        .fetch_one(pool)
+        .await?;
+        if belongs {
+            versions.push(id);
+        }
+    }
+    Ok(RequestedAssemblyVersions::Selected(versions))
+}
+
+async fn active_assembly_versions(
+    pool: &PgPool,
+    product_id: Uuid,
+) -> Result<Vec<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM knowledge_product_versions
+         WHERE product_id = $1 AND status = 'active' AND deleted_at IS NULL",
+    )
+    .bind(product_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Current versions of library products in the same workspace. A library adds none.
+async fn library_assembly_versions(
+    pool: &PgPool,
+    product_id: Uuid,
+) -> Result<Vec<Uuid>, sqlx::Error> {
+    let kind: Option<String> =
+        sqlx::query_scalar("SELECT kind FROM knowledge_products WHERE id = $1")
+            .bind(product_id)
+            .fetch_optional(pool)
+            .await?;
+    if kind.as_deref() == Some("library") {
+        return Ok(Vec::new());
+    }
+    let workspace_id: Option<Uuid> =
+        sqlx::query_scalar("SELECT workspace_id FROM knowledge_products WHERE id = $1")
+            .bind(product_id)
+            .fetch_optional(pool)
+            .await?;
+    let Some(workspace_id) = workspace_id else {
+        return Ok(Vec::new());
+    };
+    sqlx::query_scalar(
+        "SELECT p.current_version_id FROM knowledge_products p
+         JOIN knowledge_product_versions pv ON pv.id = p.current_version_id
+         WHERE p.workspace_id = $1 AND p.kind = 'library'
+           AND pv.status = 'active' AND pv.deleted_at IS NULL",
+    )
+    .bind(workspace_id)
+    .fetch_all(pool)
+    .await
 }
 
 #[cfg(test)]
