@@ -119,83 +119,117 @@ pub fn build_trace(
     parse_status: ParseStatus,
     rows: &[Span],
 ) -> (TraceNode, String, Option<Span>) {
-    let synthetic = match parse_status {
+    let status = unrecorded_span_status(parse_status);
+    let recorded = scan_trace_rows(rows);
+    let mut root = match &recorded.root {
+        Some(span) => node_from(span),
+        None => unrecorded_trace_node(ROOT_NAME, KIND_ROOT, status, attempt, None),
+    };
+    let root_id = root.span_id;
+    let mut seen_stages = std::collections::HashSet::new();
+    for row in rows {
+        if root_id.is_some_and(|id| row.span_id == id) {
+            continue;
+        }
+        if row.kind == KIND_STAGE {
+            seen_stages.insert(row.name.clone());
+        }
+        place_trace_span(&mut root, root_id, row);
+    }
+    fill_unrecorded_stages(&mut root, &seen_stages, status, attempt, root_id);
+    (root, recorded.current_stage, recorded.last_fail)
+}
+
+struct RecordedTrace {
+    root: Option<Span>,
+    current_stage: String,
+    last_fail: Option<Span>,
+}
+
+fn unrecorded_span_status(parse_status: ParseStatus) -> SpanStatus {
+    match parse_status {
         ParseStatus::Completed => STATUS_DONE,
         ParseStatus::Failed => STATUS_FAILED,
         ParseStatus::Cancelled | ParseStatus::Deleting | ParseStatus::Deleted => STATUS_CANCELLED,
         _ => STATUS_PENDING,
+    }
+}
+
+/// First root, first running stage, and the latest failure, in row order.
+fn scan_trace_rows(rows: &[Span]) -> RecordedTrace {
+    let mut recorded = RecordedTrace {
+        root: None,
+        current_stage: String::new(),
+        last_fail: None,
     };
-    let mut current_stage = String::new();
-    let mut last_fail: Option<Span> = None;
-    let mut root_span: Option<Span> = None;
-    for r in rows {
-        if r.kind == KIND_ROOT && root_span.is_none() {
-            root_span = Some(r.clone());
+    for row in rows {
+        if row.kind == KIND_ROOT && recorded.root.is_none() {
+            recorded.root = Some(row.clone());
         }
-        if r.kind == KIND_STAGE && r.status == STATUS_RUNNING && current_stage.is_empty() {
-            current_stage = r.name.clone();
+        if row.kind == KIND_STAGE
+            && row.status == STATUS_RUNNING
+            && recorded.current_stage.is_empty()
+        {
+            recorded.current_stage = row.name.clone();
         }
-        if r.status == STATUS_FAILED {
-            last_fail = Some(r.clone());
+        if row.status == STATUS_FAILED {
+            recorded.last_fail = Some(row.clone());
         }
     }
-    let mut root = match root_span {
-        Some(r) => node_from(&r),
-        None => TraceNode {
-            span_id: None,
-            parent_span_id: None,
-            name: ROOT_NAME.into(),
-            kind: KIND_ROOT.into(),
-            status: synthetic,
-            attempt,
-            output: None,
-            error_message: String::new(),
-            started_at: None,
-            finished_at: None,
-            duration_ms: None,
-            children: Vec::new(),
-        },
-    };
-    let root_id = root.span_id;
-    let mut seen_stages = std::collections::HashSet::new();
-    for r in rows {
-        if root_id.is_some() && r.span_id == root.span_id.unwrap_or(Uuid::nil()) {
-            continue;
-        }
-        if r.kind == KIND_STAGE {
-            seen_stages.insert(r.name.clone());
-        }
-        let child = node_from(r);
-        if r.parent_span_id.is_some() && r.parent_span_id == root_id {
-            root.children.push(child);
-        } else if let Some(pid) = r.parent_span_id {
-            if !attach_child(&mut root, pid, child) {
-                root.children.push(node_from(r));
-            }
-        } else if r.kind != KIND_ROOT {
-            root.children.push(child);
-        }
+    recorded
+}
+
+fn unrecorded_trace_node(
+    name: &str,
+    kind: &str,
+    status: SpanStatus,
+    attempt: i32,
+    parent_span_id: Option<Uuid>,
+) -> TraceNode {
+    TraceNode {
+        span_id: None,
+        parent_span_id,
+        name: name.into(),
+        kind: kind.into(),
+        status,
+        attempt,
+        output: None,
+        error_message: String::new(),
+        started_at: None,
+        finished_at: None,
+        duration_ms: None,
+        children: Vec::new(),
     }
+}
+
+fn place_trace_span(root: &mut TraceNode, root_id: Option<Uuid>, row: &Span) {
+    let child = node_from(row);
+    if row.parent_span_id.is_some() && row.parent_span_id == root_id {
+        root.children.push(child);
+    } else if let Some(parent_id) = row.parent_span_id {
+        if !attach_child(root, parent_id, child) {
+            root.children.push(node_from(row));
+        }
+    } else if row.kind != KIND_ROOT {
+        root.children.push(child);
+    }
+}
+
+fn fill_unrecorded_stages(
+    root: &mut TraceNode,
+    seen_stages: &std::collections::HashSet<String>,
+    status: SpanStatus,
+    attempt: i32,
+    root_id: Option<Uuid>,
+) {
     for name in ALL_STAGES {
         if seen_stages.contains(name) {
             continue;
         }
-        root.children.push(TraceNode {
-            span_id: None,
-            parent_span_id: root_id,
-            name: (*name).into(),
-            kind: KIND_STAGE.into(),
-            status: synthetic,
-            attempt,
-            output: None,
-            error_message: String::new(),
-            started_at: None,
-            finished_at: None,
-            duration_ms: None,
-            children: Vec::new(),
-        });
+        root.children.push(unrecorded_trace_node(
+            name, KIND_STAGE, status, attempt, root_id,
+        ));
     }
-    (root, current_stage, last_fail)
 }
 
 fn node_from(r: &Span) -> TraceNode {
