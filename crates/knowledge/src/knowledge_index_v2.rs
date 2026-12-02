@@ -240,78 +240,121 @@ impl VectorEmbeddingProviderV2 for StrictVectorEmbeddingClientV2 {
         credential_ref: &str,
         inputs: &[VectorEmbeddingInputV2],
     ) -> Result<Vec<Vec<f32>>, VectorIndexErrorV2> {
-        revision.validate().map_err(|error| {
-            VectorIndexErrorV2::InvalidConfiguration(format!("invalid embedding revision: {error}"))
-        })?;
-        if !revision.endpoint_identity.starts_with("https://") {
-            return Err(VectorIndexErrorV2::InvalidConfiguration(
-                "embedding endpoint must use https".into(),
-            ));
-        }
+        require_https_embedding_revision(revision)?;
         if inputs.is_empty() {
             return Ok(Vec::new());
         }
         validate_input_bounds(inputs)?;
-        let credential = self.credentials.resolve(credential_ref).await?;
-        if credential.is_empty() {
-            return Err(VectorIndexErrorV2::InvalidConfiguration(
-                "embedding credential resolution returned an empty credential".into(),
-            ));
-        }
+        let credential =
+            nonempty_embedding_credential(self.credentials.as_ref(), credential_ref).await?;
 
         let mut embeddings = Vec::with_capacity(inputs.len());
         let mut total_response_bytes = 0usize;
         for batch in inputs.chunks(VECTOR_EMBEDDING_BATCH_MAX_INPUTS_V2) {
             let response = self
                 .transport
-                .send(VectorEmbeddingTransportRequestV2 {
-                    endpoint: revision.endpoint_identity.clone(),
-                    credential: credential.clone(),
-                    model: revision.provider_model_identifier.clone(),
-                    request_config_sha256: revision.request_config_sha256.clone(),
-                    inputs: batch
-                        .iter()
-                        .map(|value| value.canonical_input.clone())
-                        .collect(),
-                })
+                .send(embedding_batch_request(revision, &credential, batch))
                 .await?;
-            if !response.status.is_success() {
-                return Err(provider_status_error(response.status));
-            }
-            if response
-                .content_length
-                .is_some_and(|length| length > VECTOR_EMBEDDING_MAX_BATCH_RESPONSE_BYTES_V2 as u64)
-                || response.bytes.len() > VECTOR_EMBEDDING_MAX_BATCH_RESPONSE_BYTES_V2
-            {
-                return Err(VectorIndexErrorV2::Unavailable(
-                    "embedding provider response exceeds byte limit".into(),
-                ));
-            }
-            total_response_bytes = total_response_bytes
-                .checked_add(response.bytes.len())
-                .ok_or_else(|| {
-                    VectorIndexErrorV2::Unavailable(
-                        "embedding provider response byte count overflow".into(),
-                    )
-                })?;
-            if total_response_bytes > VECTOR_EMBEDDING_MAX_TOTAL_RESPONSE_BYTES_V2 {
-                return Err(VectorIndexErrorV2::Unavailable(
-                    "embedding provider version response exceeds byte limit".into(),
-                ));
-            }
+            account_embedding_response(&response, &mut total_response_bytes)?;
             embeddings.extend(parse_batch_response(
                 &response.bytes,
                 revision,
                 batch.len(),
             )?);
         }
-        if embeddings.len() != inputs.len() {
-            return Err(VectorIndexErrorV2::Unavailable(
-                "embedding provider returned partial batch output".into(),
-            ));
-        }
+        require_complete_embedding_batch(&embeddings, inputs.len())?;
         Ok(embeddings)
     }
+}
+
+fn require_https_embedding_revision(
+    revision: &EmbeddingRevisionV2,
+) -> Result<(), VectorIndexErrorV2> {
+    revision.validate().map_err(|error| {
+        VectorIndexErrorV2::InvalidConfiguration(format!("invalid embedding revision: {error}"))
+    })?;
+    if !revision.endpoint_identity.starts_with("https://") {
+        return Err(VectorIndexErrorV2::InvalidConfiguration(
+            "embedding endpoint must use https".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn nonempty_embedding_credential(
+    credentials: &dyn EmbeddingCredentialResolverV2,
+    credential_ref: &str,
+) -> Result<String, VectorIndexErrorV2> {
+    let credential = credentials.resolve(credential_ref).await?;
+    if credential.is_empty() {
+        return Err(VectorIndexErrorV2::InvalidConfiguration(
+            "embedding credential resolution returned an empty credential".into(),
+        ));
+    }
+    Ok(credential)
+}
+
+fn embedding_batch_request(
+    revision: &EmbeddingRevisionV2,
+    credential: &str,
+    batch: &[VectorEmbeddingInputV2],
+) -> VectorEmbeddingTransportRequestV2 {
+    VectorEmbeddingTransportRequestV2 {
+        endpoint: revision.endpoint_identity.clone(),
+        credential: credential.to_owned(),
+        model: revision.provider_model_identifier.clone(),
+        request_config_sha256: revision.request_config_sha256.clone(),
+        inputs: batch
+            .iter()
+            .map(|value| value.canonical_input.clone())
+            .collect(),
+    }
+}
+
+/// Reject a failed status before counting bytes. A declared or actual body over
+/// the batch cap, an overflowing running total, or a version total over the cap
+/// are all provider-unavailable.
+fn account_embedding_response(
+    response: &VectorEmbeddingTransportResponseV2,
+    total_response_bytes: &mut usize,
+) -> Result<(), VectorIndexErrorV2> {
+    if !response.status.is_success() {
+        return Err(provider_status_error(response.status));
+    }
+    if response
+        .content_length
+        .is_some_and(|length| length > VECTOR_EMBEDDING_MAX_BATCH_RESPONSE_BYTES_V2 as u64)
+        || response.bytes.len() > VECTOR_EMBEDDING_MAX_BATCH_RESPONSE_BYTES_V2
+    {
+        return Err(VectorIndexErrorV2::Unavailable(
+            "embedding provider response exceeds byte limit".into(),
+        ));
+    }
+    *total_response_bytes = total_response_bytes
+        .checked_add(response.bytes.len())
+        .ok_or_else(|| {
+            VectorIndexErrorV2::Unavailable(
+                "embedding provider response byte count overflow".into(),
+            )
+        })?;
+    if *total_response_bytes > VECTOR_EMBEDDING_MAX_TOTAL_RESPONSE_BYTES_V2 {
+        return Err(VectorIndexErrorV2::Unavailable(
+            "embedding provider version response exceeds byte limit".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn require_complete_embedding_batch(
+    embeddings: &[Vec<f32>],
+    expected: usize,
+) -> Result<(), VectorIndexErrorV2> {
+    if embeddings.len() != expected {
+        return Err(VectorIndexErrorV2::Unavailable(
+            "embedding provider returned partial batch output".into(),
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
