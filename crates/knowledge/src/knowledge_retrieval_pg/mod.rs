@@ -693,61 +693,9 @@ impl PostgresKnowledgeRetrievalAdapter {
         .await
         .map_err(database_unavailable)?;
 
-        let normalized_requirement = normalize_exact_v2(requirement_text);
-        let mut eligible_versions = BTreeMap::new();
-        let mut candidates = Vec::new();
-        for row in rows {
-            let product_id = row.get::<Uuid, _>("product_id");
-            let product_version_id = row.get::<Uuid, _>("product_version_id");
-            eligible_versions
-                .entry((product_id, product_version_id))
-                .or_insert_with(|| EligibleEvidenceVersionV1 {
-                    product_id,
-                    product_version_id,
-                    workspace_kind: workspace_kind.to_string(),
-                    frozen_display_name: product_version_id.to_string(),
-                });
-            let Some(chunk_utf8) = row.get::<Option<String>, _>("content") else {
-                continue;
-            };
-            let (Some(document_id), Some(source_chunk_id), Some(file_name), Some(chunk_type)) = (
-                row.get::<Option<Uuid>, _>("document_id"),
-                row.get::<Option<Uuid>, _>("source_chunk_id"),
-                row.get::<Option<String>, _>("file_name"),
-                row.get::<Option<String>, _>("chunk_type"),
-            ) else {
-                return Err(KnowledgeRetrievalError::Unavailable(
-                    "v2 retrieval query returned a partial hit projection".into(),
-                ));
-            };
-            if !normalize_exact_v2(&chunk_utf8).contains(&normalized_requirement) {
-                continue;
-            }
-            let source_type = match chunk_type.as_str() {
-                "text" => KnowledgeSourceTypeV2::Text,
-                "parent_text" => KnowledgeSourceTypeV2::ParentText,
-                "image_ocr" => KnowledgeSourceTypeV2::ImageOcr,
-                _ => {
-                    return Err(KnowledgeRetrievalError::Unavailable(
-                        "v2 retrieval query returned an untrusted source type".into(),
-                    ));
-                }
-            };
-            candidates.push(ExactCandidateV2 {
-                document_id,
-                source_chunk_id,
-                product_id,
-                product_version_id,
-                frozen_document_display_name: file_name,
-                chunk_utf8,
-                source_type,
-            });
-        }
-        require_exact_selected_scope(selected_versions, &eligible_versions)?;
-        Ok(ExactScopeRows {
-            eligible_versions,
-            candidates,
-        })
+        let folded = fold_exact_scope_rows(rows, workspace_kind, requirement_text)?;
+        require_exact_selected_scope(selected_versions, &folded.eligible_versions)?;
+        Ok(folded)
     }
 
     async fn validate_supported_policy_v2(
@@ -902,6 +850,70 @@ struct ExactScope<'a> {
 struct ExactScopeRows {
     eligible_versions: BTreeMap<(Uuid, Uuid), EligibleEvidenceVersionV1>,
     candidates: Vec<ExactCandidateV2>,
+}
+
+/// Eligible versions plus chunks whose normalized text contains the requirement.
+/// A version with no matching chunk is still eligible. A partial document
+/// projection, or a source type outside the trusted set, is a broken query.
+fn fold_exact_scope_rows(
+    rows: Vec<sqlx::postgres::PgRow>,
+    workspace_kind: &str,
+    requirement_text: &str,
+) -> Result<ExactScopeRows, KnowledgeRetrievalError> {
+    let normalized_requirement = normalize_exact_v2(requirement_text);
+    let mut eligible_versions = BTreeMap::new();
+    let mut candidates = Vec::new();
+    for row in rows {
+        let product_id = row.get::<Uuid, _>("product_id");
+        let product_version_id = row.get::<Uuid, _>("product_version_id");
+        eligible_versions
+            .entry((product_id, product_version_id))
+            .or_insert_with(|| EligibleEvidenceVersionV1 {
+                product_id,
+                product_version_id,
+                workspace_kind: workspace_kind.to_string(),
+                frozen_display_name: product_version_id.to_string(),
+            });
+        let Some(chunk_utf8) = row.get::<Option<String>, _>("content") else {
+            continue;
+        };
+        let (Some(document_id), Some(source_chunk_id), Some(file_name), Some(chunk_type)) = (
+            row.get::<Option<Uuid>, _>("document_id"),
+            row.get::<Option<Uuid>, _>("source_chunk_id"),
+            row.get::<Option<String>, _>("file_name"),
+            row.get::<Option<String>, _>("chunk_type"),
+        ) else {
+            return Err(KnowledgeRetrievalError::Unavailable(
+                "v2 retrieval query returned a partial hit projection".into(),
+            ));
+        };
+        if !normalize_exact_v2(&chunk_utf8).contains(&normalized_requirement) {
+            continue;
+        }
+        let source_type = match chunk_type.as_str() {
+            "text" => KnowledgeSourceTypeV2::Text,
+            "parent_text" => KnowledgeSourceTypeV2::ParentText,
+            "image_ocr" => KnowledgeSourceTypeV2::ImageOcr,
+            _ => {
+                return Err(KnowledgeRetrievalError::Unavailable(
+                    "v2 retrieval query returned an untrusted source type".into(),
+                ));
+            }
+        };
+        candidates.push(ExactCandidateV2 {
+            document_id,
+            source_chunk_id,
+            product_id,
+            product_version_id,
+            frozen_document_display_name: file_name,
+            chunk_utf8,
+            source_type,
+        });
+    }
+    Ok(ExactScopeRows {
+        eligible_versions,
+        candidates,
+    })
 }
 
 struct SemanticRecall<'a> {
