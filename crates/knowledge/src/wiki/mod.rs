@@ -190,6 +190,29 @@ pub fn ingest_on_job(store: &mut WikiJob, product_version_id: Uuid, document_id:
     let _ = process_ingest_on_job(store, product_version_id);
 }
 
+/// Count one map or reduce failure. The op is released for another attempt
+/// until it exceeds `MAX_FAIL_RETRIES`, then it is dead-lettered and finished.
+fn record_ingest_failure(
+    store: &mut WikiJob,
+    op_id: i64,
+    document_id: Uuid,
+    reason: &str,
+    done_ids: &mut Vec<i64>,
+) {
+    let exhausted = if let Some(row) = store.wiki_ops.iter_mut().find(|row| row.id == op_id) {
+        row.fail_count += 1;
+        row.claimed_at = None;
+        row.fail_count > MAX_FAIL_RETRIES
+    } else {
+        false
+    };
+    if exhausted {
+        store.dead_letter(TYPE_WIKI_INGEST, document_id, reason);
+        store.finalize_subtask(document_id);
+        done_ids.push(op_id);
+    }
+}
+
 pub fn process_ingest_on_job(store: &mut WikiJob, version_id: Uuid) -> Result<(), String> {
     let Some(version) = store.versions.get(&version_id).cloned() else {
         clear_lane(store, TYPE_WIKI_INGEST, version_id);
@@ -249,15 +272,7 @@ pub fn process_ingest_on_job(store: &mut WikiJob, version_id: Uuid) -> Result<()
                         mapped.push((op.id, did));
                     }
                     Err(_) => {
-                        if let Some(row) = store.wiki_ops.iter_mut().find(|r| r.id == op.id) {
-                            row.fail_count += 1;
-                            row.claimed_at = None;
-                            if row.fail_count > MAX_FAIL_RETRIES {
-                                store.dead_letter(TYPE_WIKI_INGEST, did, "wiki map failed");
-                                store.finalize_subtask(did);
-                                done_ids.push(op.id);
-                            }
-                        }
+                        record_ingest_failure(store, op.id, did, "wiki map failed", &mut done_ids);
                     }
                 }
             }
@@ -268,15 +283,7 @@ pub fn process_ingest_on_job(store: &mut WikiJob, version_id: Uuid) -> Result<()
     slugs.extend(written);
     for (op_id, did) in mapped {
         if failed_docs.contains(&did) {
-            if let Some(row) = store.wiki_ops.iter_mut().find(|r| r.id == op_id) {
-                row.fail_count += 1;
-                row.claimed_at = None;
-                if row.fail_count > MAX_FAIL_RETRIES {
-                    store.dead_letter(TYPE_WIKI_INGEST, did, "wiki reduce failed");
-                    store.finalize_subtask(did);
-                    done_ids.push(op_id);
-                }
-            }
+            record_ingest_failure(store, op_id, did, "wiki reduce failed", &mut done_ids);
             continue;
         }
         store.finalize_subtask(did);
