@@ -332,13 +332,46 @@ pub fn process_image_on_job(
     enable_ocr: bool,
     enable_caption: bool,
 ) -> Result<(), String> {
-    let document_id = job.document.id;
     let doc = job.document.clone();
     if doc.parse_status.is_aborted() {
         return Ok(());
     }
     let version = job.version.clone();
     let parent = parent_text_chunk_job(job, image_key);
+    let locations = image_evidence_locations(job, image_key);
+    // Read cached lanes before replacing them. A serde failure writes nothing.
+    let lanes = image_lane_outputs(
+        job,
+        image_key,
+        image_source_type,
+        enable_ocr,
+        enable_caption,
+    )?;
+    drop_prior_image_chunks_job(job, image_key);
+    write_image_lane_chunks(
+        job,
+        ImageLaneChunks {
+            document_id: doc.id,
+            product_version_id: doc.product_version_id,
+            title: &doc.title,
+            vector_enabled: version.vector_enabled,
+            keyword_enabled: version.keyword_enabled,
+            image_key,
+            parent,
+            locations,
+            ocr_provenance: lanes.ocr_provenance,
+            parts: lanes.parts,
+        },
+    )?;
+    if lanes.errors.is_empty() {
+        Ok(())
+    } else {
+        Err(lanes.errors.join("; "))
+    }
+}
+
+/// Distinct physical occurrences of one image, ordered by page then byte offset.
+fn image_evidence_locations(job: &DocJob, image_key: &str) -> Vec<serde_json::Value> {
     let mut locations: Vec<_> = job
         .chunks
         .values()
@@ -355,6 +388,24 @@ pub fn process_image_on_job(
         )
     });
     locations.dedup_by(|a, b| a["unit_id"] == b["unit_id"] && a["start_byte"] == b["start_byte"]);
+    locations
+}
+
+struct ImageLaneOutput {
+    parts: Vec<(&'static str, String)>,
+    errors: Vec<String>,
+    ocr_provenance: Option<serde_json::Value>,
+}
+
+/// OCR, then caption. A cached lane is reused; only missing OCR subdivides the image.
+/// Caption failure stays on that lane and is never stored as OCR evidence.
+fn image_lane_outputs(
+    job: &DocJob,
+    image_key: &str,
+    image_source_type: &str,
+    enable_ocr: bool,
+    enable_caption: bool,
+) -> Result<ImageLaneOutput, String> {
     let language = language_for_job(job);
     let base = vlm_base_url();
     let mut parts = Vec::new();
@@ -377,8 +428,6 @@ pub fn process_image_on_job(
         if !enabled {
             continue;
         }
-        // Retry only the failed lane. A caption failure never discards completed
-        // literal OCR, and a caption is never accepted as OCR evidence.
         let cached = job
             .chunks
             .values()
@@ -416,12 +465,46 @@ pub fn process_image_on_job(
             Err(error) => errors.push(format!("{kind}_error: {error}")),
         }
     }
-    drop_prior_image_chunks_job(job, image_key);
+    Ok(ImageLaneOutput {
+        parts,
+        errors,
+        ocr_provenance,
+    })
+}
+
+struct ImageLaneChunks<'a> {
+    document_id: Uuid,
+    product_version_id: Uuid,
+    title: &'a str,
+    vector_enabled: bool,
+    keyword_enabled: bool,
+    image_key: &'a str,
+    parent: Option<Uuid>,
+    locations: Vec<serde_json::Value>,
+    ocr_provenance: Option<serde_json::Value>,
+    parts: Vec<(&'static str, String)>,
+}
+
+/// Partial OCR is stored but not embedded. The image key is applied after indexing
+/// so the embedding sees an empty context header.
+fn write_image_lane_chunks(job: &mut DocJob, written: ImageLaneChunks<'_>) -> Result<(), String> {
+    let ImageLaneChunks {
+        document_id,
+        product_version_id,
+        title,
+        vector_enabled,
+        keyword_enabled,
+        image_key,
+        parent,
+        locations,
+        ocr_provenance,
+        parts,
+    } = written;
     for (ctype, content) in parts {
         let mut ch = Chunk {
             id: Uuid::new_v4(),
             document_id,
-            product_version_id: doc.product_version_id,
+            product_version_id,
             chunk_type: ctype.into(),
             content: content.clone(),
             context_header: String::new(),
@@ -435,19 +518,15 @@ pub fn process_image_on_job(
             crate::index::index_one_in(
                 &mut job.embeddings,
                 &ch,
-                &doc.title,
-                version.vector_enabled,
-                version.keyword_enabled,
+                title,
+                vector_enabled,
+                keyword_enabled,
             )?;
         }
         ch.context_header = image_key.to_string();
         job.chunks.insert(ch.id, ch);
     }
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(errors.join("; "))
-    }
+    Ok(())
 }
 
 fn parent_text_chunk_job(job: &DocJob, image_key: &str) -> Option<uuid::Uuid> {
