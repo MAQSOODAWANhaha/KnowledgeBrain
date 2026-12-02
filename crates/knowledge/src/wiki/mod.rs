@@ -707,105 +707,143 @@ fn reduce_grouped(
     grouped: std::collections::HashMap<String, Vec<SlugUpdate>>,
 ) -> (Vec<(String, String)>, std::collections::HashSet<Uuid>) {
     let mut failed = std::collections::HashSet::new();
-    let mut jobs = Vec::new();
     let valid_links: String = grouped
         .keys()
-        .map(|s| format!("- [[{s}]]"))
+        .map(|slug| format!("- [[{slug}]]"))
         .collect::<Vec<_>>()
         .join("\n");
+    let mut jobs = Vec::new();
     for (slug, updates) in grouped {
         if !try_slug_lock(store, version_id, &slug) {
-            for u in &updates {
-                failed.insert(u.document_id);
+            for update in &updates {
+                failed.insert(update.document_id);
             }
             continue;
         }
-        // Draft pages were invalidated by a source change. Their old prose and
-        // references are never inputs to a newly published generation.
-        let existing = store
-            .wiki
-            .get(&(version_id, slug.clone()))
-            .filter(|page| page.status == crate::WikiStatus::Published)
-            .cloned();
-        let mut chunk_ids = Vec::new();
-        for u in &updates {
-            chunk_ids.extend(u.chunk_ids.iter().copied());
-        }
-        chunk_ids.sort();
-        chunk_ids.dedup();
-        let chunks: Vec<Chunk> = chunk_ids
-            .iter()
-            .filter_map(|id| store.chunks.get(id).cloned())
-            .collect();
-        let retract_ids: std::collections::HashSet<Uuid> = updates
-            .iter()
-            .filter(|u| u.update_type == "retract" || u.update_type == "retractStale")
-            .map(|u| u.document_id)
-            .collect();
-        let remaining = if retract_ids.is_empty() {
-            String::new()
-        } else {
-            let keep: Vec<Uuid> = existing
-                .as_ref()
-                .map(|p| {
-                    p.source_refs
-                        .iter()
-                        .copied()
-                        .filter(|id| !retract_ids.contains(id))
-                        .collect()
-                })
-                .unwrap_or_default();
-            keep.iter()
-                .filter_map(|did| {
-                    store.wiki.values().find(|p| {
-                        p.product_version_id == version_id
-                            && p.status == crate::WikiStatus::Published
-                            && p.page_type == PAGE_SUMMARY
-                            && p.source_refs.contains(did)
-                    })
-                })
-                .map(|p| {
-                    format!(
-                        "<document>\n<title>{}</title>\n<content>\n{}\n</content>\n</document>\n",
-                        p.title, p.content
-                    )
-                })
-                .collect()
-        };
-        jobs.push(ReduceJob {
-            slug,
-            updates,
-            existing,
-            chunks,
-            remaining,
-            valid_links: valid_links.clone(),
-        });
+        jobs.push(reduce_job(store, version_id, slug, updates, &valid_links));
     }
-    type BatchOut = Option<ReducePatch>;
-    let collected = std::sync::Mutex::new(Vec::<BatchOut>::new());
+    let written = publish_reduce_patches(store, version_id, run_reduce_jobs(model, &jobs));
+    for job in &jobs {
+        if written.iter().all(|(slug, _)| slug != &job.slug) {
+            release_slug_lock(store, version_id, &job.slug);
+            for update in &job.updates {
+                failed.insert(update.document_id);
+            }
+        }
+    }
+    (written, failed)
+}
+
+/// Inputs for one locked slug. A draft was invalidated by a source change, so
+/// only a published page supplies old prose and references.
+fn reduce_job(
+    store: &WikiJob,
+    version_id: Uuid,
+    slug: String,
+    updates: Vec<SlugUpdate>,
+    valid_links: &str,
+) -> ReduceJob {
+    let existing = store
+        .wiki
+        .get(&(version_id, slug.clone()))
+        .filter(|page| page.status == crate::WikiStatus::Published)
+        .cloned();
+    let mut chunk_ids = Vec::new();
+    for update in &updates {
+        chunk_ids.extend(update.chunk_ids.iter().copied());
+    }
+    chunk_ids.sort();
+    chunk_ids.dedup();
+    let chunks: Vec<Chunk> = chunk_ids
+        .iter()
+        .filter_map(|id| store.chunks.get(id).cloned())
+        .collect();
+    let retract_ids: std::collections::HashSet<Uuid> = updates
+        .iter()
+        .filter(|update| update.update_type == "retract" || update.update_type == "retractStale")
+        .map(|update| update.document_id)
+        .collect();
+    let remaining = surviving_source_summaries(store, version_id, existing.as_ref(), &retract_ids);
+    ReduceJob {
+        slug,
+        updates,
+        existing,
+        chunks,
+        remaining,
+        valid_links: valid_links.to_string(),
+    }
+}
+
+/// Published summary pages of sources this retraction does not drop.
+fn surviving_source_summaries(
+    store: &WikiJob,
+    version_id: Uuid,
+    existing: Option<&WikiPage>,
+    retract_ids: &std::collections::HashSet<Uuid>,
+) -> String {
+    if retract_ids.is_empty() {
+        return String::new();
+    }
+    let keep: Vec<Uuid> = existing
+        .map(|page| {
+            page.source_refs
+                .iter()
+                .copied()
+                .filter(|id| !retract_ids.contains(id))
+                .collect()
+        })
+        .unwrap_or_default();
+    keep.iter()
+        .filter_map(|document_id| {
+            store.wiki.values().find(|page| {
+                page.product_version_id == version_id
+                    && page.status == crate::WikiStatus::Published
+                    && page.page_type == PAGE_SUMMARY
+                    && page.source_refs.contains(document_id)
+            })
+        })
+        .map(|page| {
+            format!(
+                "<document>\n<title>{}</title>\n<content>\n{}\n</content>\n</document>\n",
+                page.title, page.content
+            )
+        })
+        .collect()
+}
+
+fn run_reduce_jobs(model: &str, jobs: &[ReduceJob]) -> Vec<ReducePatch> {
+    let collected = std::sync::Mutex::new(Vec::new());
     let next = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|scope| {
         let workers = REDUCE_PARALLEL.min(jobs.len()).max(1);
         for _ in 0..workers {
             scope.spawn(|| {
                 loop {
-                    let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    if i >= jobs.len() {
+                    let index = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if index >= jobs.len() {
                         break;
                     }
-                    let out = run_reduce_job(model, &jobs[i]);
+                    let out = run_reduce_job(model, &jobs[index]);
                     collected.lock().expect("reduce mutex").push(out);
                 }
             });
         }
     });
-    let mut written = Vec::new();
-    for patch in collected
+    collected
         .into_inner()
         .expect("reduce mutex")
         .into_iter()
         .flatten()
-    {
+        .collect()
+}
+
+fn publish_reduce_patches(
+    store: &mut WikiJob,
+    version_id: Uuid,
+    patches: Vec<ReducePatch>,
+) -> Vec<(String, String)> {
+    let mut written = Vec::new();
+    for patch in patches {
         let slug = patch.slug.clone();
         let title = patch.title.clone();
         if patch.source_refs.is_empty() {
@@ -821,15 +859,7 @@ fn reduce_grouped(
         written.push((slug.clone(), title));
         release_slug_lock(store, version_id, &slug);
     }
-    for job in &jobs {
-        if written.iter().all(|(s, _)| s != &job.slug) {
-            release_slug_lock(store, version_id, &job.slug);
-            for u in &job.updates {
-                failed.insert(u.document_id);
-            }
-        }
-    }
-    (written, failed)
+    written
 }
 
 fn run_reduce_job(model: &str, job: &ReduceJob) -> Option<ReducePatch> {
