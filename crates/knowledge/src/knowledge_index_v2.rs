@@ -954,6 +954,42 @@ fn bounded_semantic_index_error_detail(error: &str) -> String {
     }
 }
 
+// A retry keeps the job failing even when the status write itself fails.
+// Terminal and superseded writes must succeed before the job stops or hands off.
+async fn retry_semantic_index_job(
+    pool: &PgPool,
+    intent: &SemanticIndexIntentV2,
+    error_code: &str,
+    detail: String,
+) -> Result<Option<SemanticIndexIntentV2>, String> {
+    let _ = record_semantic_index_intent_v2(pool, intent, "retryable", error_code, &detail).await;
+    Err(detail)
+}
+
+async fn stop_semantic_index_job(
+    pool: &PgPool,
+    intent: &SemanticIndexIntentV2,
+    error_code: &str,
+    detail: String,
+) -> Result<Option<SemanticIndexIntentV2>, String> {
+    record_semantic_index_intent_v2(pool, intent, "terminal", error_code, &detail)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(None)
+}
+
+async fn supersede_semantic_index_job(
+    pool: &PgPool,
+    intent: &SemanticIndexIntentV2,
+    error_code: &str,
+    detail: String,
+) -> Result<Option<SemanticIndexIntentV2>, String> {
+    record_semantic_index_intent_v2(pool, intent, "superseded", error_code, &detail)
+        .await
+        .map_err(|error| error.to_string())?;
+    prepare_semantic_index_v2_successor(pool, intent.product_version_id).await
+}
+
 pub async fn run_semantic_index_job(
     pool: &PgPool,
     target_id: Uuid,
@@ -973,16 +1009,13 @@ pub async fn run_semantic_index_job(
     {
         SemanticIndexPreflightV2::Current => {}
         SemanticIndexPreflightV2::PendingDerived => {
-            let detail = "semantic source has pending derived work";
-            let _ = record_semantic_index_intent_v2(
+            return retry_semantic_index_job(
                 pool,
                 &intent,
-                "retryable",
                 "PENDING_DERIVED",
-                detail,
+                "semantic source has pending derived work".into(),
             )
             .await;
-            return Err(detail.into());
         }
         SemanticIndexPreflightV2::Superseded => {
             return prepare_semantic_index_v2_successor(pool, intent.product_version_id).await;
@@ -993,20 +1026,16 @@ pub async fn run_semantic_index_job(
     }
 
     let Some(provider) = provider else {
-        let detail = bounded_semantic_index_error_detail(
-            provider_configuration_error
-                .unwrap_or("strict V2 vector provider could not be configured"),
-        );
-        record_semantic_index_intent_v2(
+        return stop_semantic_index_job(
             pool,
             &intent,
-            "terminal",
             "CLIENT_CONFIGURATION_INVALID",
-            &detail,
+            bounded_semantic_index_error_detail(
+                provider_configuration_error
+                    .unwrap_or("strict V2 vector provider could not be configured"),
+            ),
         )
-        .await
-        .map_err(|error| error.to_string())?;
-        return Ok(None);
+        .await;
     };
 
     let result = async {
@@ -1040,68 +1069,58 @@ pub async fn run_semantic_index_job(
         }
         Ok(SemanticIndexCompletionV2::Terminal) => Ok(None),
         Ok(SemanticIndexCompletionV2::PendingDerived | SemanticIndexCompletionV2::NotReady) => {
-            let detail = "semantic readiness is not yet publishable";
-            let _ = record_semantic_index_intent_v2(
+            retry_semantic_index_job(
                 pool,
                 &intent,
-                "retryable",
                 "SEMANTIC_SOURCE_NOT_SETTLED",
-                detail,
+                "semantic readiness is not yet publishable".into(),
             )
-            .await;
-            Err(detail.into())
+            .await
         }
         Err(VectorIndexErrorV2::SnapshotChanged(error)) => {
-            let detail = bounded_semantic_index_error_detail(&error);
-            record_semantic_index_intent_v2(
+            supersede_semantic_index_job(
                 pool,
                 &intent,
-                "superseded",
                 "SOURCE_GENERATION_CHANGED",
-                &detail,
+                bounded_semantic_index_error_detail(&error),
             )
             .await
-            .map_err(|record_error| record_error.to_string())?;
-            prepare_semantic_index_v2_successor(pool, intent.product_version_id).await
         }
         Err(VectorIndexErrorV2::PendingDerived(error)) => {
-            let detail = bounded_semantic_index_error_detail(&error);
-            let _ = record_semantic_index_intent_v2(
+            retry_semantic_index_job(
                 pool,
                 &intent,
-                "retryable",
                 "PENDING_DERIVED",
-                &detail,
-            )
-            .await;
-            Err(detail)
-        }
-        Err(VectorIndexErrorV2::InvalidConfiguration(error)) => {
-            let detail = bounded_semantic_index_error_detail(&error);
-            record_semantic_index_intent_v2(
-                pool,
-                &intent,
-                "terminal",
-                "INVALID_IMMUTABLE_CONFIGURATION",
-                &detail,
+                bounded_semantic_index_error_detail(&error),
             )
             .await
-            .map_err(|record_error| record_error.to_string())?;
-            Ok(None)
         }
-        Err(error @ (VectorIndexErrorV2::Unavailable(_) | VectorIndexErrorV2::Database(_))) => {
-            let detail = bounded_semantic_index_error_detail(&error.to_string());
-            let error_code = match error {
-                VectorIndexErrorV2::Unavailable(_) => "PROVIDER_UNAVAILABLE",
-                VectorIndexErrorV2::Database(_) => "DATABASE_UNAVAILABLE",
-                VectorIndexErrorV2::InvalidConfiguration(_)
-                | VectorIndexErrorV2::PendingDerived(_)
-                | VectorIndexErrorV2::SnapshotChanged(_) => unreachable!(),
-            };
-            let _ =
-                record_semantic_index_intent_v2(pool, &intent, "retryable", error_code, &detail)
-                    .await;
-            Err(detail)
+        Err(VectorIndexErrorV2::InvalidConfiguration(error)) => {
+            stop_semantic_index_job(
+                pool,
+                &intent,
+                "INVALID_IMMUTABLE_CONFIGURATION",
+                bounded_semantic_index_error_detail(&error),
+            )
+            .await
+        }
+        Err(error @ VectorIndexErrorV2::Unavailable(_)) => {
+            retry_semantic_index_job(
+                pool,
+                &intent,
+                "PROVIDER_UNAVAILABLE",
+                bounded_semantic_index_error_detail(&error.to_string()),
+            )
+            .await
+        }
+        Err(error @ VectorIndexErrorV2::Database(_)) => {
+            retry_semantic_index_job(
+                pool,
+                &intent,
+                "DATABASE_UNAVAILABLE",
+                bounded_semantic_index_error_detail(&error.to_string()),
+            )
+            .await
         }
     }
 }
