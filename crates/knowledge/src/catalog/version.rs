@@ -301,6 +301,37 @@ fn json_strings(value: &serde_json::Value, key: &str) -> Option<Vec<String>> {
         })
 }
 
+/// Only a JSON integer is copied. A missing or non-numeric value stays unset.
+fn json_usize(value: &serde_json::Value, key: &str) -> Option<usize> {
+    value
+        .get(key)
+        .and_then(serde_json::Value::as_u64)
+        .map(|number| number as usize)
+}
+
+/// A JSON string is copied, including empty. Any other type stays unset.
+fn json_text(value: &serde_json::Value, key: &str) -> Option<String> {
+    value
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+}
+
+/// A non-array leaves the field alone. Rules that do not deserialize are skipped.
+fn stored_parser_engine_rules(
+    chunking: &serde_json::Value,
+) -> Option<Vec<crate::ParserEngineRule>> {
+    chunking
+        .get("parser_engine_rules")
+        .and_then(serde_json::Value::as_array)
+        .map(|rules| {
+            rules
+                .iter()
+                .filter_map(|rule| serde_json::from_value(rule.clone()).ok())
+                .collect()
+        })
+}
+
 fn apply_stored_version_config(version: &mut crate::ProductVersion, stored: &StoredVersionConfig) {
     apply_index_flags(version, stored);
     apply_model_ids(version, stored);
@@ -356,75 +387,45 @@ fn apply_question_config(version: &mut crate::ProductVersion, question: &serde_j
     if let Some(enabled) = question.get("enabled").and_then(serde_json::Value::as_bool) {
         version.question_enabled = enabled;
     }
-    if let Some(count) = question
-        .get("question_count")
-        .and_then(serde_json::Value::as_u64)
-    {
-        version.question_count = count as usize;
+    if let Some(count) = json_usize(question, "question_count") {
+        version.question_count = count;
     }
-    if let Some(instructions) = question
-        .get("custom_instructions")
-        .and_then(serde_json::Value::as_str)
-    {
-        version.question_custom_instructions = instructions.to_string();
+    if let Some(instructions) = json_text(question, "custom_instructions") {
+        version.question_custom_instructions = instructions;
     }
 }
 
 fn apply_chunking_config(version: &mut crate::ProductVersion, chunking: &serde_json::Value) {
-    if let Some(size) = chunking
-        .get("chunk_size")
-        .and_then(serde_json::Value::as_u64)
-    {
-        version.chunk_size = size as usize;
+    if let Some(size) = json_usize(chunking, "chunk_size") {
+        version.chunk_size = size;
     }
-    if let Some(overlap) = chunking
-        .get("chunk_overlap")
-        .and_then(serde_json::Value::as_u64)
-    {
-        version.chunk_overlap = overlap as usize;
+    if let Some(overlap) = json_usize(chunking, "chunk_overlap") {
+        version.chunk_overlap = overlap;
     }
-    if let Some(strategy) = chunking.get("strategy").and_then(serde_json::Value::as_str) {
-        version.chunk_strategy = strategy.to_string();
+    if let Some(strategy) = json_text(chunking, "strategy") {
+        version.chunk_strategy = strategy;
     }
     version.enable_parent_child = json_flag(chunking, "enable_parent_child", false);
-    if let Some(size) = chunking
-        .get("parent_chunk_size")
-        .and_then(serde_json::Value::as_u64)
-    {
-        version.parent_chunk_size = size as usize;
+    if let Some(size) = json_usize(chunking, "parent_chunk_size") {
+        version.parent_chunk_size = size;
     }
-    if let Some(size) = chunking
-        .get("child_chunk_size")
-        .and_then(serde_json::Value::as_u64)
-    {
-        version.child_chunk_size = size as usize;
+    if let Some(size) = json_usize(chunking, "child_chunk_size") {
+        version.child_chunk_size = size;
     }
     if let Some(separators) = json_strings(chunking, "separators") {
         version.chunk_separators = separators;
     }
-    if let Some(limit) = chunking
-        .get("token_limit")
-        .and_then(serde_json::Value::as_u64)
-    {
-        version.chunk_token_limit = limit as usize;
+    if let Some(limit) = json_usize(chunking, "token_limit") {
+        version.chunk_token_limit = limit;
     }
     if let Some(languages) = json_strings(chunking, "languages") {
         version.chunk_languages = languages;
     }
-    if let Some(rules) = chunking
-        .get("parser_engine_rules")
-        .and_then(serde_json::Value::as_array)
-    {
-        version.parser_engine_rules = rules
-            .iter()
-            .filter_map(|rule| serde_json::from_value(rule.clone()).ok())
-            .collect();
+    if let Some(rules) = stored_parser_engine_rules(chunking) {
+        version.parser_engine_rules = rules;
     }
-    if let Some(instructions) = chunking
-        .get("table_metadata_instructions")
-        .and_then(serde_json::Value::as_str)
-    {
-        version.table_metadata_instructions = instructions.to_string();
+    if let Some(instructions) = json_text(chunking, "table_metadata_instructions") {
+        version.table_metadata_instructions = instructions;
     }
 }
 
