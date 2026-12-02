@@ -177,6 +177,16 @@ const KEYWORD_LANE_SQL: &str = hybrid_lane_sql!(
     "\n           AND e.tsv @@ plainto_tsquery('simple', $3)\n         ORDER BY ts_rank_cd(e.tsv, plainto_tsquery('simple', $3)) DESC\n         LIMIT $6"
 );
 
+/// Shared `$1`–`$5` and `$7` binds. `$6` is the lane limit, which differs.
+struct HybridLane<'a> {
+    version_id: Uuid,
+    query: &'a str,
+    query_vec: &'a str,
+    tag_ids: &'a [Uuid],
+    expand_wiki: bool,
+    index_ready_bypass: bool,
+}
+
 pub async fn hybrid_search_pg(
     pool: &PgPool,
     version_id: Uuid,
@@ -194,38 +204,56 @@ pub async fn hybrid_search_pg(
         .await
         .unwrap_or(50) as i64;
     // $7 = bypass: when the gate is on, only index_ready documents are visible.
-    let index_ready_bypass = !v1_index_ready_gate_on();
+    let lane = HybridLane {
+        version_id,
+        query,
+        query_vec,
+        tag_ids,
+        expand_wiki,
+        index_ready_bypass: !v1_index_ready_gate_on(),
+    };
     let vec_rows = if vector_on {
-        sqlx::query(VECTOR_LANE_SQL)
-            .bind(version_id)
-            .bind(query_vec)
-            .bind(query)
-            .bind(expand_wiki)
-            .bind(tag_ids)
-            .bind(top_k.max(1))
-            .bind(index_ready_bypass)
-            .fetch_all(pool)
-            .await?
+        fetch_hybrid_lane(pool, VECTOR_LANE_SQL, &lane, top_k).await?
     } else {
         Vec::new()
     };
     let kw_rows = if keyword_on {
-        sqlx::query(KEYWORD_LANE_SQL)
-            .bind(version_id)
-            .bind(query_vec)
-            .bind(query)
-            .bind(expand_wiki)
-            .bind(tag_ids)
-            .bind(limit.max(1))
-            .bind(index_ready_bypass)
-            .fetch_all(pool)
-            .await?
+        fetch_hybrid_lane(pool, KEYWORD_LANE_SQL, &lane, limit).await?
     } else {
         Vec::new()
     };
-    let mut by_id: std::collections::HashMap<Uuid, PgSearchHit> = std::collections::HashMap::new();
-    for r in vec_rows.iter().chain(kw_rows.iter()) {
-        let mut hit = pg_hit_from_row(r)?;
+    let mut hits = merge_hybrid_lanes(vec_rows.into_iter().chain(kw_rows), vector_on, keyword_on)?;
+    hits.sort_by(compare_hybrid_hits);
+    hits.truncate(limit.max(1) as usize);
+    Ok(hits)
+}
+
+async fn fetch_hybrid_lane(
+    pool: &PgPool,
+    sql: &'static str,
+    lane: &HybridLane<'_>,
+    limit: i64,
+) -> Result<Vec<sqlx::postgres::PgRow>, sqlx::Error> {
+    sqlx::query(sql)
+        .bind(lane.version_id)
+        .bind(lane.query_vec)
+        .bind(lane.query)
+        .bind(lane.expand_wiki)
+        .bind(lane.tag_ids)
+        .bind(limit.max(1))
+        .bind(lane.index_ready_bypass)
+        .fetch_all(pool)
+        .await
+}
+
+fn merge_hybrid_lanes(
+    rows: impl IntoIterator<Item = sqlx::postgres::PgRow>,
+    vector_on: bool,
+    keyword_on: bool,
+) -> Result<Vec<PgSearchHit>, sqlx::Error> {
+    let mut by_id = std::collections::HashMap::new();
+    for row in rows {
+        let mut hit = pg_hit_from_row(&row)?;
         if !vector_on {
             hit.vec_score = 0.0;
         }
@@ -234,29 +262,35 @@ pub async fn hybrid_search_pg(
         } else {
             0.0
         };
-        match by_id.get_mut(&hit.chunk_id) {
-            Some(old) => {
-                if hit.vec_score > old.vec_score {
-                    old.vec_score = hit.vec_score;
-                }
-                if hit.kw_score > old.kw_score {
-                    old.kw_score = hit.kw_score;
-                }
+        keep_stronger_channel_scores(&mut by_id, hit);
+    }
+    Ok(by_id.into_values().collect())
+}
+
+fn keep_stronger_channel_scores(
+    by_id: &mut std::collections::HashMap<Uuid, PgSearchHit>,
+    hit: PgSearchHit,
+) {
+    match by_id.get_mut(&hit.chunk_id) {
+        Some(old) => {
+            if hit.vec_score > old.vec_score {
+                old.vec_score = hit.vec_score;
             }
-            None => {
-                by_id.insert(hit.chunk_id, hit);
+            if hit.kw_score > old.kw_score {
+                old.kw_score = hit.kw_score;
             }
         }
+        None => {
+            by_id.insert(hit.chunk_id, hit);
+        }
     }
-    let mut out: Vec<PgSearchHit> = by_id.into_values().collect();
-    out.sort_by(|a, b| {
-        hybrid_pre_sort_score(a.vec_score, a.kw_score)
-            .partial_cmp(&hybrid_pre_sort_score(b.vec_score, b.kw_score))
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .reverse()
-    });
-    out.truncate(limit.max(1) as usize);
-    Ok(out)
+}
+
+fn compare_hybrid_hits(left: &PgSearchHit, right: &PgSearchHit) -> std::cmp::Ordering {
+    hybrid_pre_sort_score(left.vec_score, left.kw_score)
+        .partial_cmp(&hybrid_pre_sort_score(right.vec_score, right.kw_score))
+        .unwrap_or(std::cmp::Ordering::Equal)
+        .reverse()
 }
 
 pub async fn resolve_pg_assembly_targets(
