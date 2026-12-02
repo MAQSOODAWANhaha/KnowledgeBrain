@@ -540,35 +540,19 @@ async fn collect_assembly_hits(
     Ok((hits, warnings))
 }
 
-fn hits_from_pg_rows(rows: Vec<crate::PgSearchHit>, vth: f64, kth: f64) -> Vec<Hit> {
+fn hits_from_pg_rows(
+    rows: Vec<crate::PgSearchHit>,
+    vector_threshold: f64,
+    keyword_threshold: f64,
+) -> Vec<Hit> {
     let mut hits = Vec::new();
     for row in rows {
-        let vec_ok = row.vec_score >= vth && row.vec_score > 0.0;
-        let kw_ok = row.kw_score >= kth && row.kw_score > 0.0;
-        if !vec_ok && !kw_ok {
+        let Some((score, match_type)) =
+            fused_channel_score(&row, vector_threshold, keyword_threshold)
+        else {
             continue;
-        }
-        let (mut score, match_type) = match (vec_ok, kw_ok) {
-            (true, true) => {
-                let v = row.vec_score.clamp(0.0, 1.0);
-                let k = row.kw_score.clamp(0.0, 1.0);
-                let kind = if row.kw_score > row.vec_score {
-                    "keyword"
-                } else {
-                    "vector"
-                };
-                (1.0 - (1.0 - v) * (1.0 - k), kind)
-            }
-            (true, false) => (row.vec_score, "vector"),
-            (false, true) => (row.kw_score, "keyword"),
-            (false, false) => unreachable!(),
         };
-        if row.is_current && row.product_kind == "product" {
-            score *= 1.15;
-        }
-        if row.chunk_type == "wiki_page" {
-            score *= 1.3;
-        }
+        let score = boosted_search_score(score, &row);
         hits.push(Hit {
             id: row.chunk_id,
             content: row.content,
@@ -595,6 +579,44 @@ fn hits_from_pg_rows(rows: Vec<crate::PgSearchHit>, vth: f64, kth: f64) -> Vec<H
         });
     }
     hits
+}
+
+/// Drop a row that clears neither threshold. When both channels clear, fuse
+/// them as `1-(1-v)*(1-k)`. A strictly higher keyword score names the match
+/// keyword; otherwise it is vector.
+fn fused_channel_score(
+    row: &crate::PgSearchHit,
+    vector_threshold: f64,
+    keyword_threshold: f64,
+) -> Option<(f64, &'static str)> {
+    let vector_ok = row.vec_score >= vector_threshold && row.vec_score > 0.0;
+    let keyword_ok = row.kw_score >= keyword_threshold && row.kw_score > 0.0;
+    match (vector_ok, keyword_ok) {
+        (true, true) => {
+            let vector = row.vec_score.clamp(0.0, 1.0);
+            let keyword = row.kw_score.clamp(0.0, 1.0);
+            let kind = if row.kw_score > row.vec_score {
+                "keyword"
+            } else {
+                "vector"
+            };
+            Some((1.0 - (1.0 - vector) * (1.0 - keyword), kind))
+        }
+        (true, false) => Some((row.vec_score, "vector")),
+        (false, true) => Some((row.kw_score, "keyword")),
+        (false, false) => None,
+    }
+}
+
+/// Current product rows are 1.15× and wiki pages are 1.3×, in that order.
+fn boosted_search_score(mut score: f64, row: &crate::PgSearchHit) -> f64 {
+    if row.is_current && row.product_kind == "product" {
+        score *= 1.15;
+    }
+    if row.chunk_type == "wiki_page" {
+        score *= 1.3;
+    }
+    score
 }
 
 async fn graph_hits_for_version(
