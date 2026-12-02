@@ -239,6 +239,34 @@ pub fn keyword_score(query: &str, content: &str) -> f64 {
     hits as f64 / q.len() as f64
 }
 
+/// Vector and keyword text for one chunk. A channel that is off stays empty.
+fn embedding_for_chunk(
+    chunk: &Chunk,
+    title: &str,
+    vector_on: bool,
+    keyword_on: bool,
+) -> Result<ChunkEmbedding, String> {
+    let content = chunk.index_content(title);
+    let vector = if vector_on {
+        embed_index(&content)?
+    } else {
+        Vec::new()
+    };
+    let tsv = if keyword_on {
+        tokenize(&content).join(" ")
+    } else {
+        String::new()
+    };
+    Ok(ChunkEmbedding {
+        chunk_id: chunk.id,
+        product_version_id: chunk.product_version_id,
+        document_id: chunk.document_id,
+        content,
+        vector,
+        tsv,
+    })
+}
+
 /// Brain processChunks + finalizeIndexedKnowledgeState.
 pub fn index_chunks(
     chunks: &[Chunk],
@@ -250,36 +278,17 @@ pub fn index_chunks(
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
-    for ch in chunks {
-        if ch.chunk_type == "parent_text" {
-            continue;
-        }
-        if ch.content.trim().is_empty() {
+    for chunk in chunks {
+        if chunk.chunk_type == "parent_text" || chunk.content.trim().is_empty() {
             continue;
         }
         if !matches!(
-            ch.chunk_type.as_str(),
+            chunk.chunk_type.as_str(),
             "text" | "image_ocr" | "image_caption" | "summary" | "wiki_page" | "question" | "faq"
         ) {
             continue;
         }
-        let content = ch.index_content(title);
-        out.push(ChunkEmbedding {
-            chunk_id: ch.id,
-            product_version_id: ch.product_version_id,
-            document_id: ch.document_id,
-            content: content.clone(),
-            vector: if vector_on {
-                embed_index(&content)?
-            } else {
-                Vec::new()
-            },
-            tsv: if keyword_on {
-                tokenize(&content).join(" ")
-            } else {
-                String::new()
-            },
-        });
+        out.push(embedding_for_chunk(chunk, title, vector_on, keyword_on)?);
     }
     Ok(out)
 }
@@ -294,27 +303,8 @@ pub fn index_one_in(
     if chunk.chunk_type == "parent_text" {
         return Ok(());
     }
-    let content = chunk.index_content(title);
-    let vector = if vector_on {
-        embed_index(&content)?
-    } else {
-        Vec::new()
-    };
-    embeddings.insert(
-        chunk.id,
-        ChunkEmbedding {
-            chunk_id: chunk.id,
-            product_version_id: chunk.product_version_id,
-            document_id: chunk.document_id,
-            content: content.clone(),
-            vector,
-            tsv: if keyword_on {
-                tokenize(&content).join(" ")
-            } else {
-                String::new()
-            },
-        },
-    );
+    let embedding = embedding_for_chunk(chunk, title, vector_on, keyword_on)?;
+    embeddings.insert(chunk.id, embedding);
     Ok(())
 }
 
