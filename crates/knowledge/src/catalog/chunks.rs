@@ -61,22 +61,9 @@ pub(crate) async fn prepare_image_artifacts(
         .iter()
         .filter(|chunk| chunk.chunk_type == "image_ocr")
     {
-        let sha256 = chunk
-            .context_header
-            .strip_prefix("objects/")
-            .unwrap_or_default();
-        let identity_valid = !sha256.is_empty()
-            && sha256.len() == 64
-            && sha256
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase());
-        if !identity_valid {
-            let reason = if chunk.context_header.starts_with("objects/") {
-                "image OCR source object identity is invalid"
-            } else {
-                "image OCR chunk requires an objects/{sha256} source identity"
-            };
-            match mode {
+        let sha256 = match image_source_digest(&chunk.context_header) {
+            Ok(sha256) => sha256.to_owned(),
+            Err(reason) => match mode {
                 ArtifactMode::Strict => return Err(sqlx::Error::Protocol(reason.into())),
                 ArtifactMode::Lenient => {
                     tracing::warn!(
@@ -86,65 +73,13 @@ pub(crate) async fn prepare_image_artifacts(
                     );
                     continue;
                 }
-            }
-        }
-        let sha256 = sha256.to_owned();
-        let digest_for_read = sha256.clone();
-        let bytes = tokio::task::spawn_blocking(move || platform::read_blob(&digest_for_read))
-            .await
-            .map_err(|error| sqlx::Error::Protocol(format!("join image media read: {error}")))?
-            .map_err(|error| sqlx::Error::Protocol(format!("read image media: {error}")))?;
-        if hex::encode(Sha256::digest(&bytes)) != sha256 {
-            return Err(sqlx::Error::Protocol(
-                "image media object digest mismatch".into(),
-            ));
-        }
-        let byte_length = i64::try_from(bytes.len())
-            .map_err(|_| sqlx::Error::Protocol("image media byte length overflow".into()))?;
-        let format = image::guess_format(&bytes)
-            .map_err(|error| sqlx::Error::Protocol(format!("image media format: {error}")))?;
-        let media_type = match format {
-            image::ImageFormat::Png => "image/png",
-            image::ImageFormat::Jpeg => "image/jpeg",
-            image::ImageFormat::WebP => "image/webp",
-            _ => {
-                return Err(sqlx::Error::Protocol(
-                    "image OCR media type is unsupported".into(),
-                ));
-            }
-        }
-        .to_owned();
-        let image = image::load_from_memory_with_format(&bytes, format)
-            .map_err(|error| sqlx::Error::Protocol(format!("decode image media: {error}")))?;
-        let width = i32::try_from(image.width())
-            .map_err(|_| sqlx::Error::Protocol("image width overflow".into()))?;
-        let height = i32::try_from(image.height())
-            .map_err(|_| sqlx::Error::Protocol("image height overflow".into()))?;
-        let mut identity = Sha256::new();
-        identity.update(chunk.id.as_bytes());
-        identity.update(sha256.as_bytes());
-        let mut id_bytes: [u8; 16] = identity.finalize()[..16].try_into().expect("sha256 prefix");
-        id_bytes[6] = (id_bytes[6] & 0x0f) | 0x50;
-        id_bytes[8] = (id_bytes[8] & 0x3f) | 0x80;
-        let id = Uuid::from_bytes(id_bytes);
-        let mut locations = crate::chunker::evidence_locations(chunk.source_locator.as_ref())
-            .filter(|location| {
-                location["image_object_ref"].as_str() == Some(chunk.context_header.as_str())
-            });
-        let physical = locations
-            .next()
-            .filter(|_| locations.next().is_none())
-            .map(|point| &point["physical"]);
-        let page_ordinal = physical
-            .and_then(|p| p["page_ordinal"].as_i64())
-            .and_then(|p| i32::try_from(p).ok());
-        let bounding_region = physical.filter(|p|["left","top","right","bottom"].iter().all(|key| p[*key].is_number()))
-            .map(|p|serde_json::json!({"left":p["left"],"top":p["top"],"right":p["right"],"bottom":p["bottom"]}));
-        let payload=serde_json::to_vec(&serde_json::json!({"schema_version":1,"image_artifact_revision_id":id,
-            "product_version_id":chunk.product_version_id,"document_id":chunk.document_id,"revision":1,
-            "object_ref":chunk.context_header,"sha256":sha256,"media_type":media_type,"width":width,"height":height,
-            "page_ordinal":page_ordinal,"bounding_region":bounding_region,"source_image_key":chunk.context_header}))
-            .map_err(|error|sqlx::Error::Protocol(error.to_string()))?;
+            },
+        };
+        let bytes = read_verified_image_bytes(&sha256).await?;
+        let media = decode_image_media(&bytes)?;
+        let id = artifact_revision_id(chunk.id, &sha256);
+        let placement = single_image_placement(chunk);
+        let payload = image_artifact_payload(chunk, id, &sha256, &media, &placement)?;
         prepared.push(PreparedImage {
             chunk_id: chunk.id,
             product_version_id: chunk.product_version_id,
@@ -152,17 +87,161 @@ pub(crate) async fn prepare_image_artifacts(
             id,
             object_ref: chunk.context_header.clone(),
             sha256,
-            media_type,
-            byte_length,
-            width,
-            height,
-            page_ordinal,
-            bounding_region,
+            media_type: media.media_type,
+            byte_length: media.byte_length,
+            width: media.width,
+            height: media.height,
+            page_ordinal: placement.page_ordinal,
+            bounding_region: placement.bounding_region,
             source_key: chunk.context_header.clone(),
             payload,
         });
     }
     Ok(prepared)
+}
+
+/// `objects/` plus 64 lowercase hex digits, or the rejection reason.
+fn image_source_digest(context_header: &str) -> Result<&str, &'static str> {
+    let Some(sha256) = context_header.strip_prefix("objects/") else {
+        return Err("image OCR chunk requires an objects/{sha256} source identity");
+    };
+    let identity_valid = !sha256.is_empty()
+        && sha256.len() == 64
+        && sha256
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase());
+    if identity_valid {
+        Ok(sha256)
+    } else {
+        Err("image OCR source object identity is invalid")
+    }
+}
+
+async fn read_verified_image_bytes(sha256: &str) -> Result<Vec<u8>, sqlx::Error> {
+    let digest_for_read = sha256.to_owned();
+    let bytes = tokio::task::spawn_blocking(move || platform::read_blob(&digest_for_read))
+        .await
+        .map_err(|error| sqlx::Error::Protocol(format!("join image media read: {error}")))?
+        .map_err(|error| sqlx::Error::Protocol(format!("read image media: {error}")))?;
+    if hex::encode(Sha256::digest(&bytes)) != sha256 {
+        return Err(sqlx::Error::Protocol(
+            "image media object digest mismatch".into(),
+        ));
+    }
+    Ok(bytes)
+}
+
+struct DecodedImage {
+    media_type: String,
+    byte_length: i64,
+    width: i32,
+    height: i32,
+}
+
+fn decode_image_media(bytes: &[u8]) -> Result<DecodedImage, sqlx::Error> {
+    let byte_length = i64::try_from(bytes.len())
+        .map_err(|_| sqlx::Error::Protocol("image media byte length overflow".into()))?;
+    let format = image::guess_format(bytes)
+        .map_err(|error| sqlx::Error::Protocol(format!("image media format: {error}")))?;
+    let media_type = match format {
+        image::ImageFormat::Png => "image/png",
+        image::ImageFormat::Jpeg => "image/jpeg",
+        image::ImageFormat::WebP => "image/webp",
+        _ => {
+            return Err(sqlx::Error::Protocol(
+                "image OCR media type is unsupported".into(),
+            ));
+        }
+    }
+    .to_owned();
+    let image = image::load_from_memory_with_format(bytes, format)
+        .map_err(|error| sqlx::Error::Protocol(format!("decode image media: {error}")))?;
+    let width = i32::try_from(image.width())
+        .map_err(|_| sqlx::Error::Protocol("image width overflow".into()))?;
+    let height = i32::try_from(image.height())
+        .map_err(|_| sqlx::Error::Protocol("image height overflow".into()))?;
+    Ok(DecodedImage {
+        media_type,
+        byte_length,
+        width,
+        height,
+    })
+}
+
+/// Stable revision id. Version nibble 5 and the RFC 4122 variant mark the
+/// digest as a UUID without changing which 122 digest bits are kept.
+fn artifact_revision_id(chunk_id: Uuid, sha256: &str) -> Uuid {
+    let mut identity = Sha256::new();
+    identity.update(chunk_id.as_bytes());
+    identity.update(sha256.as_bytes());
+    let mut id_bytes: [u8; 16] = identity.finalize()[..16].try_into().expect("sha256 prefix");
+    id_bytes[6] = (id_bytes[6] & 0x0f) | 0x50;
+    id_bytes[8] = (id_bytes[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(id_bytes)
+}
+
+struct ImagePlacement {
+    page_ordinal: Option<i32>,
+    bounding_region: Option<serde_json::Value>,
+}
+
+/// Page and box only when this image has exactly one matching evidence point.
+fn single_image_placement(chunk: &crate::Chunk) -> ImagePlacement {
+    let mut locations =
+        crate::chunker::evidence_locations(chunk.source_locator.as_ref()).filter(|location| {
+            location["image_object_ref"].as_str() == Some(chunk.context_header.as_str())
+        });
+    let physical = locations
+        .next()
+        .filter(|_| locations.next().is_none())
+        .map(|point| point["physical"].clone());
+    let page_ordinal = physical
+        .as_ref()
+        .and_then(|point| point["page_ordinal"].as_i64())
+        .and_then(|page| i32::try_from(page).ok());
+    let bounding_region = physical
+        .filter(|point| {
+            ["left", "top", "right", "bottom"]
+                .iter()
+                .all(|key| point[*key].is_number())
+        })
+        .map(|point| {
+            serde_json::json!({
+                "left": point["left"],
+                "top": point["top"],
+                "right": point["right"],
+                "bottom": point["bottom"],
+            })
+        });
+    ImagePlacement {
+        page_ordinal,
+        bounding_region,
+    }
+}
+
+fn image_artifact_payload(
+    chunk: &crate::Chunk,
+    id: Uuid,
+    sha256: &str,
+    media: &DecodedImage,
+    placement: &ImagePlacement,
+) -> Result<Vec<u8>, sqlx::Error> {
+    serde_json::to_vec(&serde_json::json!({
+        "schema_version": 1,
+        "image_artifact_revision_id": id,
+        "product_version_id": chunk.product_version_id,
+        "document_id": chunk.document_id,
+        "revision": 1,
+        "object_ref": chunk.context_header,
+        "sha256": sha256,
+        "media_type": media.media_type,
+        "width": media.width,
+        "height": media.height,
+        "page_ordinal": placement.page_ordinal,
+        "bounding_region": placement.bounding_region,
+        "source_image_key": chunk.context_header,
+    }))
+    .map_err(|error| sqlx::Error::Protocol(error.to_string()))
 }
 
 /// Register image artifacts for already-prepared media inside `tx`.
