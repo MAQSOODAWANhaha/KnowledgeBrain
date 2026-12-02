@@ -387,17 +387,8 @@ pub async fn assembly_pg(
             message: e.to_string(),
         })?;
     let mut seen: Option<String> = None;
-    for (_, m) in &models {
-        match &seen {
-            None => seen = Some(m.clone()),
-            Some(id) if id != m => {
-                return Err(SearchError {
-                    code: "EMBEDDING_MISMATCH",
-                    message: "target versions use different embedding models".into(),
-                });
-            }
-            _ => {}
-        }
+    for (_, model_id) in &models {
+        require_same_embedding_model(&mut seen, model_id)?;
     }
     let qv = query_vector_if_enabled(
         !vector_targets.is_empty(),
@@ -724,17 +715,8 @@ pub async fn matching_pg(
         });
     }
     let mut seen: Option<String> = None;
-    for v in &versions {
-        match &seen {
-            None => seen = Some(v.emb.clone()),
-            Some(id) if id != &v.emb => {
-                return Err(SearchError {
-                    code: "EMBEDDING_MISMATCH",
-                    message: "target versions use different embedding models".into(),
-                });
-            }
-            _ => {}
-        }
+    for version in &versions {
+        require_same_embedding_model(&mut seen, &version.emb)?;
     }
     let lib_ids: Vec<Uuid> =
         if !scoped_lines && (req.include_library || requirements.iter().any(|r| r.use_library)) {
@@ -758,17 +740,8 @@ pub async fn matching_pg(
                 code: "INTERNAL",
                 message: e.to_string(),
             })?;
-        for (_, m) in libs {
-            match &seen {
-                None => seen = Some(m),
-                Some(id) if id != &m => {
-                    return Err(SearchError {
-                        code: "EMBEDDING_MISMATCH",
-                        message: "target versions use different embedding models".into(),
-                    });
-                }
-                _ => {}
-            }
+        for (_, model_id) in libs {
+            require_same_embedding_model(&mut seen, &model_id)?;
         }
     }
     let mut candidates = Vec::new();
@@ -1084,6 +1057,24 @@ async fn matching_company_pg(
         clauses,
         warnings: Vec::new(),
     })
+}
+
+fn require_same_embedding_model(
+    seen: &mut Option<String>,
+    model_id: &str,
+) -> Result<(), SearchError> {
+    if let Some(current) = seen.as_deref()
+        && current != model_id
+    {
+        return Err(SearchError {
+            code: "EMBEDDING_MISMATCH",
+            message: "target versions use different embedding models".into(),
+        });
+    }
+    if seen.is_none() {
+        *seen = Some(model_id.to_string());
+    }
+    Ok(())
 }
 
 fn query_vector_if_enabled(
