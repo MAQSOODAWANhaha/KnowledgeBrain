@@ -184,80 +184,33 @@ pub async fn run_convert(
         )
         .await;
     }
-    let mut convert_image_source = String::new();
-    // D3: structured source units from docparser (empty when markdown is reused/manual).
-    let mut source_units: Vec<docparser::StructuredSourceUnit> = Vec::new();
-    let mut source_contract: Option<docparser::SourceContract> = None;
-    let prior_spans = document_stage_spans(pool, document_id, attempt).await;
-    let markdown = if manual {
-        let bytes = platform::read_blob(&file_hash).map_err(|e| e.to_string())?;
-        let md = String::from_utf8_lossy(&bytes).into_owned();
-        let _ = crate::start_span(
-            pool,
+    let Some(resolved) = resolve_convert_markdown(
+        pool,
+        ConvertMarkdown {
             document_id,
             attempt,
-            crate::obs::SPAN_DOCREADER,
-            Some(crate::obs::ROOT_NAME),
-            Some(serde_json::json!({"engine": "manual", "file": file_name})),
-        )
-        .await;
-        platform::write_blob_async(
-            &format!("{file_hash}.{document_id}.{attempt}.md"),
-            md.as_bytes(),
-        )
-        .await
-        .map_err(|e| format!("persist manual markdown: {e}"))?;
-        let _ = crate::finish_span(
-            pool,
-            document_id,
-            attempt,
-            crate::obs::SPAN_DOCREADER,
-            crate::obs::STATUS_DONE,
-            Some(serde_json::json!({"engine": "manual", "markdown_bytes": md.len()})),
-        )
-        .await;
-        md
-    } else if let Some(md) = reused_markdown(&prior_spans, &file_hash, document_id, attempt) {
-        convert_image_source = reused_image_source(&prior_spans);
-        let manifest = platform::read_blob(&format!(
-            "{file_hash}.{document_id}.{attempt}.manifest.json"
-        ))
-        .map_err(|e| format!("read persisted parse manifest: {e}"))?;
-        let parsed: ParseManifest = serde_json::from_slice(&manifest).map_err(|e| e.to_string())?;
-        parsed.verify(&md, &file_hash, !is_url_document)?;
-        source_units = parsed.source_units;
-        source_contract = parsed.source_contract;
-        tracing::info!(
-            document_id = %document_id,
-            md_bytes = md.len(),
-            "parse convert reuse"
-        );
-        md
-    } else {
-        let Some(ready) = convert_stored_document(
-            pool,
-            StoredDocument {
-                document_id,
-                attempt,
-                file_hash: &file_hash,
-                file_name: &file_name,
-                ext,
-                parser_engine: &parser_engine,
-                asr_enabled,
-                asr_model_id: &asr_model_id,
-                overrides: overrides.as_ref(),
-                cancel,
-            },
-        )
-        .await?
-        else {
-            return Ok(());
-        };
-        source_units = ready.source_units;
-        source_contract = ready.source_contract;
-        convert_image_source = ready.image_source;
-        ready.markdown
+            file_hash: &file_hash,
+            file_name: &file_name,
+            ext,
+            parser_engine: &parser_engine,
+            asr_enabled,
+            asr_model_id: &asr_model_id,
+            overrides: overrides.as_ref(),
+            cancel,
+            manual,
+            is_url_document,
+        },
+    )
+    .await?
+    else {
+        return Ok(());
     };
+    let ConvertedDocument {
+        markdown,
+        source_units,
+        source_contract,
+        image_source: convert_image_source,
+    } = resolved;
     if !manual
         && markdown.trim().is_empty()
         && source_contract.as_ref().is_none_or(|contract| {
@@ -778,6 +731,115 @@ async fn index_supplied_passages(pool: &PgPool, job: SuppliedPassages<'_>) -> Re
         }
     }
     Ok(())
+}
+
+struct ConvertMarkdown<'a> {
+    document_id: Uuid,
+    attempt: i32,
+    file_hash: &'a str,
+    file_name: &'a str,
+    ext: &'a str,
+    parser_engine: &'a str,
+    asr_enabled: bool,
+    asr_model_id: &'a str,
+    overrides: Option<&'a crate::ProcessOverrides>,
+    cancel: &'a CancellationToken,
+    manual: bool,
+    is_url_document: bool,
+}
+
+/// Manual text, a verified prior conversion, or a fresh docreader pass.
+///
+/// `Ok(None)` means docreader recorded a terminal configuration failure.
+/// Manual and reused markdown always return `Some`.
+async fn resolve_convert_markdown(
+    pool: &PgPool,
+    job: ConvertMarkdown<'_>,
+) -> Result<Option<ConvertedDocument>, String> {
+    let ConvertMarkdown {
+        document_id,
+        attempt,
+        file_hash,
+        file_name,
+        ext,
+        parser_engine,
+        asr_enabled,
+        asr_model_id,
+        overrides,
+        cancel,
+        manual,
+        is_url_document,
+    } = job;
+    if manual {
+        let bytes = platform::read_blob(file_hash).map_err(|e| e.to_string())?;
+        let markdown = String::from_utf8_lossy(&bytes).into_owned();
+        let _ = crate::start_span(
+            pool,
+            document_id,
+            attempt,
+            crate::obs::SPAN_DOCREADER,
+            Some(crate::obs::ROOT_NAME),
+            Some(serde_json::json!({"engine": "manual", "file": file_name})),
+        )
+        .await;
+        platform::write_blob_async(
+            &format!("{file_hash}.{document_id}.{attempt}.md"),
+            markdown.as_bytes(),
+        )
+        .await
+        .map_err(|e| format!("persist manual markdown: {e}"))?;
+        let _ = crate::finish_span(
+            pool,
+            document_id,
+            attempt,
+            crate::obs::SPAN_DOCREADER,
+            crate::obs::STATUS_DONE,
+            Some(serde_json::json!({"engine": "manual", "markdown_bytes": markdown.len()})),
+        )
+        .await;
+        return Ok(Some(ConvertedDocument {
+            markdown,
+            source_units: Vec::new(),
+            source_contract: None,
+            image_source: String::new(),
+        }));
+    }
+    let prior_spans = document_stage_spans(pool, document_id, attempt).await;
+    if let Some(markdown) = reused_markdown(&prior_spans, file_hash, document_id, attempt) {
+        let manifest = platform::read_blob(&format!(
+            "{file_hash}.{document_id}.{attempt}.manifest.json"
+        ))
+        .map_err(|e| format!("read persisted parse manifest: {e}"))?;
+        let parsed: ParseManifest = serde_json::from_slice(&manifest).map_err(|e| e.to_string())?;
+        parsed.verify(&markdown, file_hash, !is_url_document)?;
+        tracing::info!(
+            document_id = %document_id,
+            md_bytes = markdown.len(),
+            "parse convert reuse"
+        );
+        return Ok(Some(ConvertedDocument {
+            markdown,
+            source_units: parsed.source_units,
+            source_contract: parsed.source_contract,
+            image_source: reused_image_source(&prior_spans),
+        }));
+    }
+    convert_stored_document(
+        pool,
+        StoredDocument {
+            document_id,
+            attempt,
+            file_hash,
+            file_name,
+            ext,
+            parser_engine,
+            asr_enabled,
+            asr_model_id,
+            overrides,
+            cancel,
+        },
+    )
+    .await
 }
 
 struct StoredDocument<'a> {
