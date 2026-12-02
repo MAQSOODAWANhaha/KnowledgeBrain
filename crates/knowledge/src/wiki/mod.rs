@@ -1341,49 +1341,28 @@ fn write_index_page(store: &mut WikiJob, version_id: Uuid) {
     }
 }
 
+/// Entity or concept page that still needs a folder path.
+struct TaxonomySubject {
+    slug: String,
+    title: String,
+    page_type: String,
+    about: String,
+}
+
 fn plan_and_apply_taxonomy(store: &mut WikiJob, version_id: Uuid, slugs: &[(String, String)]) {
     let pool = existing_folder_paths(store, version_id);
-    let mut items = Vec::new();
-    for (slug, title) in slugs {
-        let Some(page) = store.wiki.get(&(version_id, slug.clone())) else {
-            continue;
-        };
-        if page.page_type != PAGE_ENTITY && page.page_type != PAGE_CONCEPT {
-            continue;
-        }
-        items.push((
-            slug.clone(),
-            title.clone(),
-            page.page_type.clone(),
-            page.summary.clone(),
-        ));
-    }
+    let items = taxonomy_subjects(store, version_id, slugs);
     if items.is_empty() {
         return;
     }
-    let model = store
-        .versions
-        .get(&version_id)
-        .map(|v| v.wiki_chat_model().to_string())
-        .unwrap_or_else(|| "stub-chat".into());
-    let item_texts: Vec<(String, String)> = items
+    let model = version_wiki_model(store, version_id);
+    let item_texts = items
         .iter()
-        .map(|(_, title, _, about)| (title.clone(), about.clone()))
-        .collect();
+        .map(|item| (item.title.clone(), item.about.clone()))
+        .collect::<Vec<_>>();
     let selected = select_relevant_folders(&pool, &item_texts);
-    let mut tree = String::new();
-    for p in &selected {
-        tree.push_str(&format!("- {}\n", p.join(" / ")));
-    }
-    if tree.is_empty() {
-        tree.push_str("(empty — invent a shallow tree)\n");
-    }
-    let mut block = String::new();
-    for (slug, title, ty, about) in &items {
-        block.push_str(&format!(
-            "- slug: {slug} | title: {title} | type: {ty} | about: {about}\n"
-        ));
-    }
+    let tree = folder_tree_listing(&selected);
+    let block = taxonomy_subject_block(&items);
     let raw = crate::enrichment::chat_complete(
         r#"Assign each wiki item a directory path. JSON only:
 {"assignments":[{"slug":"entity/x","path":["Entities","Hardware"]}]}
@@ -1393,19 +1372,64 @@ Reuse existing folders when they fit. Max 3 levels. Do not invent facts."#,
     )
     .unwrap_or_default();
     let mut planned = parse_taxonomy_assignments(&raw);
-    for (slug, title, ty, _) in items {
+    for item in items {
         let path = planned
-            .remove(&slug)
-            .filter(|p| !p.is_empty())
-            .unwrap_or_else(|| fallback_path(&ty, &title, &selected));
-        let fid = ensure_folder_path(store, version_id, &path);
-        if let Some(p) = store.wiki.get_mut(&(version_id, slug))
-            && (p.category_path.is_empty() || p.folder_id.is_none())
+            .remove(&item.slug)
+            .filter(|path| !path.is_empty())
+            .unwrap_or_else(|| fallback_path(&item.page_type, &item.title, &selected));
+        let folder_id = ensure_folder_path(store, version_id, &path);
+        if let Some(page) = store.wiki.get_mut(&(version_id, item.slug))
+            && (page.category_path.is_empty() || page.folder_id.is_none())
         {
-            p.category_path = path;
-            p.folder_id = fid;
+            page.category_path = path;
+            page.folder_id = folder_id;
         }
     }
+}
+
+fn taxonomy_subjects(
+    store: &WikiJob,
+    version_id: Uuid,
+    slugs: &[(String, String)],
+) -> Vec<TaxonomySubject> {
+    let mut items = Vec::new();
+    for (slug, title) in slugs {
+        let Some(page) = store.wiki.get(&(version_id, slug.clone())) else {
+            continue;
+        };
+        if page.page_type != PAGE_ENTITY && page.page_type != PAGE_CONCEPT {
+            continue;
+        }
+        items.push(TaxonomySubject {
+            slug: slug.clone(),
+            title: title.clone(),
+            page_type: page.page_type.clone(),
+            about: page.summary.clone(),
+        });
+    }
+    items
+}
+
+fn folder_tree_listing(paths: &[Vec<String>]) -> String {
+    let mut tree = String::new();
+    for path in paths {
+        tree.push_str(&format!("- {}\n", path.join(" / ")));
+    }
+    if tree.is_empty() {
+        tree.push_str("(empty — invent a shallow tree)\n");
+    }
+    tree
+}
+
+fn taxonomy_subject_block(items: &[TaxonomySubject]) -> String {
+    let mut block = String::new();
+    for item in items {
+        block.push_str(&format!(
+            "- slug: {} | title: {} | type: {} | about: {}\n",
+            item.slug, item.title, item.page_type, item.about
+        ));
+    }
+    block
 }
 
 fn ensure_folder_path(store: &mut WikiJob, version_id: Uuid, path: &[String]) -> Option<Uuid> {
