@@ -44,42 +44,72 @@ pub async fn persist_wiki_changes_atomic(
     pool: &PgPool,
     changes: WikiAtomicChanges<'_>,
 ) -> Result<(), sqlx::Error> {
-    let WikiAtomicChanges {
-        version_id,
-        pages,
-        removed_page_ids,
-        folders,
-        removed_folder_ids,
-        changed_slugs,
-        chunks,
-        embeddings,
-        source_generations,
-        guard,
-    } = changes;
     let mut tx = pool.begin().await?;
+    let locked = lock_wiki_publication_documents(&mut tx, &changes).await?;
+    wiki_sources_still_current(&locked, changes.source_generations)?;
+    if matches!(
+        wiki_publication_guard(&mut tx, changes.guard).await?,
+        WikiPublicationGuard::Skip,
+    ) {
+        return Ok(());
+    }
+    write_wiki_pages_and_folders(&mut tx, &changes).await?;
+    write_wiki_publication_chunks(&mut tx, &changes).await?;
+    tx.commit().await
+}
+
+struct LockedWikiSources {
+    source_ids: Vec<Uuid>,
+    rows: Vec<(Uuid, i32, crate::ParseStatus, bool)>,
+}
+
+/// `Skip` returns success without committing, so the source locks roll back
+/// and no page, folder, or chunk write lands.
+enum WikiPublicationGuard {
+    Write,
+    Skip,
+}
+
+async fn lock_wiki_publication_documents(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    changes: &WikiAtomicChanges<'_>,
+) -> Result<LockedWikiSources, sqlx::Error> {
     // A version-level page can be hosted on a different document than any of
     // its sources. Lock every dependency before publishing, so a concurrent
     // tombstone either invalidates this commit afterwards or makes it fail now.
-    let mut source_ids = pages
+    let mut source_ids = changes
+        .pages
         .iter()
         .flat_map(|page| page.source_refs.iter().copied())
         .collect::<Vec<_>>();
     source_ids.sort_unstable();
     source_ids.dedup();
     let mut lock_ids = source_ids.clone();
-    if let Some((document_id, _, _)) = guard {
+    if let Some((document_id, _, _)) = changes.guard {
         lock_ids.push(document_id);
         lock_ids.sort_unstable();
         lock_ids.dedup();
     }
-    let locked: Vec<(Uuid, i32, crate::ParseStatus, bool)> = sqlx::query_as("SELECT id,attempt,parse_status,deleted_at IS NULL AS live FROM knowledge_documents WHERE product_version_id=$1 AND id=ANY($2::uuid[]) ORDER BY id FOR UPDATE")
-        .bind(version_id).bind(&lock_ids).fetch_all(&mut *tx).await?;
-    for source_id in source_ids {
+    let rows = sqlx::query_as(
+        "SELECT id,attempt,parse_status,deleted_at IS NULL AS live FROM knowledge_documents WHERE product_version_id=$1 AND id=ANY($2::uuid[]) ORDER BY id FOR UPDATE",
+    )
+    .bind(changes.version_id)
+    .bind(&lock_ids)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(LockedWikiSources { source_ids, rows })
+}
+
+fn wiki_sources_still_current(
+    locked: &LockedWikiSources,
+    source_generations: &[(Uuid, i32)],
+) -> Result<(), sqlx::Error> {
+    for source_id in &locked.source_ids {
         let expected = source_generations
             .iter()
-            .find(|(id, _)| *id == source_id)
+            .find(|(id, _)| id == source_id)
             .map(|(_, attempt)| *attempt);
-        let current = locked.iter().find(|(id, _, _, _)| *id == source_id);
+        let current = locked.rows.iter().find(|(id, _, _, _)| id == source_id);
         if expected.is_none()
             || current.is_none_or(|(_, attempt, status, live)| {
                 !live
@@ -93,29 +123,50 @@ pub async fn persist_wiki_changes_atomic(
             ));
         }
     }
-    if let Some((document_id, attempt, receipt)) = guard {
-        let current:Option<crate::ParseStatus>=sqlx::query_scalar("SELECT parse_status FROM knowledge_documents WHERE id=$1 AND attempt=$2 AND deleted_at IS NULL FOR UPDATE").bind(document_id).bind(attempt).fetch_optional(&mut *tx).await?;
-        if current.is_none()
-            || current == Some(crate::ParseStatus::Cancelled)
-            || (current == Some(crate::ParseStatus::Deleting) && receipt != "wiki-retract")
-        {
-            return Ok(());
-        }
-        if !crate::workflow::complete_tx(&mut tx, document_id, attempt, receipt).await? {
-            return Ok(());
-        }
-    }
+    Ok(())
+}
 
-    if !removed_page_ids.is_empty() {
+async fn wiki_publication_guard(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    guard: Option<(Uuid, i32, &str)>,
+) -> Result<WikiPublicationGuard, sqlx::Error> {
+    let Some((document_id, attempt, receipt)) = guard else {
+        return Ok(WikiPublicationGuard::Write);
+    };
+    let current: Option<crate::ParseStatus> = sqlx::query_scalar(
+        "SELECT parse_status FROM knowledge_documents WHERE id=$1 AND attempt=$2 AND deleted_at IS NULL FOR UPDATE",
+    )
+    .bind(document_id)
+    .bind(attempt)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if current.is_none()
+        || current == Some(crate::ParseStatus::Cancelled)
+        || (current == Some(crate::ParseStatus::Deleting) && receipt != "wiki-retract")
+    {
+        return Ok(WikiPublicationGuard::Skip);
+    }
+    if !crate::workflow::complete_tx(tx, document_id, attempt, receipt).await? {
+        return Ok(WikiPublicationGuard::Skip);
+    }
+    Ok(WikiPublicationGuard::Write)
+}
+
+async fn write_wiki_pages_and_folders(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    changes: &WikiAtomicChanges<'_>,
+) -> Result<(), sqlx::Error> {
+    let version_id = changes.version_id;
+    if !changes.removed_page_ids.is_empty() {
         sqlx::query(
             "DELETE FROM knowledge_wiki_pages WHERE product_version_id=$1 AND id=ANY($2::uuid[])",
         )
         .bind(version_id)
-        .bind(removed_page_ids)
-        .execute(&mut *tx)
+        .bind(changes.removed_page_ids)
+        .execute(&mut **tx)
         .await?;
     }
-    for folder in folders {
+    for folder in changes.folders {
         sqlx::query(
             "INSERT INTO knowledge_wiki_folders
                 (id,product_version_id,parent_folder_id,name,path,depth,sort_order)
@@ -131,10 +182,10 @@ pub async fn persist_wiki_changes_atomic(
         .bind(&folder.path)
         .bind(folder.depth)
         .bind(folder.sort_order)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
     }
-    for page in pages {
+    for page in changes.pages {
         let source_refs = page
             .source_refs
             .iter()
@@ -169,29 +220,37 @@ pub async fn persist_wiki_changes_atomic(
         ))
         .bind(serde_json::json!(page.category_path))
         .bind(page.folder_id)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
     }
-    if !removed_folder_ids.is_empty() {
+    if !changes.removed_folder_ids.is_empty() {
         sqlx::query(
             "DELETE FROM knowledge_wiki_folders WHERE product_version_id=$1 AND id=ANY($2::uuid[])",
         )
         .bind(version_id)
-        .bind(removed_folder_ids)
-        .execute(&mut *tx)
+        .bind(changes.removed_folder_ids)
+        .execute(&mut **tx)
         .await?;
     }
-    if !changed_slugs.is_empty() {
+    Ok(())
+}
+
+async fn write_wiki_publication_chunks(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    changes: &WikiAtomicChanges<'_>,
+) -> Result<(), sqlx::Error> {
+    let version_id = changes.version_id;
+    if !changes.changed_slugs.is_empty() {
         sqlx::query(
             "DELETE FROM knowledge_chunks WHERE product_version_id=$1 AND chunk_type='wiki_page'
                AND context_header=ANY($2::text[])",
         )
         .bind(version_id)
-        .bind(changed_slugs)
-        .execute(&mut *tx)
+        .bind(changes.changed_slugs)
+        .execute(&mut **tx)
         .await?;
     }
-    for chunk in chunks {
+    for chunk in changes.chunks {
         sqlx::query(
             "INSERT INTO knowledge_chunks(id,product_version_id,document_id,chunk_type,content,
                context_header,start_offset,end_offset,parent_chunk_id,generated_questions,generation)
@@ -207,10 +266,10 @@ pub async fn persist_wiki_changes_atomic(
         .bind(chunk.end_at)
         .bind(chunk.parent_chunk_id)
         .bind(serde_json::json!(chunk.generated_questions))
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
     }
-    for embedding in embeddings {
+    for embedding in changes.embeddings {
         let vector = vector_literal(&embedding.vector);
         sqlx::query(
             "INSERT INTO knowledge_chunk_embeddings(chunk_id,product_version_id,document_id,embedding,tsv,content)
@@ -221,10 +280,10 @@ pub async fn persist_wiki_changes_atomic(
         .bind(embedding.document_id)
         .bind(vector)
         .bind(&embedding.content)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
     }
-    tx.commit().await
+    Ok(())
 }
 
 pub async fn upsert_wiki_page(
