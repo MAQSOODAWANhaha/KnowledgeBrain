@@ -94,49 +94,48 @@ pub fn profile_document(text: &str) -> DocProfile {
     p.total_chars = text.chars().count();
     p.form_feed_count = text.matches('\u{000C}').count();
 
-    let lines: Vec<&str> = text.split('\n').collect();
+    let lines = super::markdown_lines(text);
     p.total_lines = lines.len();
 
     let mut lengths: Vec<f64> = Vec::new();
-    let mut in_fence = false;
     let mut code_chars = 0usize;
     for line in &lines {
-        let trimmed = line.trim();
-        if trimmed.starts_with("```") {
-            in_fence = !in_fence;
+        if line.is_fence {
             p.has_code = true;
             continue;
         }
-        if in_fence {
-            code_chars += line.chars().count();
+        if line.inside_fence {
+            code_chars += line.line.chars().count();
             continue;
         }
-        lengths.push(line.chars().count() as f64);
-        if match_heading(line, &mut p.md_heading_counts) {
+        let source = line.line;
+        lengths.push(source.chars().count() as f64);
+        if match_heading(source, &mut p.md_heading_counts) {
             p.md_heading_total += 1;
             continue;
         }
-        if NUMBERED_SECTION.is_match(line) {
+        if NUMBERED_SECTION.is_match(source) {
             p.numbered_section_count += 1;
         }
-        if GERMAN_CHAPTER.is_match(line) {
+        if GERMAN_CHAPTER.is_match(source) {
             p.german_chapter_count += 1;
         }
-        if ENGLISH_CHAPTER.is_match(line) {
+        if ENGLISH_CHAPTER.is_match(source) {
             p.english_chapter_count += 1;
         }
-        if CHINESE_CHAPTER.is_match(line) {
+        if CHINESE_CHAPTER.is_match(source) {
             p.chinese_chapter_count += 1;
         }
-        if ALL_CAPS_HEADING.is_match(line) {
+        if ALL_CAPS_HEADING.is_match(source) {
             p.all_caps_short_line_count += 1;
         }
-        if VISUAL_SEPARATOR.is_match(line) {
+        if VISUAL_SEPARATOR.is_match(source) {
             p.visual_sep_count += 1;
         }
-        if PAGE_FOOTER.is_match(line) {
+        if PAGE_FOOTER.is_match(source) {
             p.repeated_footer_count += 1;
         }
+        let trimmed = source.trim();
         if trimmed.starts_with('|') && trimmed.ends_with('|') {
             p.has_tables = true;
         }

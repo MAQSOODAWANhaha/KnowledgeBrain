@@ -21,6 +21,39 @@ pub const CHILD_CHUNK_SIZE: usize = 384;
 use crate::Chunk;
 use uuid::Uuid;
 
+/// One `\n`-separated source line. Fence markers toggle the region; the marker
+/// line itself is not inside it. `rune_start` counts the preceding newline.
+pub(crate) struct MarkdownLine<'a> {
+    pub line: &'a str,
+    pub rune_start: usize,
+    pub is_fence: bool,
+    pub inside_fence: bool,
+}
+
+pub(crate) fn markdown_lines(text: &str) -> Vec<MarkdownLine<'_>> {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut rune_start = 0usize;
+    let mut in_fence = false;
+    let mut out = Vec::with_capacity(lines.len());
+    for (index, line) in lines.iter().enumerate() {
+        let is_fence = line.trim().starts_with("```");
+        if is_fence {
+            in_fence = !in_fence;
+        }
+        out.push(MarkdownLine {
+            line,
+            rune_start,
+            is_fence,
+            inside_fence: in_fence && !is_fence,
+        });
+        rune_start += line.chars().count();
+        if index + 1 < lines.len() {
+            rune_start += 1;
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TextChunk {
     pub content: String,

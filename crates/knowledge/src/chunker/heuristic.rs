@@ -6,7 +6,7 @@ use crate::chunker::patterns::{
     PRIO_VISUAL_SEP, VISUAL_SEPARATOR, chapter_patterns_for_langs,
 };
 use crate::chunker::splitter::{Span, protected_spans, protected_spans_rune, split_text};
-use crate::chunker::{SplitterConfig, TextChunk};
+use crate::chunker::{SplitterConfig, TextChunk, markdown_lines};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Boundary {
@@ -93,23 +93,17 @@ pub fn find_heuristic_boundaries(text: &str, langs: &[String]) -> Vec<Boundary> 
     }
 
     let chapter_pats = chapter_patterns_for_langs(langs);
-    let lines: Vec<&str> = text.split('\n').collect();
-    let mut pos = 0usize;
-    let mut in_fence = false;
-    for (i, line) in lines.iter().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("```") {
-            in_fence = !in_fence;
-        } else if !in_fence && let Some(priority) = line_boundary_priority(line, &chapter_pats) {
-            bounds.push(Boundary {
-                rune_start: pos,
-                priority,
-            });
+    for line in markdown_lines(text) {
+        if line.is_fence || line.inside_fence {
+            continue;
         }
-        pos += line.chars().count();
-        if i + 1 < lines.len() {
-            pos += 1;
-        }
+        let Some(priority) = line_boundary_priority(line.line, &chapter_pats) else {
+            continue;
+        };
+        bounds.push(Boundary {
+            rune_start: line.rune_start,
+            priority,
+        });
     }
 
     for m in EXCESSIVE_BLANKS.find_iter(text) {

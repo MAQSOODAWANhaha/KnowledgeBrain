@@ -4,7 +4,7 @@ use crate::chunker::heading_hierarchy::HeadingHierarchy;
 use crate::chunker::patterns::MARKDOWN_HEADING;
 use crate::chunker::profiler::{DocProfile, profile_document};
 use crate::chunker::splitter::split_text;
-use crate::chunker::{SplitterConfig, TextChunk};
+use crate::chunker::{MarkdownLine, SplitterConfig, TextChunk, markdown_lines};
 
 struct HeadingBoundary {
     rune_start: usize,
@@ -102,6 +102,14 @@ pub fn split_by_headings(
     coalesce_tiny_chunks(out, cfg.chunk_size)
 }
 
+fn open_heading_level(line: &MarkdownLine<'_>) -> Option<usize> {
+    if line.is_fence || line.inside_fence {
+        return None;
+    }
+    let caps = MARKDOWN_HEADING.captures(line.line)?;
+    Some(caps.get(1).map(|m| m.as_str().len()).unwrap_or(0))
+}
+
 fn find_heading_boundaries(text: &str, primary_level: usize) -> Vec<HeadingBoundary> {
     let mut bounds = vec![HeadingBoundary {
         rune_start: 0,
@@ -110,34 +118,20 @@ fn find_heading_boundaries(text: &str, primary_level: usize) -> Vec<HeadingBound
     if text.is_empty() {
         return bounds;
     }
-    let mut pos = 0usize;
-    let mut in_fence = false;
-    let lines: Vec<&str> = text.split('\n').collect();
-    for (i, line) in lines.iter().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("```") {
-            in_fence = !in_fence;
-            pos += line.chars().count();
-            if i + 1 < lines.len() {
-                pos += 1;
-            }
+    for line in markdown_lines(text) {
+        let Some(level) = open_heading_level(&line) else {
+            continue;
+        };
+        if !(1..=primary_level).contains(&level) {
             continue;
         }
-        if !in_fence && let Some(caps) = MARKDOWN_HEADING.captures(line) {
-            let level = caps.get(1).map(|m| m.as_str().len()).unwrap_or(0);
-            if (1..=primary_level).contains(&level) && pos > 0 {
-                bounds.push(HeadingBoundary {
-                    rune_start: pos,
-                    line: (*line).to_string(),
-                });
-            }
-            if (1..=primary_level).contains(&level) && pos == 0 {
-                bounds[0].line = (*line).to_string();
-            }
-        }
-        pos += line.chars().count();
-        if i + 1 < lines.len() {
-            pos += 1;
+        if line.rune_start == 0 {
+            bounds[0].line = line.line.to_string();
+        } else {
+            bounds.push(HeadingBoundary {
+                rune_start: line.rune_start,
+                line: line.line.to_string(),
+            });
         }
     }
     bounds
@@ -148,22 +142,12 @@ fn observe_sub_headings(runes: &[char], primary_level: usize, h: &mut HeadingHie
         return;
     }
     let text: String = runes.iter().collect();
-    let mut in_fence = false;
-    for line in text.split('\n') {
-        let trimmed = line.trim();
-        if trimmed.starts_with("```") {
-            in_fence = !in_fence;
-            continue;
-        }
-        if in_fence {
-            continue;
-        }
-        let Some(caps) = MARKDOWN_HEADING.captures(line) else {
+    for line in markdown_lines(&text) {
+        let Some(level) = open_heading_level(&line) else {
             continue;
         };
-        let level = caps.get(1).map(|m| m.as_str().len()).unwrap_or(0);
         if level > primary_level {
-            h.observe(line);
+            h.observe(line.line);
         }
     }
 }
@@ -177,33 +161,17 @@ fn section_breadcrumbs(
         rune_start: 0,
         breadcrumb: h.breadcrumb_with_hashes(),
     }];
-    let mut pos = 0usize;
-    let mut in_fence = false;
     let text: String = section_runes.iter().collect();
-    let lines: Vec<&str> = text.split('\n').collect();
-    for (i, line) in lines.iter().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("```") {
-            in_fence = !in_fence;
-            pos += line.chars().count();
-            if i + 1 < lines.len() {
-                pos += 1;
-            }
+    for line in markdown_lines(&text) {
+        let Some(level) = open_heading_level(&line) else {
             continue;
-        }
-        if !in_fence && let Some(caps) = MARKDOWN_HEADING.captures(line) {
-            let level = caps.get(1).map(|m| m.as_str().len()).unwrap_or(0);
-            if level > primary_level {
-                h.observe(line);
-                result.push(SectionBreadcrumb {
-                    rune_start: pos,
-                    breadcrumb: h.breadcrumb_with_hashes(),
-                });
-            }
-        }
-        pos += line.chars().count();
-        if i + 1 < lines.len() {
-            pos += 1;
+        };
+        if level > primary_level {
+            h.observe(line.line);
+            result.push(SectionBreadcrumb {
+                rune_start: line.rune_start,
+                breadcrumb: h.breadcrumb_with_hashes(),
+            });
         }
     }
     result
