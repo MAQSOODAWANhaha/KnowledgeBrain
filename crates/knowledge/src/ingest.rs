@@ -393,6 +393,11 @@ pub enum PersistIndexResult {
     Written { text_count: usize },
 }
 
+/// Fan out after embeddings are stored.
+///
+/// Image keys become multimodal jobs, and convert completes in that transaction.
+/// With no images, nonempty text queues postprocess and an empty document is
+/// published now. Only that imageless path schedules the semantic index.
 pub async fn after_index_fanout(
     pool: &PgPool,
     document_id: Uuid,
@@ -400,7 +405,7 @@ pub async fn after_index_fanout(
     attempt: i32,
     text_count: usize,
     images: &[String],
-    file_name: &str,
+    image_source_type: &str,
 ) -> Result<(), String> {
     if !crate::workflow::current(pool, document_id, attempt)
         .await
@@ -409,43 +414,86 @@ pub async fn after_index_fanout(
         return Ok(());
     }
     if !images.is_empty() {
-        crate::start_span(
+        return enqueue_image_convert(
             pool,
             document_id,
+            version_id,
             attempt,
-            crate::obs::SPAN_MULTIMODAL,
-            Some(crate::obs::ROOT_NAME),
-            Some(serde_json::json!({"images":images.len()})),
+            images,
+            image_source_type,
+        )
+        .await;
+    }
+    finish_imageless_convert(pool, document_id, version_id, attempt, text_count).await
+}
+
+/// Lock the live convert generation. `None` means this attempt no longer owns it.
+async fn begin_current_convert(
+    pool: &PgPool,
+    document_id: Uuid,
+    attempt: i32,
+) -> Result<Option<sqlx::Transaction<'_, sqlx::Postgres>>, String> {
+    let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+    if !crate::workflow::lock_current(&mut tx, document_id, attempt)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        return Ok(None);
+    }
+    Ok(Some(tx))
+}
+
+/// Queue one image job per key and finish convert in the same transaction.
+async fn enqueue_image_convert(
+    pool: &PgPool,
+    document_id: Uuid,
+    version_id: Uuid,
+    attempt: i32,
+    images: &[String],
+    image_source_type: &str,
+) -> Result<(), String> {
+    crate::start_span(
+        pool,
+        document_id,
+        attempt,
+        crate::obs::SPAN_MULTIMODAL,
+        Some(crate::obs::ROOT_NAME),
+        Some(serde_json::json!({"images":images.len()})),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    let Some(mut tx) = begin_current_convert(pool, document_id, attempt).await? else {
+        return Ok(());
+    };
+    for key in images {
+        crate::workflow::put_tx(
+            &mut tx,
+            document_id,
+            version_id,
+            attempt,
+            &crate::workflow::Work::Image {
+                image_key: key.clone(),
+                image_source_type: image_source_type.to_owned(),
+            },
         )
         .await
         .map_err(|e| e.to_string())?;
-        let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
-        if !crate::workflow::lock_current(&mut tx, document_id, attempt)
-            .await
-            .map_err(|e| e.to_string())?
-        {
-            return Ok(());
-        }
-        for key in images {
-            crate::workflow::put_tx(
-                &mut tx,
-                document_id,
-                version_id,
-                attempt,
-                &crate::workflow::Work::Image {
-                    image_key: key.clone(),
-                    image_source_type: file_name.to_owned(),
-                },
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-        }
-        crate::workflow::complete_tx(&mut tx, document_id, attempt, "convert")
-            .await
-            .map_err(|e| e.to_string())?;
-        tx.commit().await.map_err(|e| e.to_string())?;
-        return crate::workflow::dispatch(pool).await;
     }
+    crate::workflow::complete_tx(&mut tx, document_id, attempt, "convert")
+        .await
+        .map_err(|e| e.to_string())?;
+    tx.commit().await.map_err(|e| e.to_string())?;
+    crate::workflow::dispatch(pool).await
+}
+
+/// No images to read. Text queues postprocess; an empty document is published now.
+async fn finish_imageless_convert(
+    pool: &PgPool,
+    document_id: Uuid,
+    version_id: Uuid,
+    attempt: i32,
+    text_count: usize,
+) -> Result<(), String> {
     crate::skip_span(
         pool,
         document_id,
@@ -455,13 +503,9 @@ pub async fn after_index_fanout(
     )
     .await
     .map_err(|e| e.to_string())?;
-    let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
-    if !crate::workflow::lock_current(&mut tx, document_id, attempt)
-        .await
-        .map_err(|e| e.to_string())?
-    {
+    let Some(mut tx) = begin_current_convert(pool, document_id, attempt).await? else {
         return Ok(());
-    }
+    };
     if text_count > 0 {
         crate::workflow::put_tx(
             &mut tx,
