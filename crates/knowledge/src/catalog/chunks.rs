@@ -245,18 +245,13 @@ fn image_artifact_payload(
 }
 
 /// Register image artifacts for already-prepared media inside `tx`.
+/// Each image is the source chunk, the object row, the immutable revision, then the chunk link.
 async fn register_image_artifacts_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     prepared: &[PreparedImage],
 ) -> Result<(), sqlx::Error> {
     for media in prepared {
-        let valid: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM knowledge_chunks WHERE id=$1 AND product_version_id=$2 AND document_id=$3 AND chunk_type='image_ocr')")
-            .bind(media.chunk_id).bind(media.product_version_id).bind(media.document_id).fetch_one(&mut **tx).await?;
-        if !valid {
-            return Err(sqlx::Error::Protocol(
-                "KNOWLEDGE_IMAGE_OCR_MAPPING_SOURCE_INVALID".into(),
-            ));
-        }
+        require_image_ocr_chunk(tx, media).await?;
         platform::register_knowledge_image_object_in_tx(
             tx,
             media.id,
@@ -267,50 +262,160 @@ async fn register_image_artifacts_tx(
         )
         .await?;
         let artifact_sha = hex::encode(Sha256::digest(&media.payload));
-        sqlx::query("INSERT INTO knowledge_image_artifact_revisions(id,product_version_id,document_id,revision,
-            object_ref,content_sha256,media_type,width,height,page_ordinal,bounding_region,source_image_key,canonical_payload,artifact_sha256)
-          VALUES($1,$2,$3,1,$4,$5,$6,$7,$8,$12,$13,$9,$10,$11) ON CONFLICT(id) DO NOTHING")
-            .bind(media.id).bind(media.product_version_id).bind(media.document_id).bind(&media.object_ref)
-            .bind(&media.sha256).bind(&media.media_type).bind(media.width).bind(media.height).bind(&media.source_key)
-            .bind(&media.payload).bind(&artifact_sha).bind(media.page_ordinal).bind(&media.bounding_region).execute(&mut **tx).await?;
-        let artifact_matches:bool=sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM knowledge_image_artifact_revisions
-            WHERE id=$1 AND product_version_id=$2 AND document_id=$3 AND revision=1 AND object_ref=$4
-              AND content_sha256=$5 AND media_type=$6 AND width=$7 AND height=$8 AND source_image_key=$9
-              AND canonical_payload=$10 AND artifact_sha256=$11 AND page_ordinal IS NOT DISTINCT FROM $12 AND bounding_region IS NOT DISTINCT FROM $13)")
-            .bind(media.id).bind(media.product_version_id).bind(media.document_id).bind(&media.object_ref)
-            .bind(&media.sha256).bind(&media.media_type).bind(media.width).bind(media.height).bind(&media.source_key)
-            .bind(&media.payload).bind(&artifact_sha).bind(media.page_ordinal).bind(&media.bounding_region).fetch_one(&mut **tx).await?;
-        if !artifact_matches {
-            return Err(sqlx::Error::Protocol(
-                "image artifact idempotency conflict".into(),
-            ));
-        }
-        sqlx::query(
-            "INSERT INTO knowledge_image_chunk_links(chunk_id,product_version_id,document_id,
-            image_artifact_revision_id,object_ref,content_sha256,media_type)
-          VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(chunk_id) DO NOTHING",
-        )
-        .bind(media.chunk_id)
-        .bind(media.product_version_id)
-        .bind(media.document_id)
-        .bind(media.id)
-        .bind(&media.object_ref)
-        .bind(&media.sha256)
-        .bind(&media.media_type)
-        .execute(&mut **tx)
-        .await?;
-        let mapping_matches:bool=sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM knowledge_image_chunk_links
-            WHERE chunk_id=$1 AND product_version_id=$2 AND document_id=$3 AND image_artifact_revision_id=$4
-              AND object_ref=$5 AND content_sha256=$6 AND media_type=$7)")
-            .bind(media.chunk_id).bind(media.product_version_id).bind(media.document_id).bind(media.id)
-            .bind(&media.object_ref).bind(&media.sha256).bind(&media.media_type).fetch_one(&mut **tx).await?;
-        if !mapping_matches {
-            return Err(sqlx::Error::Protocol(
-                "image OCR mapping idempotency conflict".into(),
-            ));
-        }
+        insert_image_artifact_revision(tx, media, &artifact_sha).await?;
+        require_matching_image_artifact(tx, media, &artifact_sha).await?;
+        insert_image_chunk_link(tx, media).await?;
+        require_matching_image_chunk_link(tx, media).await?;
     }
     Ok(())
+}
+
+async fn require_image_ocr_chunk(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    media: &PreparedImage,
+) -> Result<(), sqlx::Error> {
+    let valid: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1 FROM knowledge_chunks
+            WHERE id=$1 AND product_version_id=$2 AND document_id=$3 AND chunk_type='image_ocr'
+         )",
+    )
+    .bind(media.chunk_id)
+    .bind(media.product_version_id)
+    .bind(media.document_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    if valid {
+        Ok(())
+    } else {
+        Err(sqlx::Error::Protocol(
+            "KNOWLEDGE_IMAGE_OCR_MAPPING_SOURCE_INVALID".into(),
+        ))
+    }
+}
+
+async fn insert_image_artifact_revision(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    media: &PreparedImage,
+    artifact_sha: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO knowledge_image_artifact_revisions(
+            id, product_version_id, document_id, revision,
+            object_ref, content_sha256, media_type, width, height,
+            page_ordinal, bounding_region, source_image_key, canonical_payload, artifact_sha256
+         ) VALUES ($1,$2,$3,1,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+         ON CONFLICT(id) DO NOTHING",
+    )
+    .bind(media.id)
+    .bind(media.product_version_id)
+    .bind(media.document_id)
+    .bind(&media.object_ref)
+    .bind(&media.sha256)
+    .bind(&media.media_type)
+    .bind(media.width)
+    .bind(media.height)
+    .bind(media.page_ordinal)
+    .bind(&media.bounding_region)
+    .bind(&media.source_key)
+    .bind(&media.payload)
+    .bind(artifact_sha)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+async fn require_matching_image_artifact(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    media: &PreparedImage,
+    artifact_sha: &str,
+) -> Result<(), sqlx::Error> {
+    let matches: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT 1 FROM knowledge_image_artifact_revisions
+            WHERE id=$1 AND product_version_id=$2 AND document_id=$3 AND revision=1
+              AND object_ref=$4 AND content_sha256=$5 AND media_type=$6
+              AND width=$7 AND height=$8 AND source_image_key=$9
+              AND canonical_payload=$10 AND artifact_sha256=$11
+              AND page_ordinal IS NOT DISTINCT FROM $12
+              AND bounding_region IS NOT DISTINCT FROM $13
+         )",
+    )
+    .bind(media.id)
+    .bind(media.product_version_id)
+    .bind(media.document_id)
+    .bind(&media.object_ref)
+    .bind(&media.sha256)
+    .bind(&media.media_type)
+    .bind(media.width)
+    .bind(media.height)
+    .bind(&media.source_key)
+    .bind(&media.payload)
+    .bind(artifact_sha)
+    .bind(media.page_ordinal)
+    .bind(&media.bounding_region)
+    .fetch_one(&mut **tx)
+    .await?;
+    if matches {
+        Ok(())
+    } else {
+        Err(sqlx::Error::Protocol(
+            "image artifact idempotency conflict".into(),
+        ))
+    }
+}
+
+async fn insert_image_chunk_link(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    media: &PreparedImage,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO knowledge_image_chunk_links(
+            chunk_id, product_version_id, document_id, image_artifact_revision_id,
+            object_ref, content_sha256, media_type
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7)
+         ON CONFLICT(chunk_id) DO NOTHING",
+    )
+    .bind(media.chunk_id)
+    .bind(media.product_version_id)
+    .bind(media.document_id)
+    .bind(media.id)
+    .bind(&media.object_ref)
+    .bind(&media.sha256)
+    .bind(&media.media_type)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+async fn require_matching_image_chunk_link(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    media: &PreparedImage,
+) -> Result<(), sqlx::Error> {
+    let matches: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT 1 FROM knowledge_image_chunk_links
+            WHERE chunk_id=$1 AND product_version_id=$2 AND document_id=$3
+              AND image_artifact_revision_id=$4 AND object_ref=$5
+              AND content_sha256=$6 AND media_type=$7
+         )",
+    )
+    .bind(media.chunk_id)
+    .bind(media.product_version_id)
+    .bind(media.document_id)
+    .bind(media.id)
+    .bind(&media.object_ref)
+    .bind(&media.sha256)
+    .bind(&media.media_type)
+    .fetch_one(&mut **tx)
+    .await?;
+    if matches {
+        Ok(())
+    } else {
+        Err(sqlx::Error::Protocol(
+            "image OCR mapping idempotency conflict".into(),
+        ))
+    }
 }
 
 /// Plain insert rejects a duplicate id. Upsert refreshes the mutable columns of
