@@ -87,120 +87,34 @@ pub async fn run_clone(
     };
     let mut follow = Vec::new();
     let mut kept_docs = Vec::new();
-    for d in ops {
-        if !matches!(d.op.as_str(), "add" | "replace" | "keep") {
+    for diff in ops {
+        if !matches!(diff.op.as_str(), "add" | "replace" | "keep") {
             continue;
         }
-        let Some(sid) = d.source_document_id else {
+        let Some(source_document_id) = diff.source_document_id else {
             continue;
         };
-        let Some(src) = src_docs.iter().find(|r| r.get::<Uuid, _>("id") == sid) else {
+        let Some(source) = src_docs
+            .iter()
+            .find(|row| row.get::<Uuid, _>("id") == source_document_id)
+        else {
             continue;
         };
-        let nid = Uuid::new_v4();
-        let source_generation = src
-            .try_get::<Option<i32>, _>("published_generation")
-            .map_err(|e| e.to_string())?;
-        let render_source = source_generation
-            .filter(|_| d.op == "keep" && keep_copy)
-            .map(|generation| RenderSource {
-                document_id: sid,
-                generation,
-            });
-        let copy_keep = render_source.is_some();
-        // Keep copies start processing, bypassing the automatic Convert
-        // obligation. Reparses start pending with their final source metadata
-        // so the trigger captures the correct manual passages at insertion.
-        sqlx::query(
-            "INSERT INTO knowledge_documents (
-                id, product_version_id, title, parse_status, enable_status,
-                file_name, byte_length, content_sha256, object_ref, document_kind, source_passages,
-                description, summary_status, process_overrides
-             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)",
-        )
-        .bind(nid)
-        .bind(target_version_id)
-        .bind(src.get::<String, _>("title"))
-        .bind(if copy_keep { "processing" } else { "pending" })
-        .bind(if copy_keep { "enabled" } else { "disabled" })
-        .bind(src.get::<String, _>("file_name"))
-        .bind(src.get::<i64, _>("file_size"))
-        .bind(src.get::<String, _>("file_hash"))
-        .bind(src.get::<String, _>("object_ref"))
-        .bind(src.get::<String, _>("doc_type"))
-        .bind(src.get::<Option<serde_json::Value>, _>("source_passages"))
-        .bind(if copy_keep {
-            src.get::<String, _>("description")
-        } else {
-            String::new()
-        })
-        .bind(if copy_keep {
-            src.try_get::<crate::SummaryStatus, _>("summary_status")
-                .map_err(|error| error.to_string())?
-        } else {
-            crate::SummaryStatus::None
-        })
-        .bind(if d.op == "keep" {
-            src.get::<Option<serde_json::Value>, _>("process_overrides")
-        } else {
-            None
-        })
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| e.to_string())?;
-        crate::workflow::record_document_change(&mut tx, nid, None)
-            .await
-            .map_err(|e| e.to_string())?;
-        platform::register_knowledge_document_object_in_tx(
+        let staged = stage_cloned_document(
             &mut tx,
-            nid,
-            "application/octet-stream",
-            &format!("knowledge-document:{nid}"),
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-        sqlx::query(
-            "INSERT INTO knowledge_document_tags (document_id, tag_id)
-             SELECT $1, tag_id FROM knowledge_document_tags WHERE document_id = $2",
-        )
-        .bind(nid)
-        .bind(sid)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| e.to_string())?;
-        if copy_keep {
-            crate::catalog::copy_document_index_tx(&mut tx, sid, nid, target_version_id)
-                .await
-                .map_err(|e| e.to_string())?;
-            crate::workflow::put_tx(
-                &mut tx,
-                nid,
+            ClonedDocument {
+                source,
+                source_document_id,
+                op: &diff.op,
                 target_version_id,
-                1,
-                &crate::workflow::Work::Postprocess {
-                    clone_keep: true,
-                    render_source,
-                },
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-            kept_docs.push(nid);
+                keep_copy,
+            },
+        )
+        .await?;
+        if let Some(document_id) = staged.kept_document_id {
+            kept_docs.push(document_id);
         }
-        follow.push(FollowUp {
-            task_type: if copy_keep {
-                platform::TYPE_POST_PROCESS
-            } else {
-                platform::TYPE_DOCUMENT_PROCESS
-            },
-            queue: if copy_keep {
-                platform::QUEUE_POSTPROCESS
-            } else {
-                platform::QUEUE_DEFAULT
-            },
-            document_id: nid,
-            product_version_id: target_version_id,
-            clone_keep: copy_keep,
-        });
+        follow.push(staged.follow_up);
     }
 
     // Wiki is source-set-derived data: never copy its storage-host chunks.
@@ -252,6 +166,146 @@ pub async fn run_clone(
     }
     tx.commit().await.map_err(|e| e.to_string())?;
     Ok(follow)
+}
+
+struct ClonedDocument<'a> {
+    source: &'a sqlx::postgres::PgRow,
+    source_document_id: Uuid,
+    op: &'a str,
+    target_version_id: Uuid,
+    /// Source and target share an embedding model and the copy schema is ready.
+    keep_copy: bool,
+}
+
+struct StagedCloneDocument {
+    follow_up: FollowUp,
+    /// Set when the published index was copied and wiki may be rebuilt.
+    kept_document_id: Option<Uuid>,
+}
+
+async fn stage_cloned_document(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    document: ClonedDocument<'_>,
+) -> Result<StagedCloneDocument, String> {
+    let ClonedDocument {
+        source,
+        source_document_id,
+        op,
+        target_version_id,
+        keep_copy,
+    } = document;
+    let document_id = Uuid::new_v4();
+    let source_generation = source
+        .try_get::<Option<i32>, _>("published_generation")
+        .map_err(|e| e.to_string())?;
+    let render_source = source_generation
+        .filter(|_| op == "keep" && keep_copy)
+        .map(|generation| RenderSource {
+            document_id: source_document_id,
+            generation,
+        });
+    let copy_keep = render_source.is_some();
+    // Keep copies start processing, bypassing the automatic Convert
+    // obligation. Reparses start pending with their final source metadata
+    // so the trigger captures the correct manual passages at insertion.
+    sqlx::query(
+        "INSERT INTO knowledge_documents (
+            id, product_version_id, title, parse_status, enable_status,
+            file_name, byte_length, content_sha256, object_ref, document_kind, source_passages,
+            description, summary_status, process_overrides
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)",
+    )
+    .bind(document_id)
+    .bind(target_version_id)
+    .bind(source.get::<String, _>("title"))
+    .bind(if copy_keep { "processing" } else { "pending" })
+    .bind(if copy_keep { "enabled" } else { "disabled" })
+    .bind(source.get::<String, _>("file_name"))
+    .bind(source.get::<i64, _>("file_size"))
+    .bind(source.get::<String, _>("file_hash"))
+    .bind(source.get::<String, _>("object_ref"))
+    .bind(source.get::<String, _>("doc_type"))
+    .bind(source.get::<Option<serde_json::Value>, _>("source_passages"))
+    .bind(if copy_keep {
+        source.get::<String, _>("description")
+    } else {
+        String::new()
+    })
+    .bind(if copy_keep {
+        source
+            .try_get::<crate::SummaryStatus, _>("summary_status")
+            .map_err(|error| error.to_string())?
+    } else {
+        crate::SummaryStatus::None
+    })
+    .bind(if op == "keep" {
+        source.get::<Option<serde_json::Value>, _>("process_overrides")
+    } else {
+        None
+    })
+    .execute(&mut **tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    crate::workflow::record_document_change(&mut *tx, document_id, None)
+        .await
+        .map_err(|e| e.to_string())?;
+    platform::register_knowledge_document_object_in_tx(
+        &mut *tx,
+        document_id,
+        "application/octet-stream",
+        &format!("knowledge-document:{document_id}"),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    sqlx::query(
+        "INSERT INTO knowledge_document_tags (document_id, tag_id)
+         SELECT $1, tag_id FROM knowledge_document_tags WHERE document_id = $2",
+    )
+    .bind(document_id)
+    .bind(source_document_id)
+    .execute(&mut **tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    if copy_keep {
+        crate::catalog::copy_document_index_tx(
+            &mut *tx,
+            source_document_id,
+            document_id,
+            target_version_id,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        crate::workflow::put_tx(
+            &mut *tx,
+            document_id,
+            target_version_id,
+            1,
+            &crate::workflow::Work::Postprocess {
+                clone_keep: true,
+                render_source,
+            },
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(StagedCloneDocument {
+        follow_up: FollowUp {
+            task_type: if copy_keep {
+                platform::TYPE_POST_PROCESS
+            } else {
+                platform::TYPE_DOCUMENT_PROCESS
+            },
+            queue: if copy_keep {
+                platform::QUEUE_POSTPROCESS
+            } else {
+                platform::QUEUE_DEFAULT
+            },
+            document_id,
+            product_version_id: target_version_id,
+            clone_keep: copy_keep,
+        },
+        kept_document_id: copy_keep.then_some(document_id),
+    })
 }
 
 /// Durable input to the clone's postprocess job, fixed in the index-copy transaction.
