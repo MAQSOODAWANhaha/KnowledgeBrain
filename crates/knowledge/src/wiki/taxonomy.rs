@@ -752,11 +752,7 @@ pub fn reduce_page(input: ReduceInput<'_>) -> (String, String) {
         deleted_content,
         remaining_sources,
     } = input;
-    let facts = if !details.trim().is_empty() {
-        details
-    } else {
-        about
-    };
+    let facts = blank_fallback(details, about);
     let draft = page_content_for(page_type, title, facts, cited, "", "");
     if page_type == PAGE_SUMMARY || !crate::enrichment::chat_http_configured() {
         let lede = if !about.trim().is_empty() {
@@ -766,74 +762,125 @@ pub fn reduce_page(input: ReduceInput<'_>) -> (String, String) {
         };
         return (draft, lede);
     }
-    let evidence = cited_verbatim(cited);
-    let new_body = if evidence.is_empty() {
-        facts
-    } else {
-        &evidence
-    };
-    let existing = if existing.trim().is_empty() {
-        "(New page)"
-    } else {
-        existing
-    };
-    let shared = if doc_summary.trim().is_empty() {
-        String::new()
-    } else {
-        format!(
-            "<shared_source_contexts>\n<document>\n<title>{doc_title}</title>\n<context>\n{doc_summary}\n</context>\n</document>\n</shared_source_contexts>\n\n"
-        )
-    };
-    let has_add = !new_body.trim().is_empty() || !about.trim().is_empty();
-    let new_block = if has_add {
-        format!(
-            "<new_information>\n<document>\n<title>{doc_title}</title>\n<content>\n**{title}**: {about}\n\n{new_body}\n</content>\n</document>\n</new_information>\n\nThe <new_information> block is assembled from VERBATIM source chunks already cited as supporting this page. <shared_source_contexts> is framing only, not evidence.\n"
-        )
-    } else {
-        String::new()
-    };
-    let retract_block = if deleted_content.trim().is_empty() {
-        String::new()
-    } else {
-        let remain = if remaining_sources.trim().is_empty() {
-            "(no remaining sources)"
-        } else {
-            remaining_sources
-        };
-        format!(
-            "<deleted_documents>\n{deleted_content}\n</deleted_documents>\n\n<remaining_source_documents>\n{remain}\n</remaining_source_documents>\n"
-        )
-    };
-    let links = if valid_links.trim().is_empty() {
-        "(none)"
-    } else {
-        valid_links
-    };
-    let prompt_user = format!(
-        "{shared}<page_metadata>\n  <slug>{slug}</slug>\n  <title>{title}</title>\n  <type>{page_type}</type>\n</page_metadata>\n\nThis wiki page is specifically about **{title}** (a {page_type}). Every statement MUST be about this exact {page_type}.\n\n<existing_page_content>\n{existing}\n</existing_page_content>\n\n{new_block}{retract_block}\n<valid_wiki_links>\n{links}\n</valid_wiki_links>\n\n<instructions>\n1. FIRST line MUST be: SUMMARY: {{one sentence, 15-40 words}}\n2. MERGE facts from <new_information> about {title} only when that block is present. Compiler, not creative writer. Stay close to verbatim wording; do not invent transitions or filler.\n3. If new info is clearly about a different thing, reject it.\n4. REMOVE facts that were ONLY sourced from <deleted_documents> and are NOT in remaining sources or new information.\n5. Preserve still-valid existing facts about {title}. Do not copy cover/copyright/address blocks.\n6. Use \"# {title}\" as the top heading. Do not invent extra heading hierarchy. Do not output ## Sources.\n7. Keep [[slug|name]] only when the slug is in <valid_wiki_links>. Never link the page to itself. Never invent slugs.\n8. Write ALL output in {language}.\n</instructions>"
-    );
-    match crate::enrichment::chat_complete_wiki(
-        &format!(
-            "You are a wiki editor updating one page. You are a COMPILER, not a creative writer. Output SUMMARY: line then Markdown. No preamble. Ground every new claim in <new_information>. Never output inline chunk ids. Do not invent slugs. Write in {language}."
-        ),
-        &prompt_user,
-        model,
-    ) {
-        Ok(raw) if !raw.trim().is_empty() => {
-            let (lede, body) = split_summary_line(&raw);
-            let content = if body.is_empty() { raw } else { body };
-            let lede = if lede.is_empty() {
-                first_lede(&content)
-            } else {
-                lede
-            };
-            (content, lede)
-        }
+    let user = reduce_user_prompt(&ReducePrompt {
+        slug,
+        title,
+        page_type,
+        existing,
+        about,
+        facts,
+        cited,
+        doc_title,
+        doc_summary,
+        valid_links,
+        language,
+        deleted_content,
+        remaining_sources,
+    });
+    match crate::enrichment::chat_complete_wiki(&reduce_system_prompt(language), &user, model) {
+        Ok(raw) if !raw.trim().is_empty() => page_from_reduce_reply(raw),
         _ => {
             let lede = first_lede(&draft);
             (draft, lede)
         }
     }
+}
+
+/// Trim-empty text is absent. `fallback` is returned unchanged.
+fn blank_fallback<'a>(value: &'a str, fallback: &'a str) -> &'a str {
+    if value.trim().is_empty() {
+        fallback
+    } else {
+        value
+    }
+}
+
+struct ReducePrompt<'a> {
+    slug: &'a str,
+    title: &'a str,
+    page_type: &'a str,
+    existing: &'a str,
+    about: &'a str,
+    facts: &'a str,
+    cited: &'a [&'a Chunk],
+    doc_title: &'a str,
+    doc_summary: &'a str,
+    valid_links: &'a str,
+    language: &'a str,
+    deleted_content: &'a str,
+    remaining_sources: &'a str,
+}
+
+fn reduce_system_prompt(language: &str) -> String {
+    format!(
+        "You are a wiki editor updating one page. You are a COMPILER, not a creative writer. Output SUMMARY: line then Markdown. No preamble. Ground every new claim in <new_information>. Never output inline chunk ids. Do not invent slugs. Write in {language}."
+    )
+}
+
+/// One page compile: existing body, new citations, and any retraction.
+fn reduce_user_prompt(prompt: &ReducePrompt<'_>) -> String {
+    let evidence = cited_verbatim(prompt.cited);
+    let new_body = if evidence.is_empty() {
+        prompt.facts
+    } else {
+        evidence.as_str()
+    };
+    let shared = shared_source_context(prompt.doc_title, prompt.doc_summary);
+    let new_block = new_information_block(prompt.title, prompt.about, prompt.doc_title, new_body);
+    let retract_block = retraction_block(prompt.deleted_content, prompt.remaining_sources);
+    format!(
+        "{shared}<page_metadata>\n  <slug>{slug}</slug>\n  <title>{title}</title>\n  <type>{page_type}</type>\n</page_metadata>\n\nThis wiki page is specifically about **{title}** (a {page_type}). Every statement MUST be about this exact {page_type}.\n\n<existing_page_content>\n{existing}\n</existing_page_content>\n\n{new_block}{retract_block}\n<valid_wiki_links>\n{links}\n</valid_wiki_links>\n\n<instructions>\n1. FIRST line MUST be: SUMMARY: {{one sentence, 15-40 words}}\n2. MERGE facts from <new_information> about {title} only when that block is present. Compiler, not creative writer. Stay close to verbatim wording; do not invent transitions or filler.\n3. If new info is clearly about a different thing, reject it.\n4. REMOVE facts that were ONLY sourced from <deleted_documents> and are NOT in remaining sources or new information.\n5. Preserve still-valid existing facts about {title}. Do not copy cover/copyright/address blocks.\n6. Use \"# {title}\" as the top heading. Do not invent extra heading hierarchy. Do not output ## Sources.\n7. Keep [[slug|name]] only when the slug is in <valid_wiki_links>. Never link the page to itself. Never invent slugs.\n8. Write ALL output in {language}.\n</instructions>",
+        slug = prompt.slug,
+        title = prompt.title,
+        page_type = prompt.page_type,
+        existing = blank_fallback(prompt.existing, "(New page)"),
+        links = blank_fallback(prompt.valid_links, "(none)"),
+        language = prompt.language,
+    )
+}
+
+/// Framing only. Empty when the document has no summary.
+fn shared_source_context(doc_title: &str, doc_summary: &str) -> String {
+    if doc_summary.trim().is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<shared_source_contexts>\n<document>\n<title>{doc_title}</title>\n<context>\n{doc_summary}\n</context>\n</document>\n</shared_source_contexts>\n\n"
+        )
+    }
+}
+
+/// Verbatim cited facts. Empty when this page has nothing new to add.
+fn new_information_block(title: &str, about: &str, doc_title: &str, new_body: &str) -> String {
+    if new_body.trim().is_empty() && about.trim().is_empty() {
+        return String::new();
+    }
+    format!(
+        "<new_information>\n<document>\n<title>{doc_title}</title>\n<content>\n**{title}**: {about}\n\n{new_body}\n</content>\n</document>\n</new_information>\n\nThe <new_information> block is assembled from VERBATIM source chunks already cited as supporting this page. <shared_source_contexts> is framing only, not evidence.\n"
+    )
+}
+
+/// Removed sources, plus what still remains. Empty when nothing was deleted.
+fn retraction_block(deleted_content: &str, remaining_sources: &str) -> String {
+    if deleted_content.trim().is_empty() {
+        return String::new();
+    }
+    let remain = blank_fallback(remaining_sources, "(no remaining sources)");
+    format!(
+        "<deleted_documents>\n{deleted_content}\n</deleted_documents>\n\n<remaining_source_documents>\n{remain}\n</remaining_source_documents>\n"
+    )
+}
+
+/// `SUMMARY:` becomes the lede. A missing body keeps the raw reply.
+fn page_from_reduce_reply(raw: String) -> (String, String) {
+    let (lede, body) = split_summary_line(&raw);
+    let content = if body.is_empty() { raw } else { body };
+    let lede = if lede.is_empty() {
+        first_lede(&content)
+    } else {
+        lede
+    };
+    (content, lede)
 }
 
 pub fn assemble_body(chunks: &[Chunk]) -> String {
