@@ -169,85 +169,20 @@ pub async fn run_convert(
         budget
     };
     if !passages.is_empty() {
-        let _ = crate::start_span(
+        return index_supplied_passages(
             pool,
-            document_id,
-            attempt,
-            crate::obs::SPAN_DOCREADER,
-            Some(crate::obs::ROOT_NAME),
-            Some(serde_json::json!({"engine": "passages"})),
+            SuppliedPassages {
+                document_id,
+                attempt,
+                passages,
+                version_id,
+                file_hash: &file_hash,
+                room,
+                opts: &opts,
+                title,
+            },
         )
         .await;
-        let _ = crate::finish_span(
-            pool,
-            document_id,
-            attempt,
-            crate::obs::SPAN_DOCREADER,
-            crate::obs::STATUS_DONE,
-            Some(serde_json::json!({"engine": "passages"})),
-        )
-        .await;
-        let _ = crate::start_span(
-            pool,
-            document_id,
-            attempt,
-            crate::obs::SPAN_CHUNKING,
-            Some(crate::obs::ROOT_NAME),
-            None,
-        )
-        .await;
-        let chunks = crate::chunker::split_passages(passages, version_id, document_id, room);
-        platform::write_blob_async(
-            &format!("{file_hash}.{document_id}.{attempt}.md"),
-            passages.join("\n\n").as_bytes(),
-        )
-        .await
-        .map_err(|e| format!("persist passage rendering: {e}"))?;
-        let indexed = stage_and_embed(
-            pool,
-            document_id,
-            attempt,
-            &chunks,
-            opts.vector,
-            opts.keyword,
-            title,
-        )
-        .await?;
-        let _ = crate::finish_span(
-            pool,
-            document_id,
-            attempt,
-            crate::obs::SPAN_CHUNKING,
-            crate::obs::STATUS_DONE,
-            Some(serde_json::json!({"passages": passages.len()})),
-        )
-        .await;
-        let _ = crate::start_span(
-            pool,
-            document_id,
-            attempt,
-            crate::obs::SPAN_EMBEDDING,
-            Some(crate::obs::ROOT_NAME),
-            None,
-        )
-        .await;
-        let _ = crate::finish_span(
-            pool,
-            document_id,
-            attempt,
-            crate::obs::SPAN_EMBEDDING,
-            crate::obs::STATUS_DONE,
-            None,
-        )
-        .await;
-        match indexed {
-            PersistIndexResult::Aborted => {}
-            PersistIndexResult::Written { text_count } => {
-                after_index_fanout(pool, document_id, version_id, attempt, text_count, &[], "")
-                    .await?;
-            }
-        }
-        return Ok(());
     }
     let mut convert_image_source = String::new();
     // D3: structured source units from docparser (empty when markdown is reused/manual).
@@ -910,6 +845,109 @@ pub async fn persist_indexed_chunks(
         &title,
     )
     .await
+}
+
+struct SuppliedPassages<'a> {
+    document_id: Uuid,
+    attempt: i32,
+    passages: &'a [String],
+    version_id: Uuid,
+    file_hash: &'a str,
+    room: usize,
+    opts: &'a VersionIndexOpts,
+    title: &'a str,
+}
+
+/// Caller-supplied passages skip docreader. Chunk, embed, and fan out with no images.
+async fn index_supplied_passages(pool: &PgPool, job: SuppliedPassages<'_>) -> Result<(), String> {
+    let SuppliedPassages {
+        document_id,
+        attempt,
+        passages,
+        version_id,
+        file_hash,
+        room,
+        opts,
+        title,
+    } = job;
+    let _ = crate::start_span(
+        pool,
+        document_id,
+        attempt,
+        crate::obs::SPAN_DOCREADER,
+        Some(crate::obs::ROOT_NAME),
+        Some(serde_json::json!({"engine": "passages"})),
+    )
+    .await;
+    let _ = crate::finish_span(
+        pool,
+        document_id,
+        attempt,
+        crate::obs::SPAN_DOCREADER,
+        crate::obs::STATUS_DONE,
+        Some(serde_json::json!({"engine": "passages"})),
+    )
+    .await;
+    let _ = crate::start_span(
+        pool,
+        document_id,
+        attempt,
+        crate::obs::SPAN_CHUNKING,
+        Some(crate::obs::ROOT_NAME),
+        None,
+    )
+    .await;
+    let chunks = crate::chunker::split_passages(passages, version_id, document_id, room);
+    platform::write_blob_async(
+        &format!("{file_hash}.{document_id}.{attempt}.md"),
+        passages.join("\n\n").as_bytes(),
+    )
+    .await
+    .map_err(|e| format!("persist passage rendering: {e}"))?;
+    let indexed = stage_and_embed(
+        pool,
+        document_id,
+        attempt,
+        &chunks,
+        opts.vector,
+        opts.keyword,
+        title,
+    )
+    .await?;
+    let _ = crate::finish_span(
+        pool,
+        document_id,
+        attempt,
+        crate::obs::SPAN_CHUNKING,
+        crate::obs::STATUS_DONE,
+        Some(serde_json::json!({"passages": passages.len()})),
+    )
+    .await;
+    let _ = crate::start_span(
+        pool,
+        document_id,
+        attempt,
+        crate::obs::SPAN_EMBEDDING,
+        Some(crate::obs::ROOT_NAME),
+        None,
+    )
+    .await;
+    let _ = crate::finish_span(
+        pool,
+        document_id,
+        attempt,
+        crate::obs::SPAN_EMBEDDING,
+        crate::obs::STATUS_DONE,
+        None,
+    )
+    .await;
+    match indexed {
+        PersistIndexResult::Aborted => {}
+        PersistIndexResult::Written { text_count } => {
+            after_index_fanout(pool, document_id, version_id, attempt, text_count, &[], "").await?;
+        }
+    }
+    Ok(())
 }
 
 async fn stage_and_embed(
