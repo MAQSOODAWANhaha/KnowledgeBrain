@@ -87,63 +87,67 @@ fn existing_slugs(content: &str) -> Vec<String> {
     out
 }
 
+/// Spans a mention must not overlap: fenced and inline code, existing wiki
+/// links, and markdown links (images included). An unclosed fence covers the
+/// rest of the page.
 fn compute_forbidden_spans(content: &str) -> Vec<Span> {
     let mut spans = Vec::new();
-    let bytes = content.as_bytes();
     let mut i = 0;
-    while i < bytes.len() {
+    while i < content.len() {
         if !content.is_char_boundary(i) {
             i = next_char(content, i);
             continue;
         }
-        if content[i..].starts_with("```") {
-            let rest = &content[i + 3..];
-            if let Some(rel) = rest.find("```") {
-                let end = i + 3 + rel + 3;
-                spans.push(Span { start: i, end });
-                i = end;
-                continue;
-            }
-            spans.push(Span {
-                start: i,
-                end: content.len(),
-            });
+        let Some(end) = forbidden_region_end(content, i) else {
+            i = next_char(content, i);
+            continue;
+        };
+        spans.push(Span { start: i, end });
+        if end == content.len() {
             break;
         }
-        if bytes[i] == b'`'
-            && let Some(rel) = content[i + 1..].find('`')
-        {
-            let end = i + 1 + rel + 1;
-            spans.push(Span { start: i, end });
-            i = end;
-            continue;
-        }
-        if content[i..].starts_with("[[")
-            && let Some(rel) = content[i + 2..].find("]]")
-        {
-            let end = i + 2 + rel + 2;
-            spans.push(Span { start: i, end });
-            i = end;
-            continue;
-        }
-        if bytes[i] == b'!'
-            && content[i..].starts_with("![")
-            && let Some(end) = markdown_link_end(content, i + 1)
-        {
-            spans.push(Span { start: i, end });
-            i = end;
-            continue;
-        }
-        if bytes[i] == b'['
-            && let Some(end) = markdown_link_end(content, i)
-        {
-            spans.push(Span { start: i, end });
-            i = end;
-            continue;
-        }
-        i = next_char(content, i);
+        i = end;
     }
     spans
+}
+
+fn forbidden_region_end(content: &str, start: usize) -> Option<usize> {
+    if content[start..].starts_with("```") {
+        return Some(fenced_code_end(content, start));
+    }
+    let bytes = content.as_bytes();
+    if bytes[start] == b'`' {
+        return inline_code_end(content, start);
+    }
+    if content[start..].starts_with("[[")
+        && let Some(end) = wiki_link_end(content, start)
+    {
+        return Some(end);
+    }
+    if bytes[start] == b'!' && content[start..].starts_with("![") {
+        return markdown_link_end(content, start + 1);
+    }
+    if bytes[start] == b'[' {
+        return markdown_link_end(content, start);
+    }
+    None
+}
+
+fn fenced_code_end(content: &str, start: usize) -> usize {
+    match content[start + 3..].find("```") {
+        Some(rel) => start + 3 + rel + 3,
+        None => content.len(),
+    }
+}
+
+fn inline_code_end(content: &str, start: usize) -> Option<usize> {
+    let rel = content[start + 1..].find('`')?;
+    Some(start + 1 + rel + 1)
+}
+
+fn wiki_link_end(content: &str, start: usize) -> Option<usize> {
+    let rel = content[start + 2..].find("]]")?;
+    Some(start + 2 + rel + 2)
 }
 
 fn markdown_link_end(content: &str, start: usize) -> Option<usize> {
