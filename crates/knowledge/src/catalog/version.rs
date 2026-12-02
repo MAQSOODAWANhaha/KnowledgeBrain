@@ -123,27 +123,37 @@ pub async fn freeze_version_embedding_model(
     pool: &PgPool,
     version_id: Uuid,
 ) -> Result<String, String> {
+    let stored = stored_embedding_model_id(pool, version_id).await?;
     if !crate::index::embedding_http_configured() {
-        let stored: String = sqlx::query_scalar(
-            "SELECT COALESCE(embedding_model_id, '') FROM knowledge_product_versions WHERE id = $1",
-        )
-        .bind(version_id)
-        .fetch_one(pool)
-        .await
-        .map_err(|e| e.to_string())?;
         return Ok(stored);
     }
-    let stored: String = sqlx::query_scalar(
+    let has_embeddings = version_has_chunk_embeddings(pool, version_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    let bound = bound_provider_model_identifier(pool, version_id).await?;
+    match crate::index::embedding_identity_plan(&stored, has_embeddings, bound.as_deref())? {
+        crate::index::EmbeddingIdentity::Use(id) => Ok(id),
+        crate::index::EmbeddingIdentity::Bind(id) => {
+            bind_unfrozen_embedding_model(pool, version_id, &id).await
+        }
+    }
+}
+
+async fn stored_embedding_model_id(pool: &PgPool, version_id: Uuid) -> Result<String, String> {
+    sqlx::query_scalar(
         "SELECT COALESCE(embedding_model_id, '') FROM knowledge_product_versions WHERE id = $1",
     )
     .bind(version_id)
     .fetch_one(pool)
     .await
-    .map_err(|e| e.to_string())?;
-    let has_embeddings = version_has_chunk_embeddings(pool, version_id)
-        .await
-        .map_err(|e| e.to_string())?;
-    let v3: Option<String> = sqlx::query_scalar(
+    .map_err(|e| e.to_string())
+}
+
+async fn bound_provider_model_identifier(
+    pool: &PgPool,
+    version_id: Uuid,
+) -> Result<Option<String>, String> {
+    sqlx::query_scalar(
         "SELECT revision.provider_model_identifier
          FROM knowledge_product_version_embedding_bindings binding
          JOIN knowledge_embedding_revisions revision
@@ -153,42 +163,39 @@ pub async fn freeze_version_embedding_model(
     .bind(version_id)
     .fetch_optional(pool)
     .await
-    .map_err(|e| e.to_string())?;
-    match crate::index::embedding_identity_plan(&stored, has_embeddings, v3.as_deref())? {
-        crate::index::EmbeddingIdentity::Use(id) => Ok(id),
-        crate::index::EmbeddingIdentity::Bind(id) => {
-            let n = sqlx::query(
-                "UPDATE knowledge_product_versions
-                 SET embedding_model_id = $2, updated_at = now()
-                 WHERE id = $1
-                   AND (COALESCE(embedding_model_id, '') = ''
-                        OR embedding_model_id = 'stub-emb')",
-            )
-            .bind(version_id)
-            .bind(&id)
-            .execute(pool)
-            .await
-            .map_err(|e| e.to_string())?
-            .rows_affected();
-            if n == 0 {
-                let again: String = sqlx::query_scalar(
-                    "SELECT COALESCE(embedding_model_id, '') FROM knowledge_product_versions WHERE id = $1",
-                )
-                .bind(version_id)
-                .fetch_one(pool)
-                .await
-                .map_err(|e| e.to_string())?;
-                if again == id {
-                    Ok(id)
-                } else {
-                    Err(format!(
-                        "embedding model conflict: version frozen as {again}, environment is {id}"
-                    ))
-                }
-            } else {
-                Ok(id)
-            }
-        }
+    .map_err(|e| e.to_string())
+}
+
+/// Writes only while the row is still empty or `stub-emb`. A concurrent freeze
+/// that already stored this same id is success; any other id is a conflict.
+async fn bind_unfrozen_embedding_model(
+    pool: &PgPool,
+    version_id: Uuid,
+    id: &str,
+) -> Result<String, String> {
+    let wrote = sqlx::query(
+        "UPDATE knowledge_product_versions
+         SET embedding_model_id = $2, updated_at = now()
+         WHERE id = $1
+           AND (COALESCE(embedding_model_id, '') = ''
+                OR embedding_model_id = 'stub-emb')",
+    )
+    .bind(version_id)
+    .bind(id)
+    .execute(pool)
+    .await
+    .map_err(|e| e.to_string())?
+    .rows_affected();
+    if wrote != 0 {
+        return Ok(id.to_string());
+    }
+    let again = stored_embedding_model_id(pool, version_id).await?;
+    if again == id {
+        Ok(id.to_string())
+    } else {
+        Err(format!(
+            "embedding model conflict: version frozen as {again}, environment is {id}"
+        ))
     }
 }
 
