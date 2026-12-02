@@ -514,17 +514,23 @@ async fn run_wiki_finalize_locked(
     schedule_semantic_index_v2_if_ready(pool, version_id).await
 }
 
-#[allow(clippy::too_many_arguments)] // Version reducer plus generation receipt are one commit.
-async fn persist_wiki_job(
-    pool: &PgPool,
+struct WikiPublicationDelta {
+    changed_pages: Vec<crate::WikiPage>,
+    removed_page_ids: Vec<Uuid>,
+    changed_folders: Vec<crate::WikiFolder>,
+    removed_folder_ids: Vec<Uuid>,
+    changed_slugs: std::collections::HashSet<String>,
+}
+
+/// Pages and folders for one version whose JSON form differs from the snapshot
+/// taken before the reducer ran. A failed serialization compares as unchanged.
+/// Removed page slugs are included so their hosted chunks are deleted with the page.
+fn wiki_publication_delta(
     job: &crate::WikiJob,
     version_id: Uuid,
-    document_id: Uuid,
-    attempt: i32,
-    receipt: &str,
     before_pages: &std::collections::HashMap<(Uuid, String), crate::WikiPage>,
     before_folders: &std::collections::HashMap<Uuid, crate::WikiFolder>,
-) -> Result<(), String> {
+) -> WikiPublicationDelta {
     let changed_pages = job
         .wiki
         .iter()
@@ -572,6 +578,33 @@ async fn persist_wiki_job(
             .filter(|page| removed_page_ids.contains(&page.id))
             .map(|page| page.slug.clone()),
     );
+    WikiPublicationDelta {
+        changed_pages,
+        removed_page_ids,
+        changed_folders,
+        removed_folder_ids,
+        changed_slugs,
+    }
+}
+
+#[allow(clippy::too_many_arguments)] // Version reducer plus generation receipt are one commit.
+async fn persist_wiki_job(
+    pool: &PgPool,
+    job: &crate::WikiJob,
+    version_id: Uuid,
+    document_id: Uuid,
+    attempt: i32,
+    receipt: &str,
+    before_pages: &std::collections::HashMap<(Uuid, String), crate::WikiPage>,
+    before_folders: &std::collections::HashMap<Uuid, crate::WikiFolder>,
+) -> Result<(), String> {
+    let WikiPublicationDelta {
+        changed_pages,
+        removed_page_ids,
+        changed_folders,
+        removed_folder_ids,
+        changed_slugs,
+    } = wiki_publication_delta(job, version_id, before_pages, before_folders);
     let mut wiki_chunks = job
         .chunks
         .values()
