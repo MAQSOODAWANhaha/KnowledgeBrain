@@ -221,6 +221,175 @@ pub struct ChunkCommit<'a> {
     pub complete: bool,
 }
 
+struct ChunkCommitRows {
+    chunks: Vec<crate::Chunk>,
+    embeddings: Vec<crate::ChunkEmbedding>,
+    images: Vec<crate::catalog::chunks::PreparedImage>,
+}
+
+fn chunk_in_commit(chunk: &crate::Chunk, document_id: Uuid, commit: ChunkCommit<'_>) -> bool {
+    chunk.document_id == document_id
+        && commit.types.contains(&chunk.chunk_type.as_str())
+        && commit
+            .image_key
+            .is_none_or(|key| chunk.context_header == key)
+        && (commit.parent_ids.is_empty()
+            || chunk
+                .parent_chunk_id
+                .is_some_and(|parent| commit.parent_ids.contains(&parent)))
+}
+
+/// Rows for this commit. Image bytes are read before a transaction is opened.
+async fn chunk_commit_rows(
+    job: &crate::DocJob,
+    commit: ChunkCommit<'_>,
+) -> Result<ChunkCommitRows, String> {
+    let document_id = job.document.id;
+    let chunks: Vec<_> = job
+        .chunks
+        .values()
+        .filter(|chunk| chunk_in_commit(chunk, document_id, commit))
+        .cloned()
+        .collect();
+    let ids: std::collections::HashSet<_> = chunks.iter().map(|chunk| chunk.id).collect();
+    let embeddings: Vec<_> = job
+        .embeddings
+        .values()
+        .filter(|embedding| ids.contains(&embedding.chunk_id))
+        .cloned()
+        .collect();
+    let images = crate::catalog::chunks::prepare_image_artifacts(
+        &chunks,
+        crate::catalog::chunks::ArtifactMode::Strict,
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    Ok(ChunkCommitRows {
+        chunks,
+        embeddings,
+        images,
+    })
+}
+
+/// `false` writes nothing: the generation is stale, or this receipt exists.
+async fn generation_accepts_chunks(
+    tx: &mut Transaction<'_, Postgres>,
+    document_id: Uuid,
+    commit: ChunkCommit<'_>,
+) -> Result<bool, String> {
+    if !lock_current(tx, document_id, commit.attempt)
+        .await
+        .map_err(|error| error.to_string())?
+    {
+        return Ok(false);
+    }
+    let receipt_exists = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM knowledge_job_receipts WHERE document_id=$1 AND attempt=$2 AND job_key=$3)",
+    )
+    .bind(document_id)
+    .bind(commit.attempt)
+    .bind(commit.key)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|error| error.to_string())?;
+    Ok(!receipt_exists)
+}
+
+async fn replace_generated_chunks(
+    tx: &mut Transaction<'_, Postgres>,
+    document_id: Uuid,
+    commit: ChunkCommit<'_>,
+    rows: &ChunkCommitRows,
+) -> Result<(), String> {
+    sqlx::query(
+        "DELETE FROM knowledge_chunks WHERE document_id=$1 AND generation=$2 AND chunk_type=ANY($3) AND ($4::text IS NULL OR context_header=$4) AND (cardinality($5::uuid[])=0 OR parent_chunk_id=ANY($5))",
+    )
+    .bind(document_id)
+    .bind(commit.attempt)
+    .bind(commit.types)
+    .bind(commit.image_key)
+    .bind(commit.parent_ids)
+    .execute(&mut **tx)
+    .await
+    .map_err(|error| error.to_string())?;
+    crate::catalog::chunks::append_document_chunks_tx(
+        tx,
+        &rows.chunks,
+        &rows.embeddings,
+        &rows.images,
+    )
+    .await
+    .map_err(|error| error.to_string())
+}
+
+async fn write_summary_fields(
+    tx: &mut Transaction<'_, Postgres>,
+    job: &crate::DocJob,
+    commit: ChunkCommit<'_>,
+) -> Result<(), String> {
+    if commit.key != "summary" {
+        return Ok(());
+    }
+    let status = match job.document.summary_status {
+        crate::SummaryStatus::Completed => "completed",
+        crate::SummaryStatus::Failed => "failed",
+        _ => return Err("summary did not reach a terminal state".into()),
+    };
+    sqlx::query(
+        "UPDATE knowledge_documents SET description=$3,summary_status=$4 WHERE id=$1 AND attempt=$2",
+    )
+    .bind(job.document.id)
+    .bind(commit.attempt)
+    .bind(&job.document.description)
+    .bind(status)
+    .execute(&mut **tx)
+    .await
+    .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+async fn write_parent_questions(
+    tx: &mut Transaction<'_, Postgres>,
+    job: &crate::DocJob,
+    commit: ChunkCommit<'_>,
+) -> Result<(), String> {
+    for parent in commit.parent_ids {
+        let Some(chunk) = job.chunks.get(parent) else {
+            continue;
+        };
+        sqlx::query(
+            "UPDATE knowledge_chunks SET generated_questions=$3 WHERE id=$1 AND generation=$2",
+        )
+        .bind(parent)
+        .bind(commit.attempt)
+        .bind(serde_json::json!(chunk.generated_questions))
+        .execute(&mut **tx)
+        .await
+        .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+/// A failed summary stays finalizing through the receipt, then closes the document.
+async fn mark_failed_summary(
+    tx: &mut Transaction<'_, Postgres>,
+    job: &crate::DocJob,
+    commit: ChunkCommit<'_>,
+) -> Result<(), String> {
+    if commit.key != "summary" || job.document.summary_status != crate::SummaryStatus::Failed {
+        return Ok(());
+    }
+    sqlx::query(
+        "UPDATE knowledge_documents SET parse_status='failed',error_message='summary generation failed; retry required' WHERE id=$1 AND attempt=$2",
+    )
+    .bind(job.document.id)
+    .bind(commit.attempt)
+    .execute(&mut **tx)
+    .await
+    .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
 /// A single commit boundary for generated chunks, metadata and the receipt.
 /// Work is computed in memory first; a stale generation performs zero writes.
 pub async fn commit_chunks(
@@ -228,99 +397,28 @@ pub async fn commit_chunks(
     job: &crate::DocJob,
     commit: ChunkCommit<'_>,
 ) -> Result<bool, String> {
-    let ChunkCommit {
-        attempt,
-        key,
-        types,
-        image_key,
-        parent_ids,
-        complete,
-    } = commit;
-    let did = job.document.id;
-    let chunks: Vec<_> = job
-        .chunks
-        .values()
-        .filter(|c| {
-            c.document_id == did
-                && types.contains(&c.chunk_type.as_str())
-                && image_key.is_none_or(|k| c.context_header == k)
-                && (parent_ids.is_empty()
-                    || c.parent_chunk_id.is_some_and(|p| parent_ids.contains(&p)))
-        })
-        .cloned()
-        .collect();
-    let ids: std::collections::HashSet<_> = chunks.iter().map(|c| c.id).collect();
-    let embeddings: Vec<_> = job
-        .embeddings
-        .values()
-        .filter(|e| ids.contains(&e.chunk_id))
-        .cloned()
-        .collect();
-    let prepared = crate::catalog::chunks::prepare_image_artifacts(
-        &chunks,
-        crate::catalog::chunks::ArtifactMode::Strict,
-    )
-    .await
-    .map_err(|e| e.to_string())?;
-    let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
-    let before = capture_document_state(&mut tx, did)
+    let rows = chunk_commit_rows(job, commit).await?;
+    let document_id = job.document.id;
+    let mut tx = pool.begin().await.map_err(|error| error.to_string())?;
+    let before = capture_document_state(&mut tx, document_id)
         .await
-        .map_err(|e| e.to_string())?;
-    if !lock_current(&mut tx, did, attempt)
-        .await
-        .map_err(|e| e.to_string())?
-    {
+        .map_err(|error| error.to_string())?;
+    if !generation_accepts_chunks(&mut tx, document_id, commit).await? {
         return Ok(false);
     }
-    if sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM knowledge_job_receipts WHERE document_id=$1 AND attempt=$2 AND job_key=$3)").bind(did).bind(attempt).bind(key).fetch_one(&mut *tx).await.map_err(|e|e.to_string())? { return Ok(false); }
-    sqlx::query("DELETE FROM knowledge_chunks WHERE document_id=$1 AND generation=$2 AND chunk_type=ANY($3) AND ($4::text IS NULL OR context_header=$4) AND (cardinality($5::uuid[])=0 OR parent_chunk_id=ANY($5))")
-        .bind(did).bind(attempt).bind(types).bind(image_key).bind(parent_ids).execute(&mut *tx).await.map_err(|e|e.to_string())?;
-    crate::catalog::chunks::append_document_chunks_tx(&mut tx, &chunks, &embeddings, &prepared)
-        .await
-        .map_err(|e| e.to_string())?;
-    if key == "summary" {
-        let status = match job.document.summary_status {
-            crate::SummaryStatus::Completed => "completed",
-            crate::SummaryStatus::Failed => "failed",
-            _ => return Err("summary did not reach a terminal state".into()),
-        };
-        sqlx::query(
-            "UPDATE knowledge_documents SET description=$3,summary_status=$4 WHERE id=$1 AND attempt=$2",
-        )
-        .bind(did)
-        .bind(attempt)
-        .bind(&job.document.description)
-        .bind(status)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| e.to_string())?;
-    }
-    for parent in parent_ids {
-        if let Some(ch) = job.chunks.get(parent) {
-            sqlx::query(
-                "UPDATE knowledge_chunks SET generated_questions=$3 WHERE id=$1 AND generation=$2",
-            )
-            .bind(parent)
-            .bind(attempt)
-            .bind(serde_json::json!(ch.generated_questions))
-            .execute(&mut *tx)
+    replace_generated_chunks(&mut tx, document_id, commit, &rows).await?;
+    write_summary_fields(&mut tx, job, commit).await?;
+    write_parent_questions(&mut tx, job, commit).await?;
+    if commit.complete {
+        complete_tx(&mut tx, document_id, commit.attempt, commit.key)
             .await
-            .map_err(|e| e.to_string())?;
-        }
+            .map_err(|error| error.to_string())?;
     }
-    if complete {
-        complete_tx(&mut tx, did, attempt, key)
-            .await
-            .map_err(|e| e.to_string())?;
-    }
-    if key == "summary" && job.document.summary_status == crate::SummaryStatus::Failed {
-        sqlx::query("UPDATE knowledge_documents SET parse_status='failed',error_message='summary generation failed; retry required' WHERE id=$1 AND attempt=$2")
-            .bind(did).bind(attempt).execute(&mut *tx).await.map_err(|e|e.to_string())?;
-    }
-    record_document_change(&mut tx, did, before)
+    mark_failed_summary(&mut tx, job, commit).await?;
+    record_document_change(&mut tx, document_id, before)
         .await
-        .map_err(|e| e.to_string())?;
-    tx.commit().await.map_err(|e| e.to_string())?;
+        .map_err(|error| error.to_string())?;
+    tx.commit().await.map_err(|error| error.to_string())?;
     Ok(true)
 }
 
