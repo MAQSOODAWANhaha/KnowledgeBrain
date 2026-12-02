@@ -710,26 +710,38 @@ async fn schedule_semantic_index_for_document_v2(
     Ok(())
 }
 
-pub async fn run_summary(
+/// Load a still-pending derived stage. `None` means the caller should return:
+/// the outbox item is no longer pending, the document row is gone, or parsing
+/// already completed. A completed document only schedules the semantic index.
+async fn load_pending_stage_job(
     pool: &PgPool,
     document_id: Uuid,
     attempt: i32,
-    fallback: bool,
-) -> Result<(), String> {
-    if !workflow::pending(pool, document_id, attempt, "summary").await? {
-        return Ok(());
+    stage_key: &str,
+) -> Result<Option<crate::DocJob>, String> {
+    if !workflow::pending(pool, document_id, attempt, stage_key).await? {
+        return Ok(None);
     }
     if crate::document_parse_status(pool, document_id)
         .await
         .map_err(|error| error.to_string())?
         == Some(crate::ParseStatus::Completed)
     {
-        return schedule_semantic_index_for_document_v2(pool, document_id).await;
+        schedule_semantic_index_for_document_v2(pool, document_id).await?;
+        return Ok(None);
     }
-    let Some(mut job) = crate::DocJob::from_pool(pool, document_id)
+    crate::DocJob::from_pool(pool, document_id)
         .await
-        .map_err(|e| e.to_string())?
-    else {
+        .map_err(|e| e.to_string())
+}
+
+pub async fn run_summary(
+    pool: &PgPool,
+    document_id: Uuid,
+    attempt: i32,
+    fallback: bool,
+) -> Result<(), String> {
+    let Some(mut job) = load_pending_stage_job(pool, document_id, attempt, "summary").await? else {
         return Ok(());
     };
     job.version.embedding_model_id =
@@ -760,26 +772,13 @@ pub async fn run_questions(
     next_ids: &[Option<Uuid>],
     attempt: i32,
 ) -> Result<(), String> {
-    if !workflow::pending(
+    let Some(mut job) = load_pending_stage_job(
         pool,
         document_id,
         attempt,
         &question_job_key(pool, document_id, attempt, chunk_ids).await?,
     )
     .await?
-    {
-        return Ok(());
-    }
-    if crate::document_parse_status(pool, document_id)
-        .await
-        .map_err(|error| error.to_string())?
-        == Some(crate::ParseStatus::Completed)
-    {
-        return schedule_semantic_index_for_document_v2(pool, document_id).await;
-    }
-    let Some(mut job) = crate::DocJob::from_pool(pool, document_id)
-        .await
-        .map_err(|e| e.to_string())?
     else {
         return Ok(());
     };
@@ -812,19 +811,8 @@ pub async fn run_extract(
     document_id: Uuid,
     attempt: i32,
 ) -> Result<(), String> {
-    if !workflow::pending(pool, document_id, attempt, &format!("extract:{chunk_id}")).await? {
-        return Ok(());
-    }
-    if crate::document_parse_status(pool, document_id)
-        .await
-        .map_err(|error| error.to_string())?
-        == Some(crate::ParseStatus::Completed)
-    {
-        return schedule_semantic_index_for_document_v2(pool, document_id).await;
-    }
-    let Some(mut job) = crate::DocJob::from_pool(pool, document_id)
-        .await
-        .map_err(|e| e.to_string())?
+    let stage_key = format!("extract:{chunk_id}");
+    let Some(mut job) = load_pending_stage_job(pool, document_id, attempt, &stage_key).await?
     else {
         return Ok(());
     };
@@ -832,7 +820,7 @@ pub async fn run_extract(
     if matches!(outcome, crate::graph::ExtractOutcome::Superseded) {
         return Ok(());
     }
-    workflow::commit_graph(pool, &job, attempt, &format!("extract:{chunk_id}")).await?;
+    workflow::commit_graph(pool, &job, attempt, &stage_key).await?;
     schedule_semantic_index_for_document_v2(pool, document_id).await
 }
 
