@@ -276,41 +276,82 @@ pub fn annotate_source_locators(
     let mut char_bytes: Vec<_> = markdown.char_indices().map(|(i, _)| i).collect();
     char_bytes.push(markdown.len());
     for (chunk_index, chunk) in chunks.iter_mut().enumerate() {
-        let start = char_bytes
-            .get(chunk.start_at.max(0) as usize)
-            .copied()
-            .unwrap_or(markdown.len());
-        let end = char_bytes
-            .get(chunk.end_at.max(0) as usize)
-            .copied()
-            .unwrap_or(markdown.len());
+        let start = char_offset_byte(&char_bytes, markdown.len(), chunk.start_at);
+        let end = char_offset_byte(&char_bytes, markdown.len(), chunk.end_at);
         let mut hits = Vec::new();
         for unit in units {
-            let identity = contract
-                .and_then(|c| c.units.get(unit.ordinal as usize))
-                .filter(|id| id.unit_id == unit.key);
-            let mapped = identity.is_some_and(|u| !u.rendered_spans.is_empty());
-            let intersects = identity.is_some_and(|u| {
-                u.rendered_spans
-                    .iter()
-                    .any(|span| span.start_byte < end && start < span.end_byte)
-            });
-            if intersects || (!mapped && chunk_index == 0) {
-                let locations = match (contract, identity) {
-                    (Some(contract), Some(identity)) => {
-                        physical_evidence_locations(markdown, start..end, unit, identity, contract)
-                    }
-                    _ => Vec::new(),
-                };
-                hits.push(serde_json::json!({"key":unit.key,"unit_id":unit.key,"ordinal":unit.ordinal,"kind":unit.kind,
-                    "locator":unit.locator,"grid":unit.grid,"identity":identity,"evidence_locations":locations,
-                    "resolution":if intersects {"resolved"} else {"unresolved"}}));
+            let identity = matching_unit_identity(contract, unit);
+            let mapped = identity.is_some_and(|identity| !identity.rendered_spans.is_empty());
+            let intersects =
+                identity.is_some_and(|identity| spans_overlap_window(identity, start, end));
+            if !chunk_keeps_source_unit(chunk_index, mapped, intersects) {
+                continue;
             }
+            let locations = match (contract, identity) {
+                (Some(contract), Some(identity)) => {
+                    physical_evidence_locations(markdown, start..end, unit, identity, contract)
+                }
+                _ => Vec::new(),
+            };
+            hits.push(source_unit_record(unit, identity, locations, intersects));
         }
         if !hits.is_empty() {
             chunk.source_locator = Some(serde_json::Value::Array(hits));
         }
     }
+}
+
+/// `start_at` / `end_at` count chars. The table is one byte index per char, plus the end.
+fn char_offset_byte(char_bytes: &[usize], markdown_len: usize, char_offset: i32) -> usize {
+    char_bytes
+        .get(char_offset.max(0) as usize)
+        .copied()
+        .unwrap_or(markdown_len)
+}
+
+fn matching_unit_identity<'a>(
+    contract: Option<&'a docparser::SourceContract>,
+    unit: &docparser::StructuredSourceUnit,
+) -> Option<&'a docparser::SourceUnitIdentity> {
+    contract
+        .and_then(|contract| contract.units.get(unit.ordinal as usize))
+        .filter(|identity| identity.unit_id == unit.key)
+}
+
+fn spans_overlap_window(
+    identity: &docparser::SourceUnitIdentity,
+    start: usize,
+    end: usize,
+) -> bool {
+    identity
+        .rendered_spans
+        .iter()
+        .any(|span| span.start_byte < end && start < span.end_byte)
+}
+
+/// A rendered-span overlap is resolved evidence. An unmapped unit stays only on
+/// the first chunk, as unresolved metadata rather than a guessed offset.
+fn chunk_keeps_source_unit(chunk_index: usize, mapped: bool, intersects: bool) -> bool {
+    intersects || (!mapped && chunk_index == 0)
+}
+
+fn source_unit_record(
+    unit: &docparser::StructuredSourceUnit,
+    identity: Option<&docparser::SourceUnitIdentity>,
+    locations: Vec<serde_json::Value>,
+    intersects: bool,
+) -> serde_json::Value {
+    serde_json::json!({
+        "key": unit.key,
+        "unit_id": unit.key,
+        "ordinal": unit.ordinal,
+        "kind": unit.kind,
+        "locator": unit.locator,
+        "grid": unit.grid,
+        "identity": identity,
+        "evidence_locations": locations,
+        "resolution": if intersects { "resolved" } else { "unresolved" }
+    })
 }
 
 /// Facts shared by every rendered span of one source unit.
