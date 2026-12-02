@@ -1295,49 +1295,67 @@ fn fold_signal(
     graph_refs: &HashMap<Uuid, Vec<Uuid>>,
     wiki_refs: &HashMap<Uuid, Vec<Uuid>>,
 ) -> Result<Option<Uuid>, KnowledgeRetrievalError> {
-    let candidates = match signal.chunk_type.as_str() {
-        "text" | "parent_text" | "image_ocr" => vec![signal.id],
-        "question" | "summary" => signal.parent_chunk_id.into_iter().collect(),
-        "image_caption" => {
-            if signal.context_header.is_empty() {
-                Vec::new()
-            } else {
-                sources
-                    .values()
-                    .filter(|source| {
-                        source.chunk_type == "image_ocr"
-                            && source.version_id == signal.version_id
-                            && source.document_id == signal.document_id
-                            && source.context_header == signal.context_header
-                            && source.parent_chunk_id == signal.parent_chunk_id
-                    })
-                    .map(|source| source.id)
-                    .collect()
-            }
-        }
-        "graph_node" => graph_refs.get(&signal.id).cloned().unwrap_or_default(),
-        "wiki_page" => wiki_refs.get(&signal.id).cloned().unwrap_or_default(),
-        _ => Vec::new(),
-    };
+    let candidates = signal_source_candidates(signal, sources, graph_refs, wiki_refs);
     if candidates.len() != 1 {
         return Ok(None);
     }
-    let id = candidates[0];
-    let Some(source) = sources.get(&id) else {
+    let source_id = candidates[0];
+    let Some(source) = sources.get(&source_id) else {
         return Ok(None);
     };
-    if source.version_id != signal.version_id
-        || source.document_id != signal.document_id
-        || source.product_id != signal.product_id
-    {
+    if !source_owns_signal(signal, source) {
         return Ok(None);
     }
+    // A question or summary may name its parent, but the derived row itself
+    // still has to be one of the loaded signals.
     if matches!(signal.chunk_type.as_str(), "question" | "summary")
         && !signals.contains_key(&signal.id)
     {
         return Err(integrity("derived signal missing"));
     }
-    Ok(Some(id))
+    Ok(Some(source_id))
+}
+
+/// Source ids this signal may fold onto. Anything other than exactly one is dropped.
+fn signal_source_candidates(
+    signal: &Signal,
+    sources: &HashMap<Uuid, Source>,
+    graph_refs: &HashMap<Uuid, Vec<Uuid>>,
+    wiki_refs: &HashMap<Uuid, Vec<Uuid>>,
+) -> Vec<Uuid> {
+    match signal.chunk_type.as_str() {
+        "text" | "parent_text" | "image_ocr" => vec![signal.id],
+        "question" | "summary" => signal.parent_chunk_id.into_iter().collect(),
+        "image_caption" => caption_ocr_sources(signal, sources),
+        "graph_node" => graph_refs.get(&signal.id).cloned().unwrap_or_default(),
+        "wiki_page" => wiki_refs.get(&signal.id).cloned().unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+/// Captions fold onto OCR chunks that share the image header and parent.
+/// An empty header matches nothing.
+fn caption_ocr_sources(signal: &Signal, sources: &HashMap<Uuid, Source>) -> Vec<Uuid> {
+    if signal.context_header.is_empty() {
+        return Vec::new();
+    }
+    sources
+        .values()
+        .filter(|source| {
+            source.chunk_type == "image_ocr"
+                && source.version_id == signal.version_id
+                && source.document_id == signal.document_id
+                && source.context_header == signal.context_header
+                && source.parent_chunk_id == signal.parent_chunk_id
+        })
+        .map(|source| source.id)
+        .collect()
+}
+
+fn source_owns_signal(signal: &Signal, source: &Source) -> bool {
+    source.version_id == signal.version_id
+        && source.document_id == signal.document_id
+        && source.product_id == signal.product_id
 }
 
 fn rrf_score(
