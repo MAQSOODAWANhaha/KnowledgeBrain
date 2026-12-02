@@ -577,23 +577,17 @@ fn map_document(
     version_id: Uuid,
     document_id: Uuid,
 ) -> Result<Vec<SlugUpdate>, String> {
-    let Some(doc) = store.documents.get(&document_id).cloned() else {
+    let Some((document, version)) = enabled_mapping_document(store, version_id, document_id) else {
         return Ok(Vec::new());
     };
-    let Some(version) = store.versions.get(&version_id).cloned() else {
-        return Ok(Vec::new());
-    };
-    if !version.wiki_enabled {
-        return Ok(Vec::new());
-    }
     let chunks = collect_text_chunks(store, document_id);
     let body = assemble_body(&chunks);
     if body.is_empty() || !has_sufficient_text(&body) {
         return Ok(Vec::new());
     }
-    let title = doc.title.clone();
+    let title = document.title;
     let language = document_language(&body).to_string();
-    let mut candidates = extract_candidates(
+    let candidates = dedup_candidates(extract_candidates(
         store,
         version_id,
         document_id,
@@ -601,17 +595,60 @@ fn map_document(
         &body,
         &chunks,
         &language,
-    );
-    candidates = dedup_candidates(candidates);
+    ));
+    let summary =
+        synthesize_mapped_summary(&body, &candidates, &language, version.wiki_chat_model())?;
+    let subject = SlugSubject {
+        document_id,
+        doc_title: &title,
+        language: &language,
+        doc_summary: &summary.doc_summary,
+    };
+    let (mut updates, new_slugs) =
+        mapped_slug_updates(subject, document_id, &title, &summary, candidates);
+    updates.extend(prior_slug_retractions(
+        store,
+        version_id,
+        document_id,
+        subject,
+        &new_slugs,
+        &body,
+    ));
+    Ok(updates)
+}
+
+/// Document and version for one map pass. Missing rows and a disabled wiki both skip.
+fn enabled_mapping_document(
+    store: &WikiJob,
+    version_id: Uuid,
+    document_id: Uuid,
+) -> Option<(crate::Document, crate::ProductVersion)> {
+    let document = store.documents.get(&document_id).cloned()?;
+    let version = store.versions.get(&version_id).cloned()?;
+    version.wiki_enabled.then_some((document, version))
+}
+
+struct MappedSummary {
+    lede: String,
+    body: String,
+    doc_summary: String,
+}
+
+fn synthesize_mapped_summary(
+    body: &str,
+    candidates: &[Candidate],
+    language: &str,
+    model: &str,
+) -> Result<MappedSummary, String> {
     let listing: String = candidates
         .iter()
         .filter(|c| c.page_type != PAGE_SUMMARY)
         .map(|c| format!("- [[{}]] = {}", c.slug, c.title))
         .collect::<Vec<_>>()
         .join("\n");
-    let (sum_sys, sum_user) = wiki_summary_prompt(&body, &listing, &language);
+    let (sum_sys, sum_user) = wiki_summary_prompt(body, &listing, language);
     let synthesized = if crate::enrichment::chat_http_configured() {
-        crate::enrichment::chat_complete_wiki(&sum_sys, &sum_user, version.wiki_chat_model())?
+        crate::enrichment::chat_complete_wiki(&sum_sys, &sum_user, model)?
     } else {
         String::new()
     };
@@ -626,21 +663,29 @@ fn map_document(
     } else {
         summary_lede.clone()
     };
+    Ok(MappedSummary {
+        lede: summary_lede,
+        body: summary_body,
+        doc_summary,
+    })
+}
+
+fn mapped_slug_updates(
+    subject: SlugSubject<'_>,
+    document_id: Uuid,
+    title: &str,
+    summary: &MappedSummary,
+    candidates: Vec<Candidate>,
+) -> (Vec<SlugUpdate>, std::collections::HashSet<String>) {
     let sum_slug = summary_slug(document_id);
-    let subject = SlugSubject {
-        document_id,
-        doc_title: &title,
-        language: &language,
-        doc_summary: &doc_summary,
-    };
     let mut updates = vec![SlugUpdate::summary_page(
         subject,
         sum_slug.clone(),
-        &title,
-        summary_lede,
-        summary_body,
+        title,
+        summary.lede.clone(),
+        summary.body.clone(),
     )];
-    let mut new_slugs: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut new_slugs = std::collections::HashSet::new();
     new_slugs.insert(sum_slug);
     for cand in candidates {
         if cand.page_type == PAGE_SUMMARY {
@@ -649,11 +694,26 @@ fn map_document(
         new_slugs.insert(cand.slug.clone());
         updates.push(SlugUpdate::mapped_page(subject, cand));
     }
+    (updates, new_slugs)
+}
+
+/// A still-mapped summary slug is left in place. Any other still-mapped slug
+/// retracts the stored summary prose, or this pass's summary when no page exists.
+/// A slug this pass no longer maps retracts the new source body.
+fn prior_slug_retractions(
+    store: &WikiJob,
+    version_id: Uuid,
+    document_id: Uuid,
+    subject: SlugSubject<'_>,
+    new_slugs: &std::collections::HashSet<String>,
+    source_body: &str,
+) -> Vec<SlugUpdate> {
     let prior = store
         .wiki
         .get(&(version_id, summary_slug(document_id)))
-        .map(|p| p.content.clone())
-        .unwrap_or_else(|| doc_summary.clone());
+        .map(|page| page.content.clone())
+        .unwrap_or_else(|| subject.doc_summary.to_string());
+    let mut updates = Vec::new();
     for old in slugs_for_document(store, version_id, document_id) {
         if new_slugs.contains(&old) {
             if old.starts_with("summary/") {
@@ -672,11 +732,11 @@ fn map_document(
                 old,
                 "retractStale",
                 "",
-                body.clone(),
+                source_body.to_string(),
             ));
         }
     }
-    Ok(updates)
+    updates
 }
 
 struct ReduceJob {
