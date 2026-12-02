@@ -38,75 +38,94 @@ impl HeaderTracker {
 
     pub fn update(&mut self, split: &str) {
         self.header_ended_this_unit = false;
-
-        if self.pending_table_break {
-            self.pending_table_break = false;
-            if self
-                .active_headers
-                .contains_key(&MARKDOWN_TABLE_HOOK_PRIORITY)
-            {
-                if first_table_row_column_count(split) > 0 {
-                    self.clear_table_header();
-                    self.header_ended_this_unit = true;
-                } else {
-                    self.clear_table_header();
-                }
-            }
+        self.close_pending_table_break(split);
+        self.close_table_on_non_row(split);
+        self.watch_continuing_table(split);
+        self.extend_pending_headers(split);
+        self.open_table_header(split);
+        if self.active_headers.is_empty() {
+            self.ended_headers.clear();
         }
+    }
 
+    /// The previous split ended on a blank line. A following table row ends the
+    /// header for this unit; any other split only drops the carried header.
+    fn close_pending_table_break(&mut self, split: &str) {
+        if !self.pending_table_break {
+            return;
+        }
+        self.pending_table_break = false;
+        if !self
+            .active_headers
+            .contains_key(&MARKDOWN_TABLE_HOOK_PRIORITY)
+        {
+            return;
+        }
+        if first_table_row_column_count(split) > 0 {
+            self.header_ended_this_unit = true;
+        }
+        self.clear_table_header();
+    }
+
+    fn close_table_on_non_row(&mut self, split: &str) {
         if self
             .active_headers
             .contains_key(&MARKDOWN_TABLE_HOOK_PRIORITY)
             && TABLE_END.is_match(split)
         {
-            self.ended_headers.insert(MARKDOWN_TABLE_HOOK_PRIORITY);
-            self.active_headers.remove(&MARKDOWN_TABLE_HOOK_PRIORITY);
-            self.pending_extend.remove(&MARKDOWN_TABLE_HOOK_PRIORITY);
+            self.clear_table_header();
         }
+    }
 
-        if self
-            .active_headers
-            .contains_key(&MARKDOWN_TABLE_HOOK_PRIORITY)
-            && !self.pending_extend.contains(&MARKDOWN_TABLE_HOOK_PRIORITY)
-        {
-            if split_ends_with_paragraph_break(split) {
-                self.pending_table_break = true;
-            } else {
-                self.end_table_header_on_column_mismatch(split);
-            }
-        }
-
-        let pending: Vec<i32> = self.pending_extend.iter().copied().collect();
-        for p in pending {
-            if self.active_headers.contains_key(&p) && TABLE_ROW.is_match(split) {
-                let sep = extract_separator_line(
-                    self.active_headers
-                        .get(&p)
-                        .map(|s| s.as_str())
-                        .unwrap_or(""),
-                );
-                self.active_headers.insert(p, format!("{split}{sep}"));
-            }
-            self.pending_extend.remove(&p);
-        }
-
+    fn watch_continuing_table(&mut self, split: &str) {
         if !self
             .active_headers
             .contains_key(&MARKDOWN_TABLE_HOOK_PRIORITY)
-            && !self.ended_headers.contains(&MARKDOWN_TABLE_HOOK_PRIORITY)
-            && let Some(m) = TABLE_START.find(split)
+            || self.pending_extend.contains(&MARKDOWN_TABLE_HOOK_PRIORITY)
         {
-            let loc = m.as_str().to_string();
-            if is_empty_table_header_row(&loc) {
-                self.pending_extend.insert(MARKDOWN_TABLE_HOOK_PRIORITY);
-            }
-            self.active_headers
-                .insert(MARKDOWN_TABLE_HOOK_PRIORITY, loc);
+            return;
         }
+        if split_ends_with_paragraph_break(split) {
+            self.pending_table_break = true;
+        } else {
+            self.end_table_header_on_column_mismatch(split);
+        }
+    }
 
-        if self.active_headers.is_empty() {
-            self.ended_headers.clear();
+    fn extend_pending_headers(&mut self, split: &str) {
+        let pending: Vec<i32> = self.pending_extend.iter().copied().collect();
+        for priority in pending {
+            if self.active_headers.contains_key(&priority) && TABLE_ROW.is_match(split) {
+                let separator = extract_separator_line(
+                    self.active_headers
+                        .get(&priority)
+                        .map(String::as_str)
+                        .unwrap_or(""),
+                );
+                self.active_headers
+                    .insert(priority, format!("{split}{separator}"));
+            }
+            self.pending_extend.remove(&priority);
         }
+    }
+
+    fn open_table_header(&mut self, split: &str) {
+        if self
+            .active_headers
+            .contains_key(&MARKDOWN_TABLE_HOOK_PRIORITY)
+            || self.ended_headers.contains(&MARKDOWN_TABLE_HOOK_PRIORITY)
+        {
+            return;
+        }
+        let Some(found) = TABLE_START.find(split) else {
+            return;
+        };
+        let header = found.as_str().to_string();
+        if is_empty_table_header_row(&header) {
+            self.pending_extend.insert(MARKDOWN_TABLE_HOOK_PRIORITY);
+        }
+        self.active_headers
+            .insert(MARKDOWN_TABLE_HOOK_PRIORITY, header);
     }
 
     pub fn get_headers(&self) -> String {
