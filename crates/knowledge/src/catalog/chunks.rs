@@ -313,6 +313,101 @@ async fn register_image_artifacts_tx(
     Ok(())
 }
 
+/// Plain insert rejects a duplicate id. Upsert refreshes the mutable columns of
+/// an existing id. Both statements bind the same columns in the same order.
+#[derive(Clone, Copy)]
+enum ChunkWrite {
+    Insert,
+    Upsert,
+}
+
+macro_rules! chunk_rows_sql {
+    ($conflict:literal) => {
+        concat!(
+            "INSERT INTO knowledge_chunks (
+                id, product_version_id, document_id, chunk_type, content,
+                context_header, start_offset, end_offset, parent_chunk_id, generated_questions,
+                source_locator, generation
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,(SELECT attempt FROM knowledge_documents WHERE id=$3 FOR SHARE))",
+            $conflict
+        )
+    };
+}
+
+macro_rules! embedding_rows_sql {
+    ($conflict:literal) => {
+        concat!(
+            "INSERT INTO knowledge_chunk_embeddings
+                (chunk_id, product_version_id, document_id, embedding, tsv, content)
+             VALUES ($1,$2,$3, CAST($4 AS vector), to_tsvector('simple', $5), $5)",
+            $conflict
+        )
+    };
+}
+
+async fn write_chunk_rows(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    chunks: &[crate::Chunk],
+    write: ChunkWrite,
+) -> Result<(), sqlx::Error> {
+    let sql = match write {
+        ChunkWrite::Insert => chunk_rows_sql!(""),
+        ChunkWrite::Upsert => chunk_rows_sql!(
+            "
+             ON CONFLICT (id) DO UPDATE SET
+                content = EXCLUDED.content,
+                generated_questions = EXCLUDED.generated_questions,
+                source_locator = EXCLUDED.source_locator"
+        ),
+    };
+    for chunk in chunks {
+        sqlx::query(sql)
+            .bind(chunk.id)
+            .bind(chunk.product_version_id)
+            .bind(chunk.document_id)
+            .bind(&chunk.chunk_type)
+            .bind(&chunk.content)
+            .bind(&chunk.context_header)
+            .bind(chunk.start_at)
+            .bind(chunk.end_at)
+            .bind(chunk.parent_chunk_id)
+            .bind(serde_json::json!(chunk.generated_questions))
+            .bind(chunk.source_locator.clone())
+            .execute(&mut **tx)
+            .await?;
+    }
+    Ok(())
+}
+
+async fn write_embedding_rows(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    embeddings: &[crate::ChunkEmbedding],
+    write: ChunkWrite,
+) -> Result<(), sqlx::Error> {
+    let sql = match write {
+        ChunkWrite::Insert => embedding_rows_sql!(""),
+        ChunkWrite::Upsert => embedding_rows_sql!(
+            "
+             ON CONFLICT (chunk_id) DO UPDATE SET
+                embedding = EXCLUDED.embedding,
+                tsv = EXCLUDED.tsv,
+                content = EXCLUDED.content"
+        ),
+    };
+    for embedding in embeddings {
+        let vector = vector_literal(&embedding.vector);
+        sqlx::query(sql)
+            .bind(embedding.chunk_id)
+            .bind(embedding.product_version_id)
+            .bind(embedding.document_id)
+            .bind(&vector)
+            .bind(&embedding.content)
+            .execute(&mut **tx)
+            .await?;
+    }
+    Ok(())
+}
+
 /// Chunk upsert + artifact registration + embeddings inside `tx`.
 pub(crate) async fn append_document_chunks_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -320,52 +415,9 @@ pub(crate) async fn append_document_chunks_tx(
     embeddings: &[crate::ChunkEmbedding],
     prepared: &[PreparedImage],
 ) -> Result<(), sqlx::Error> {
-    for ch in chunks {
-        sqlx::query(
-            "INSERT INTO knowledge_chunks (
-                id, product_version_id, document_id, chunk_type, content,
-                context_header, start_offset, end_offset, parent_chunk_id, generated_questions,
-                source_locator, generation
-             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,(SELECT attempt FROM knowledge_documents WHERE id=$3 FOR SHARE))
-             ON CONFLICT (id) DO UPDATE SET
-                content = EXCLUDED.content,
-                generated_questions = EXCLUDED.generated_questions,
-                source_locator = EXCLUDED.source_locator",
-        )
-        .bind(ch.id)
-        .bind(ch.product_version_id)
-        .bind(ch.document_id)
-        .bind(&ch.chunk_type)
-        .bind(&ch.content)
-        .bind(&ch.context_header)
-        .bind(ch.start_at)
-        .bind(ch.end_at)
-        .bind(ch.parent_chunk_id)
-        .bind(serde_json::json!(ch.generated_questions))
-        .bind(ch.source_locator.clone())
-        .execute(&mut **tx)
-        .await?;
-    }
+    write_chunk_rows(tx, chunks, ChunkWrite::Upsert).await?;
     register_image_artifacts_tx(tx, prepared).await?;
-    for e in embeddings {
-        let lit = vector_literal(&e.vector);
-        sqlx::query(
-            "INSERT INTO knowledge_chunk_embeddings
-                (chunk_id, product_version_id, document_id, embedding, tsv, content)
-             VALUES ($1,$2,$3, CAST($4 AS vector), to_tsvector('simple', $5), $5)
-             ON CONFLICT (chunk_id) DO UPDATE SET
-                embedding = EXCLUDED.embedding,
-                tsv = EXCLUDED.tsv,
-                content = EXCLUDED.content",
-        )
-        .bind(e.chunk_id)
-        .bind(e.product_version_id)
-        .bind(e.document_id)
-        .bind(&lit)
-        .bind(&e.content)
-        .execute(&mut **tx)
-        .await?;
-    }
+    write_embedding_rows(tx, embeddings, ChunkWrite::Upsert).await?;
     Ok(())
 }
 
@@ -450,43 +502,8 @@ async fn insert_document_chunks_tx(
     chunks: &[crate::Chunk],
     embeddings: &[crate::ChunkEmbedding],
 ) -> Result<(), sqlx::Error> {
-    for ch in chunks {
-        sqlx::query(
-            "INSERT INTO knowledge_chunks (
-                id, product_version_id, document_id, chunk_type, content,
-                context_header, start_offset, end_offset, parent_chunk_id, generated_questions,
-                source_locator, generation
-             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,(SELECT attempt FROM knowledge_documents WHERE id=$3 FOR SHARE))",
-        )
-        .bind(ch.id)
-        .bind(ch.product_version_id)
-        .bind(ch.document_id)
-        .bind(&ch.chunk_type)
-        .bind(&ch.content)
-        .bind(&ch.context_header)
-        .bind(ch.start_at)
-        .bind(ch.end_at)
-        .bind(ch.parent_chunk_id)
-        .bind(serde_json::json!(ch.generated_questions))
-        .bind(ch.source_locator.clone())
-        .execute(&mut **tx)
-        .await?;
-    }
-    for e in embeddings {
-        let lit = vector_literal(&e.vector);
-        sqlx::query(
-            "INSERT INTO knowledge_chunk_embeddings
-                (chunk_id, product_version_id, document_id, embedding, tsv, content)
-             VALUES ($1,$2,$3, CAST($4 AS vector), to_tsvector('simple', $5), $5)",
-        )
-        .bind(e.chunk_id)
-        .bind(e.product_version_id)
-        .bind(e.document_id)
-        .bind(&lit)
-        .bind(&e.content)
-        .execute(&mut **tx)
-        .await?;
-    }
+    write_chunk_rows(tx, chunks, ChunkWrite::Insert).await?;
+    write_embedding_rows(tx, embeddings, ChunkWrite::Insert).await?;
     Ok(())
 }
 
