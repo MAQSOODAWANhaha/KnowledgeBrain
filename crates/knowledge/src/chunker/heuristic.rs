@@ -23,18 +23,25 @@ pub fn split_by_heuristics(
         return Vec::new();
     }
     let runes: Vec<char> = text.chars().collect();
-    let total = runes.len();
-    if total <= cfg.chunk_size {
+    if runes.len() <= cfg.chunk_size {
         return split_text(text, cfg.chunk_size, cfg.chunk_overlap, &cfg.seps());
     }
+    let Some(bounds) = closed_heuristic_bounds(text, &cfg.languages, runes.len()) else {
+        return split_text(text, cfg.chunk_size, cfg.chunk_overlap, &cfg.seps());
+    };
+    pack_heuristic_chunks(&runes, &bounds, cfg)
+}
 
-    let mut bounds = find_heuristic_boundaries(text, &cfg.languages);
-    let prot = protected_spans_rune(text, &protected_spans(text));
-    if !prot.is_empty() {
-        bounds = drop_bounds_inside_spans(&bounds, &prot);
+/// Real boundaries with protected spans removed, then closed by sentinels at 0 and `total`.
+/// None means there is no structural break left, so the caller splits on separators.
+fn closed_heuristic_bounds(text: &str, langs: &[String], total: usize) -> Option<Vec<Boundary>> {
+    let mut bounds = find_heuristic_boundaries(text, langs);
+    let protected = protected_spans_rune(text, &protected_spans(text));
+    if !protected.is_empty() {
+        bounds = drop_bounds_inside_spans(&bounds, &protected);
     }
     if bounds.is_empty() {
-        return split_text(text, cfg.chunk_size, cfg.chunk_overlap, &cfg.seps());
+        return None;
     }
     bounds.push(Boundary {
         rune_start: total,
@@ -49,34 +56,44 @@ pub fn split_by_heuristics(
             },
         );
     }
+    Some(bounds)
+}
 
+/// Walk closed boundaries. An oversized block is flushed, then separator-split on its own.
+/// A block that would pass `chunk_size` closes once the open run is at least a quarter of
+/// the budget (never under 50 runes); overlap then snaps backward inside that window.
+fn pack_heuristic_chunks(
+    runes: &[char],
+    bounds: &[Boundary],
+    cfg: &SplitterConfig,
+) -> Vec<TextChunk> {
     let mut out = Vec::new();
     let mut seq = 0usize;
     let mut chunk_start = bounds[0].rune_start;
     let mut cur_end = chunk_start;
     let min_chunk_size = (cfg.chunk_size / 4).max(50);
 
-    for b in bounds.iter().skip(1) {
-        let next_end = b.rune_start;
+    for boundary in bounds.iter().skip(1) {
+        let next_end = boundary.rune_start;
         let block_len = next_end.saturating_sub(cur_end);
         if block_len > cfg.chunk_size {
             if cur_end > chunk_start {
-                append_chunk(&mut out, &runes, chunk_start, cur_end, &mut seq);
+                append_chunk(&mut out, runes, chunk_start, cur_end, &mut seq);
             }
-            append_oversize(&mut out, &runes, cur_end, next_end, cfg, &mut seq);
+            append_oversize(&mut out, runes, cur_end, next_end, cfg, &mut seq);
             cur_end = next_end;
             chunk_start = next_end;
             continue;
         }
         let accumulated = next_end.saturating_sub(chunk_start);
         if accumulated > cfg.chunk_size && cur_end.saturating_sub(chunk_start) >= min_chunk_size {
-            append_chunk(&mut out, &runes, chunk_start, cur_end, &mut seq);
-            chunk_start = apply_overlap_aligned(&runes, cur_end, cfg.chunk_overlap, &bounds);
+            append_chunk(&mut out, runes, chunk_start, cur_end, &mut seq);
+            chunk_start = apply_overlap_aligned(runes, cur_end, cfg.chunk_overlap, bounds);
         }
         cur_end = next_end;
     }
     if cur_end > chunk_start {
-        append_chunk(&mut out, &runes, chunk_start, cur_end, &mut seq);
+        append_chunk(&mut out, runes, chunk_start, cur_end, &mut seq);
     }
     out
 }
