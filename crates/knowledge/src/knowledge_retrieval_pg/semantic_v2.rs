@@ -553,137 +553,7 @@ pub(crate) async fn recall_in_snapshot(
         ));
     }
 
-    let marker_rows = sqlx::query(
-        "SELECT vector_generation.product_version_id,
-                vector_generation.embedding_revision_sha256,
-                vector_generation.source_snapshot_sha256,
-                vector_generation.chunk_count
-           FROM knowledge_product_version_vector_generations vector_generation
-           JOIN knowledge_product_version_keyword_generations keyword_generation
-             ON keyword_generation.product_version_id=vector_generation.product_version_id
-            AND keyword_generation.embedding_revision_sha256=vector_generation.embedding_revision_sha256
-            AND keyword_generation.source_snapshot_sha256=vector_generation.source_snapshot_sha256
-            AND keyword_generation.chunk_count=vector_generation.chunk_count
-           JOIN knowledge_semantic_index_intents intent
-             ON intent.product_version_id=vector_generation.product_version_id
-            AND intent.embedding_revision_sha256=vector_generation.embedding_revision_sha256
-            AND intent.source_snapshot_sha256=vector_generation.source_snapshot_sha256
-            AND intent.generation_marker_sha256=vector_generation.source_snapshot_sha256
-            AND intent.status='completed'
-          WHERE vector_generation.product_version_id=ANY($1::uuid[])
-            AND NOT EXISTS(
-              SELECT 1 FROM knowledge_documents pending_document
-               WHERE pending_document.product_version_id=vector_generation.product_version_id
-                 AND pending_document.deleted_at IS NULL AND pending_document.parse_status NOT IN ('deleting','deleted','cancelled')
-                 AND (pending_document.parse_status IN ('pending','processing','finalizing')
-                      OR pending_document.pending_subtasks_count<>0
-                      OR pending_document.summary_status IN ('pending','processing')))
-          ORDER BY vector_generation.product_version_id",
-    )
-    .bind(&eligible_vec)
-    .fetch_all(&mut **tx)
-    .await
-    .map_err(db)?;
-    if marker_rows.len() != eligible.len() {
-        return Err(integrity("missing complete V2 vector generation"));
-    }
-    let markers = marker_rows
-        .into_iter()
-        .map(|row| {
-            (
-                row.get::<Uuid, _>("product_version_id"),
-                (
-                    row.get::<String, _>("embedding_revision_sha256"),
-                    row.get::<String, _>("source_snapshot_sha256"),
-                    row.get::<i64, _>("chunk_count"),
-                ),
-            )
-        })
-        .collect::<HashMap<_, _>>();
-
-    let sidecars = sqlx::query(
-        "SELECT c.id,c.product_version_id,c.content,c.context_header,
-                k.chunk_id AS keyword_chunk_id,k.tokenizer,k.tokenizer_version,
-                k.indexed_content,k.indexed_content_sha256 AS keyword_sha,
-                v.chunk_id AS vector_chunk_id,v.indexed_content_sha256 AS vector_sha,
-                v.source_snapshot_sha256 AS vector_snapshot_sha
-           FROM knowledge_chunks c JOIN knowledge_documents d ON d.id=c.document_id
-           LEFT JOIN knowledge_chunk_keyword_indexes k ON k.chunk_id=c.id
-             AND k.tokenizer=$2 AND k.tokenizer_version=$3
-           LEFT JOIN knowledge_chunk_vector_indexes v ON v.chunk_id=c.id
-             AND v.product_version_id=c.product_version_id
-             AND v.embedding_revision_sha256=$4
-          WHERE c.product_version_id=ANY($1::uuid[]) AND d.product_version_id=c.product_version_id
-AND d.deleted_at IS NULL AND d.parse_status NOT IN ('deleting','deleted','cancelled') AND c.generation=d.active_generation AND d.enable_status='enabled' AND d.index_ready
-AND c.chunk_type=ANY($5::text[])
-AND (c.chunk_type<>'image_ocr' OR EXISTS (SELECT 1 FROM knowledge_image_chunk_links mapping WHERE mapping.chunk_id=c.id))
-ORDER BY c.id",
-    )
-    .bind(&eligible_vec)
-    .bind(&policy.keyword.tokenizer)
-    .bind(&policy.keyword.tokenizer_version)
-    .bind(&policy.embedding.model_revision_sha256)
-    .bind(SIGNAL_TYPES.as_slice())
-    .fetch_all(&mut **tx)
-    .await
-    .map_err(db)?;
-    let mut snapshot_inputs =
-        BTreeMap::<Uuid, Vec<crate::knowledge_index_v2::VectorEmbeddingInputV2>>::new();
-    for row in &sidecars {
-        let version_id = row.get::<Uuid, _>("product_version_id");
-        let content = row.get::<String, _>("content");
-        let context_header = row.get::<String, _>("context_header");
-        let keyword_digest = hex::encode(Sha256::digest(content.as_bytes()));
-        let canonical_input =
-            crate::knowledge_index_v2::canonical_embedding_input_v2(&context_header, &content);
-        let vector_digest = hex::encode(Sha256::digest(canonical_input.as_bytes()));
-        let marker = markers
-            .get(&version_id)
-            .ok_or_else(|| integrity("missing complete V2 vector generation"))?;
-        let keyword_ok = row.get::<Option<Uuid>, _>("keyword_chunk_id").is_some()
-            && row.get::<Option<String>, _>("indexed_content").as_deref() == Some(content.as_str())
-            && row.get::<Option<String>, _>("keyword_sha").as_deref()
-                == Some(keyword_digest.as_str());
-        let vector_ok = row.get::<Option<Uuid>, _>("vector_chunk_id").is_some()
-            && row.get::<Option<String>, _>("vector_sha").as_deref()
-                == Some(vector_digest.as_str())
-            && row
-                .get::<Option<String>, _>("vector_snapshot_sha")
-                .as_deref()
-                == Some(marker.1.as_str());
-        if !keyword_ok || !vector_ok {
-            return Err(integrity("missing or stale V2 semantic sidecar"));
-        }
-        snapshot_inputs.entry(version_id).or_default().push(
-            crate::knowledge_index_v2::VectorEmbeddingInputV2 {
-                chunk_id: row.get("id"),
-                canonical_input,
-                indexed_content_sha256: vector_digest,
-            },
-        );
-    }
-    for version_id in &eligible_vec {
-        let marker = markers
-            .get(version_id)
-            .ok_or_else(|| integrity("missing complete V2 vector generation"))?;
-        let inputs = snapshot_inputs
-            .get(version_id)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        let input_count = i64::try_from(inputs.len())
-            .map_err(|_| integrity("vector generation count overflow"))?;
-        let computed_snapshot =
-            crate::knowledge_index_v2::source_snapshot_sha256_v2(&marker.0, inputs);
-        if marker.0 != policy.embedding.model_revision_sha256
-            || marker.2 != input_count
-            || marker.1 != computed_snapshot
-        {
-            return Err(integrity(format!(
-                "missing or stale V2 vector generation (marker_count={}, input_count={}, marker_snapshot={}, computed_snapshot={})",
-                marker.2, input_count, marker.1, computed_snapshot
-            )));
-        }
-    }
+    verify_complete_semantic_generation(tx, &eligible_vec, policy).await?;
 
     let signals = load_signals(tx, workspace_kind, &eligible_vec).await?;
     let query_vector = vector_literal(&query_embedding.values);
@@ -768,6 +638,155 @@ ORDER BY c.id",
             u32::try_from(index + 1).map_err(|_| integrity("pre-rerank rank overflow"))?;
     }
     Ok(candidates)
+}
+
+struct SemanticGenerationMarker {
+    embedding_revision_sha256: String,
+    source_snapshot_sha256: String,
+    chunk_count: i64,
+}
+
+/// A completed generation is usable only when every live chunk still has
+/// matching keyword and vector sidecars and the stored snapshot hash.
+async fn verify_complete_semantic_generation(
+    tx: &mut Transaction<'_, Postgres>,
+    versions: &[Uuid],
+    policy: &RetrievalPolicyV2,
+) -> Result<(), KnowledgeRetrievalError> {
+    let marker_rows = sqlx::query(
+        "SELECT vector_generation.product_version_id,
+                vector_generation.embedding_revision_sha256,
+                vector_generation.source_snapshot_sha256,
+                vector_generation.chunk_count
+           FROM knowledge_product_version_vector_generations vector_generation
+           JOIN knowledge_product_version_keyword_generations keyword_generation
+             ON keyword_generation.product_version_id=vector_generation.product_version_id
+            AND keyword_generation.embedding_revision_sha256=vector_generation.embedding_revision_sha256
+            AND keyword_generation.source_snapshot_sha256=vector_generation.source_snapshot_sha256
+            AND keyword_generation.chunk_count=vector_generation.chunk_count
+           JOIN knowledge_semantic_index_intents intent
+             ON intent.product_version_id=vector_generation.product_version_id
+            AND intent.embedding_revision_sha256=vector_generation.embedding_revision_sha256
+            AND intent.source_snapshot_sha256=vector_generation.source_snapshot_sha256
+            AND intent.generation_marker_sha256=vector_generation.source_snapshot_sha256
+            AND intent.status='completed'
+          WHERE vector_generation.product_version_id=ANY($1::uuid[])
+            AND NOT EXISTS(
+              SELECT 1 FROM knowledge_documents pending_document
+               WHERE pending_document.product_version_id=vector_generation.product_version_id
+                 AND pending_document.deleted_at IS NULL AND pending_document.parse_status NOT IN ('deleting','deleted','cancelled')
+                 AND (pending_document.parse_status IN ('pending','processing','finalizing')
+                      OR pending_document.pending_subtasks_count<>0
+                      OR pending_document.summary_status IN ('pending','processing')))
+          ORDER BY vector_generation.product_version_id",
+    )
+    .bind(versions)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(db)?;
+    if marker_rows.len() != versions.len() {
+        return Err(integrity("missing complete V2 vector generation"));
+    }
+    let markers = marker_rows
+        .into_iter()
+        .map(|row| {
+            (
+                row.get::<Uuid, _>("product_version_id"),
+                SemanticGenerationMarker {
+                    embedding_revision_sha256: row.get("embedding_revision_sha256"),
+                    source_snapshot_sha256: row.get("source_snapshot_sha256"),
+                    chunk_count: row.get("chunk_count"),
+                },
+            )
+        })
+        .collect::<HashMap<_, _>>();
+
+    let sidecars = sqlx::query(
+        "SELECT c.id,c.product_version_id,c.content,c.context_header,
+                k.chunk_id AS keyword_chunk_id,k.tokenizer,k.tokenizer_version,
+                k.indexed_content,k.indexed_content_sha256 AS keyword_sha,
+                v.chunk_id AS vector_chunk_id,v.indexed_content_sha256 AS vector_sha,
+                v.source_snapshot_sha256 AS vector_snapshot_sha
+           FROM knowledge_chunks c JOIN knowledge_documents d ON d.id=c.document_id
+           LEFT JOIN knowledge_chunk_keyword_indexes k ON k.chunk_id=c.id
+             AND k.tokenizer=$2 AND k.tokenizer_version=$3
+           LEFT JOIN knowledge_chunk_vector_indexes v ON v.chunk_id=c.id
+             AND v.product_version_id=c.product_version_id
+             AND v.embedding_revision_sha256=$4
+          WHERE c.product_version_id=ANY($1::uuid[]) AND d.product_version_id=c.product_version_id
+AND d.deleted_at IS NULL AND d.parse_status NOT IN ('deleting','deleted','cancelled') AND c.generation=d.active_generation AND d.enable_status='enabled' AND d.index_ready
+AND c.chunk_type=ANY($5::text[])
+AND (c.chunk_type<>'image_ocr' OR EXISTS (SELECT 1 FROM knowledge_image_chunk_links mapping WHERE mapping.chunk_id=c.id))
+ORDER BY c.id",
+    )
+    .bind(versions)
+    .bind(&policy.keyword.tokenizer)
+    .bind(&policy.keyword.tokenizer_version)
+    .bind(&policy.embedding.model_revision_sha256)
+    .bind(SIGNAL_TYPES.as_slice())
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(db)?;
+    let mut snapshot_inputs =
+        BTreeMap::<Uuid, Vec<crate::knowledge_index_v2::VectorEmbeddingInputV2>>::new();
+    for row in &sidecars {
+        let version_id = row.get::<Uuid, _>("product_version_id");
+        let content = row.get::<String, _>("content");
+        let context_header = row.get::<String, _>("context_header");
+        let keyword_digest = hex::encode(Sha256::digest(content.as_bytes()));
+        let canonical_input =
+            crate::knowledge_index_v2::canonical_embedding_input_v2(&context_header, &content);
+        let vector_digest = hex::encode(Sha256::digest(canonical_input.as_bytes()));
+        let marker = markers
+            .get(&version_id)
+            .ok_or_else(|| integrity("missing complete V2 vector generation"))?;
+        let keyword_ok = row.get::<Option<Uuid>, _>("keyword_chunk_id").is_some()
+            && row.get::<Option<String>, _>("indexed_content").as_deref() == Some(content.as_str())
+            && row.get::<Option<String>, _>("keyword_sha").as_deref()
+                == Some(keyword_digest.as_str());
+        let vector_ok = row.get::<Option<Uuid>, _>("vector_chunk_id").is_some()
+            && row.get::<Option<String>, _>("vector_sha").as_deref()
+                == Some(vector_digest.as_str())
+            && row
+                .get::<Option<String>, _>("vector_snapshot_sha")
+                .as_deref()
+                == Some(marker.source_snapshot_sha256.as_str());
+        if !keyword_ok || !vector_ok {
+            return Err(integrity("missing or stale V2 semantic sidecar"));
+        }
+        snapshot_inputs.entry(version_id).or_default().push(
+            crate::knowledge_index_v2::VectorEmbeddingInputV2 {
+                chunk_id: row.get("id"),
+                canonical_input,
+                indexed_content_sha256: vector_digest,
+            },
+        );
+    }
+    for version_id in versions {
+        let marker = markers
+            .get(version_id)
+            .ok_or_else(|| integrity("missing complete V2 vector generation"))?;
+        let inputs = snapshot_inputs
+            .get(version_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let input_count = i64::try_from(inputs.len())
+            .map_err(|_| integrity("vector generation count overflow"))?;
+        let computed_snapshot = crate::knowledge_index_v2::source_snapshot_sha256_v2(
+            &marker.embedding_revision_sha256,
+            inputs,
+        );
+        if marker.embedding_revision_sha256 != policy.embedding.model_revision_sha256
+            || marker.chunk_count != input_count
+            || marker.source_snapshot_sha256 != computed_snapshot
+        {
+            return Err(integrity(format!(
+                "missing or stale V2 vector generation (marker_count={}, input_count={}, marker_snapshot={}, computed_snapshot={})",
+                marker.chunk_count, input_count, marker.source_snapshot_sha256, computed_snapshot
+            )));
+        }
+    }
+    Ok(())
 }
 
 async fn load_signals(
