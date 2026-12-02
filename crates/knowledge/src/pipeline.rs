@@ -125,9 +125,7 @@ pub async fn run_post_process(
     else {
         return Ok(());
     };
-    let doc = job.document.clone();
-    let version = job.version.clone();
-    if doc.parse_status.is_aborted() {
+    if job.document.parse_status.is_aborted() {
         let _ = crate::skip_span(
             pool,
             document_id,
@@ -138,82 +136,87 @@ pub async fn run_post_process(
         .await;
         return Ok(());
     }
-    if doc.parse_status != crate::ParseStatus::Processing {
-        if doc.parse_status == crate::ParseStatus::Completed {
+    if job.document.parse_status != crate::ParseStatus::Processing {
+        if job.document.parse_status == crate::ParseStatus::Completed {
             finish_postprocess_spans(pool, document_id, attempt).await;
             return schedule_semantic_index_v2_if_ready(pool, product_version_id).await;
         }
         finish_postprocess_spans(pool, document_id, attempt).await;
         return Ok(());
     }
-    let text_count = job
+    let work = plan_derived_work(&job, clone_keep);
+    workflow::begin_postprocess(pool, document_id, product_version_id, attempt, &work).await?;
+    finish_postprocess_spans(pool, document_id, attempt).await;
+    workflow::dispatch(pool).await?;
+    schedule_semantic_index_v2_if_ready(pool, product_version_id).await
+}
+
+/// Derived jobs for one processing document.
+/// A clone that keeps the source index skips summary and questions.
+fn plan_derived_work(job: &crate::DocJob, clone_keep: bool) -> Vec<Work> {
+    let version = &job.version;
+    let mut text_chunks: Vec<_> = job
         .chunks
         .values()
-        .filter(|c| c.chunk_type == "text")
-        .count();
+        .filter(|chunk| chunk.chunk_type == "text")
+        .collect();
     let source_count = job
         .chunks
         .values()
-        .filter(|c| {
-            matches!(
-                c.chunk_type.as_str(),
-                "text" | "image_ocr" | "image_caption"
-            )
-        })
+        .filter(|chunk| is_text_like(&chunk.chunk_type))
         .count();
     let mut work = Vec::new();
     if source_count > 0 && !clone_keep {
         work.push(Work::Summary);
     }
-    if is_table_file(&doc.file_name) {
+    if is_table_file(&job.document.file_name) {
         work.push(Work::Datatable);
     }
     if !clone_keep
         && version.question_enabled
         && version.needs_embedding()
-        && text_count > 0
+        && !text_chunks.is_empty()
         && task_enabled(platform::TYPE_QUESTION)
     {
-        let mut chunks: Vec<_> = job
-            .chunks
-            .values()
-            .filter(|c| c.chunk_type == "text")
-            .collect();
-        chunks.sort_by_key(|c| c.start_at);
-        for (batch, items) in chunks.chunks(20).enumerate() {
-            let base = batch * 20;
-            work.push(Work::Questions {
-                chunk_ids: items.iter().map(|c| c.id).collect(),
-                prev_ids: (0..items.len())
-                    .map(|i| (base + i).checked_sub(1).map(|n| chunks[n].id))
-                    .collect(),
-                next_ids: (0..items.len())
-                    .map(|i| chunks.get(base + i + 1).map(|c| c.id))
-                    .collect(),
-                batch: batch as u32,
-            });
-        }
+        text_chunks.sort_by_key(|chunk| chunk.start_at);
+        work.extend(question_neighbor_batches(&text_chunks));
     }
     if version.graph_enabled && task_enabled(platform::TYPE_CHUNK_EXTRACT) {
         work.extend(
             job.chunks
                 .values()
-                .filter(|c| {
-                    matches!(
-                        c.chunk_type.as_str(),
-                        "text" | "image_ocr" | "image_caption"
-                    )
-                })
-                .map(|c| Work::Extract { chunk_id: c.id }),
+                .filter(|chunk| is_text_like(&chunk.chunk_type))
+                .map(|chunk| Work::Extract { chunk_id: chunk.id }),
         );
     }
     if version.wiki_enabled && source_count > 0 {
         work.push(Work::Wiki);
     }
-    workflow::begin_postprocess(pool, document_id, product_version_id, attempt, &work).await?;
-    finish_postprocess_spans(pool, document_id, attempt).await;
-    workflow::dispatch(pool).await?;
-    schedule_semantic_index_v2_if_ready(pool, product_version_id).await
+    work
+}
+
+fn is_text_like(chunk_type: &str) -> bool {
+    matches!(chunk_type, "text" | "image_ocr" | "image_caption")
+}
+
+fn question_neighbor_batches(chunks: &[&crate::Chunk]) -> Vec<Work> {
+    chunks
+        .chunks(20)
+        .enumerate()
+        .map(|(batch, items)| {
+            let base = batch * 20;
+            Work::Questions {
+                chunk_ids: items.iter().map(|chunk| chunk.id).collect(),
+                prev_ids: (0..items.len())
+                    .map(|index| (base + index).checked_sub(1).map(|n| chunks[n].id))
+                    .collect(),
+                next_ids: (0..items.len())
+                    .map(|index| chunks.get(base + index + 1).map(|chunk| chunk.id))
+                    .collect(),
+                batch: batch as u32,
+            }
+        })
+        .collect()
 }
 
 async fn finish_postprocess_spans(pool: &PgPool, document_id: Uuid, attempt: i32) {
