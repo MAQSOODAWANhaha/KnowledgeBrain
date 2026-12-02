@@ -67,12 +67,7 @@ pub fn chat_complete_limited(
     model_id: &str,
     max_tokens: u32,
 ) -> Result<String, String> {
-    match tokio::runtime::Handle::try_current() {
-        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-            tokio::task::block_in_place(|| chat_complete_inner(system, user, model_id, max_tokens))
-        }
-        _ => chat_complete_inner(system, user, model_id, max_tokens),
-    }
+    block_for_chat(|| chat_complete_inner(system, user, model_id, max_tokens))
 }
 
 /// Brain `generateWithTemplate`: 32768 completion tokens, 3 attempts, 2s/4s/8s.
@@ -266,21 +261,8 @@ fn chat_tools_turn_with_format_mode(
     response_format: Option<&serde_json::Value>,
     retry_transport: bool,
 ) -> Result<crate::models::ChatTurn, String> {
-    match tokio::runtime::Handle::try_current() {
-        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-            tokio::task::block_in_place(|| {
-                chat_tools_turn_inner(
-                    messages,
-                    tools,
-                    model_id,
-                    max_tokens,
-                    timeout,
-                    response_format,
-                    retry_transport,
-                )
-            })
-        }
-        _ => chat_tools_turn_inner(
+    block_for_chat(|| {
+        chat_tools_turn_inner(
             messages,
             tools,
             model_id,
@@ -288,8 +270,8 @@ fn chat_tools_turn_with_format_mode(
             timeout,
             response_format,
             retry_transport,
-        ),
-    }
+        )
+    })
 }
 
 fn chat_tools_turn_inner(
@@ -395,11 +377,17 @@ pub fn chat_messages_limited(
     model_id: &str,
     max_tokens: u32,
 ) -> Result<String, String> {
+    block_for_chat(|| chat_messages_inner(messages, model_id, max_tokens))
+}
+
+/// `block_in_place` is only valid on a multithreaded runtime. A current-thread
+/// runtime, or no runtime, runs the blocking chat call directly.
+fn block_for_chat<T>(call: impl FnOnce() -> T) -> T {
     match tokio::runtime::Handle::try_current() {
-        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-            tokio::task::block_in_place(|| chat_messages_inner(messages, model_id, max_tokens))
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(call)
         }
-        _ => chat_messages_inner(messages, model_id, max_tokens),
+        _ => call(),
     }
 }
 
