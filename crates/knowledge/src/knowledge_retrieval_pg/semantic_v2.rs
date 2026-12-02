@@ -504,12 +504,41 @@ pub(crate) async fn recall_in_snapshot(
     policy: &RetrievalPolicyV2,
     query_embedding: &QueryEmbeddingV2,
 ) -> Result<Vec<SemanticCandidateV2>, KnowledgeRetrievalError> {
-    let normalized_requirement = normalize_exact_v2(requirement_text);
-    if normalized_requirement.is_empty() {
+    let normalized_requirement = normalized_semantic_requirement(requirement_text)?;
+    let versions = eligible_snapshot_versions(tx, workspace_kind, selected_versions).await?;
+    require_snapshot_embedding_bindings(tx, &versions, &policy.embedding.model_revision_sha256)
+        .await?;
+    verify_complete_semantic_generation(tx, &versions, policy).await?;
+    let recall = load_snapshot_recall(
+        tx,
+        workspace_kind,
+        &versions,
+        requirement_text,
+        policy,
+        query_embedding,
+    )
+    .await?;
+    fold_snapshot_candidates(policy, &normalized_requirement, &recall)
+}
+
+fn normalized_semantic_requirement(
+    requirement_text: &str,
+) -> Result<String, KnowledgeRetrievalError> {
+    let normalized = normalize_exact_v2(requirement_text);
+    if normalized.is_empty() {
         return Err(invalid(
             "semantic requirement must not be empty or whitespace",
         ));
     }
+    Ok(normalized)
+}
+
+/// Versions in the frozen workspace scope. The selected set must match exactly.
+async fn eligible_snapshot_versions(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_kind: &str,
+    selected_versions: &[Uuid],
+) -> Result<Vec<Uuid>, KnowledgeRetrievalError> {
     let eligible_rows = sqlx::query(
         "SELECT p.id AS product_id,pv.id AS version_id
            FROM knowledge_workspaces w JOIN knowledge_products p ON p.workspace_id=w.id
@@ -534,36 +563,60 @@ pub(crate) async fn recall_in_snapshot(
             "selected versions differ from the frozen eligible workspace scope".into(),
         ));
     }
-    let eligible_vec = eligible.iter().copied().collect::<Vec<_>>();
+    Ok(eligible.into_iter().collect())
+}
 
+/// Every eligible version must be bound to this embedding revision.
+async fn require_snapshot_embedding_bindings(
+    tx: &mut Transaction<'_, Postgres>,
+    versions: &[Uuid],
+    revision_sha256: &str,
+) -> Result<(), KnowledgeRetrievalError> {
     let bindings = sqlx::query(
         "SELECT product_version_id,embedding_revision_sha256
            FROM knowledge_product_version_embedding_bindings WHERE product_version_id=ANY($1::uuid[])
           ORDER BY product_version_id",
     )
-    .bind(&eligible_vec)
+    .bind(versions)
     .fetch_all(&mut **tx)
     .await
     .map_err(db)?;
-    if bindings.len() != eligible.len()
-        || bindings.iter().any(|row| {
-            row.get::<String, _>("embedding_revision_sha256")
-                != policy.embedding.model_revision_sha256
-        })
+    if bindings.len() != versions.len()
+        || bindings
+            .iter()
+            .any(|row| row.get::<String, _>("embedding_revision_sha256") != revision_sha256)
     {
         return Err(invalid(
             "eligible version embedding binding is missing or mismatched",
         ));
     }
+    Ok(())
+}
 
-    verify_complete_semantic_generation(tx, &eligible_vec, policy).await?;
+struct SnapshotRecall {
+    signals: HashMap<Uuid, Signal>,
+    keyword_ranks: HashMap<Uuid, u32>,
+    vector_ranks: HashMap<Uuid, u32>,
+    active_signal_ids: HashSet<Uuid>,
+    graph_refs: HashMap<Uuid, Vec<Uuid>>,
+    wiki_refs: HashMap<Uuid, Vec<Uuid>>,
+    sources: HashMap<Uuid, Source>,
+}
 
-    let signals = load_signals(tx, workspace_kind, &eligible_vec).await?;
+/// Signals, channel ranks, and the graph, wiki, and source maps they fold through.
+async fn load_snapshot_recall(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_kind: &str,
+    versions: &[Uuid],
+    requirement_text: &str,
+    policy: &RetrievalPolicyV2,
+    query_embedding: &QueryEmbeddingV2,
+) -> Result<SnapshotRecall, KnowledgeRetrievalError> {
+    let signals = load_signals(tx, workspace_kind, versions).await?;
     let query_vector = vector_literal(&query_embedding.values);
     let keyword_ranks =
-        keyword_ranks(tx, workspace_kind, &eligible_vec, requirement_text, policy).await?;
-    let vector_ranks =
-        vector_ranks(tx, workspace_kind, &eligible_vec, &query_vector, policy).await?;
+        keyword_ranks(tx, workspace_kind, versions, requirement_text, policy).await?;
+    let vector_ranks = vector_ranks(tx, workspace_kind, versions, &query_vector, policy).await?;
     let active_signal_ids = keyword_ranks
         .keys()
         .chain(vector_ranks.keys())
@@ -571,26 +624,50 @@ pub(crate) async fn recall_in_snapshot(
         .collect::<HashSet<_>>();
     let graph_refs = load_graph_refs(tx, &signals, &active_signal_ids).await?;
     let wiki_refs = load_wiki_refs(tx, &signals, &active_signal_ids).await?;
-    let sources = load_sources(tx, workspace_kind, &eligible_vec).await?;
-    let source_by_id = sources
+    let sources = load_sources(tx, workspace_kind, versions)
+        .await?
         .into_iter()
         .map(|source| (source.id, source))
-        .collect::<HashMap<_, _>>();
+        .collect();
+    Ok(SnapshotRecall {
+        signals,
+        keyword_ranks,
+        vector_ranks,
+        active_signal_ids,
+        graph_refs,
+        wiki_refs,
+        sources,
+    })
+}
+
+/// Fold channel ranks onto one trusted source, drop exact requirement matches,
+/// then score, cap, and assign pre-rerank ranks.
+fn fold_snapshot_candidates(
+    policy: &RetrievalPolicyV2,
+    normalized_requirement: &str,
+    recall: &SnapshotRecall,
+) -> Result<Vec<SemanticCandidateV2>, KnowledgeRetrievalError> {
     // This set is deliberately derived from every live trusted source in the
     // recall snapshot, not from quota-truncated exact A/B results or a caller.
-    let exact_source_chunk_ids = source_by_id
+    let exact_source_chunk_ids = recall
+        .sources
         .values()
-        .filter(|source| normalize_exact_v2(&source.content).contains(&normalized_requirement))
+        .filter(|source| normalize_exact_v2(&source.content).contains(normalized_requirement))
         .map(|source| source.id)
         .collect::<HashSet<_>>();
 
     let mut folded = HashMap::<Uuid, FoldedRanks>::new();
-    for signal_id in active_signal_ids {
-        let Some(signal) = signals.get(&signal_id) else {
+    for signal_id in &recall.active_signal_ids {
+        let Some(signal) = recall.signals.get(signal_id) else {
             return Err(integrity("ranked signal left snapshot scope"));
         };
-        let Some(source_id) =
-            fold_signal(signal, &signals, &source_by_id, &graph_refs, &wiki_refs)?
+        let Some(source_id) = fold_signal(
+            signal,
+            &recall.signals,
+            &recall.sources,
+            &recall.graph_refs,
+            &recall.wiki_refs,
+        )?
         else {
             continue;
         };
@@ -598,17 +675,18 @@ pub(crate) async fn recall_in_snapshot(
             continue;
         }
         let ranks = folded.entry(source_id).or_default();
-        if let Some(rank) = vector_ranks.get(&signal_id) {
+        if let Some(rank) = recall.vector_ranks.get(signal_id) {
             ranks.vector_rank = Some(ranks.vector_rank.map_or(*rank, |old| old.min(*rank)));
         }
-        if let Some(rank) = keyword_ranks.get(&signal_id) {
+        if let Some(rank) = recall.keyword_ranks.get(signal_id) {
             ranks.keyword_rank = Some(ranks.keyword_rank.map_or(*rank, |old| old.min(*rank)));
         }
     }
 
     let mut candidates = Vec::with_capacity(folded.len());
     for (source_id, ranks) in folded {
-        let source = source_by_id
+        let source = recall
+            .sources
             .get(&source_id)
             .ok_or_else(|| integrity("folded source left snapshot scope"))?;
         let score = rrf_score(policy, ranks.vector_rank, ranks.keyword_rank)?;
