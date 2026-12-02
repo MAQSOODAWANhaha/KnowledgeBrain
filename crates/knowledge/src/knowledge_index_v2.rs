@@ -1149,21 +1149,35 @@ pub async fn run_semantic_index_job(
         )
         .await;
     };
+    let result = rebuild_current_semantic_index(pool, &intent, provider).await;
+    finish_semantic_index_attempt(pool, &intent, result).await
+}
 
-    let result = async {
-        rebuild_semantic_keyword_indexes_v2(pool, &intent).await?;
-        let has_vector = semantic_vector_generation_matches_intent_v2(pool, &intent)
-            .await
-            .map_err(VectorIndexErrorV2::Database)?;
-        if !has_vector {
-            rebuild_vector_indexes_for_intent_v2(pool, &intent, provider).await?;
-        }
-        complete_semantic_index_intent_v2(pool, &intent)
-            .await
-            .map_err(VectorIndexErrorV2::Database)
+async fn rebuild_current_semantic_index(
+    pool: &PgPool,
+    intent: &SemanticIndexIntentV2,
+    provider: &dyn VectorEmbeddingProviderV2,
+) -> Result<SemanticIndexCompletionV2, VectorIndexErrorV2> {
+    rebuild_semantic_keyword_indexes_v2(pool, intent).await?;
+    let has_vector = semantic_vector_generation_matches_intent_v2(pool, intent)
+        .await
+        .map_err(VectorIndexErrorV2::Database)?;
+    if !has_vector {
+        rebuild_vector_indexes_for_intent_v2(pool, intent, provider).await?;
     }
-    .await;
+    complete_semantic_index_intent_v2(pool, intent)
+        .await
+        .map_err(VectorIndexErrorV2::Database)
+}
 
+// Ready and duplicate indexes are logged and left. A changed source is
+// superseded. Configuration errors stop the job. Unsettled sources, provider
+// failures, and database failures stay retryable.
+async fn finish_semantic_index_attempt(
+    pool: &PgPool,
+    intent: &SemanticIndexIntentV2,
+    result: Result<SemanticIndexCompletionV2, VectorIndexErrorV2>,
+) -> Result<Option<SemanticIndexIntentV2>, String> {
     match result {
         Ok(SemanticIndexCompletionV2::Completed | SemanticIndexCompletionV2::Duplicate) => {
             tracing::info!(
@@ -1183,7 +1197,7 @@ pub async fn run_semantic_index_job(
         Ok(SemanticIndexCompletionV2::PendingDerived | SemanticIndexCompletionV2::NotReady) => {
             retry_semantic_index_job(
                 pool,
-                &intent,
+                intent,
                 "SEMANTIC_SOURCE_NOT_SETTLED",
                 "semantic readiness is not yet publishable".into(),
             )
@@ -1192,7 +1206,7 @@ pub async fn run_semantic_index_job(
         Err(VectorIndexErrorV2::SnapshotChanged(error)) => {
             supersede_semantic_index_job(
                 pool,
-                &intent,
+                intent,
                 "SOURCE_GENERATION_CHANGED",
                 bounded_semantic_index_error_detail(&error),
             )
@@ -1201,7 +1215,7 @@ pub async fn run_semantic_index_job(
         Err(VectorIndexErrorV2::PendingDerived(error)) => {
             retry_semantic_index_job(
                 pool,
-                &intent,
+                intent,
                 "PENDING_DERIVED",
                 bounded_semantic_index_error_detail(&error),
             )
@@ -1210,7 +1224,7 @@ pub async fn run_semantic_index_job(
         Err(VectorIndexErrorV2::InvalidConfiguration(error)) => {
             stop_semantic_index_job(
                 pool,
-                &intent,
+                intent,
                 "INVALID_IMMUTABLE_CONFIGURATION",
                 bounded_semantic_index_error_detail(&error),
             )
@@ -1219,7 +1233,7 @@ pub async fn run_semantic_index_job(
         Err(error @ VectorIndexErrorV2::Unavailable(_)) => {
             retry_semantic_index_job(
                 pool,
-                &intent,
+                intent,
                 "PROVIDER_UNAVAILABLE",
                 bounded_semantic_index_error_detail(&error.to_string()),
             )
@@ -1228,7 +1242,7 @@ pub async fn run_semantic_index_job(
         Err(error @ VectorIndexErrorV2::Database(_)) => {
             retry_semantic_index_job(
                 pool,
-                &intent,
+                intent,
                 "DATABASE_UNAVAILABLE",
                 bounded_semantic_index_error_detail(&error.to_string()),
             )
