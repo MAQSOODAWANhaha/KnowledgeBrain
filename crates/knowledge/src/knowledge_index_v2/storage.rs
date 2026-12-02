@@ -286,32 +286,110 @@ async fn set_status(
     Ok(())
 }
 
+/// Observe one intent under the version lock.
+/// A non-pending row returns immediately. A pending row is screened, and
+/// `complete` publishes it only when keyword and vector generations still match.
 pub(crate) async fn preflight(
     conn: &mut PgConnection,
     id: Uuid,
     target: i64,
     complete: bool,
 ) -> Result<String, sqlx::Error> {
-    // All intent writers lock the parent before its child, matching prepare().
-    let version:Option<Uuid>=sqlx::query_scalar("SELECT product_version_id FROM knowledge_semantic_index_intents WHERE id=$1 AND target_revision=$2")
-        .bind(id).bind(target).fetch_optional(&mut *conn).await?;
-    let Some(version) = version else {
+    let Some(locked) = lock_intent_for_preflight(conn, id, target).await? else {
         return Ok("duplicate".into());
+    };
+    if let Some(status) = closed_intent_status(complete, locked.intent.status) {
+        return Ok(status.into());
+    }
+    match screen_pending_intent(conn, id, &locked).await? {
+        PendingGate::Stop(status) => Ok(status.into()),
+        PendingGate::Ready { .. } if !complete => Ok("current".into()),
+        PendingGate::Ready { snapshot, count } => {
+            complete_matching_generations(
+                conn,
+                ReadyGeneration {
+                    id,
+                    version: locked.version,
+                    revision: &locked.intent.embedding_revision_sha256,
+                    snapshot: &snapshot,
+                    count,
+                },
+            )
+            .await
+        }
+    }
+}
+
+/// Parent version locked before its intent, matching `prepare`.
+struct LockedIntent {
+    version: Uuid,
+    live: bool,
+    intent: SemanticIndexIntentV2,
+}
+
+/// Missing version or intent is duplicate. The version lock still happens
+/// before the intent row lock when the version id exists.
+async fn lock_intent_for_preflight(
+    conn: &mut PgConnection,
+    id: Uuid,
+    target: i64,
+) -> Result<Option<LockedIntent>, sqlx::Error> {
+    // All intent writers lock the parent before its child, matching prepare().
+    let version: Option<Uuid> = sqlx::query_scalar(
+        "SELECT product_version_id FROM knowledge_semantic_index_intents WHERE id=$1 AND target_revision=$2",
+    )
+    .bind(id)
+    .bind(target)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(version) = version else {
+        return Ok(None);
     };
     let live = lock_version(conn, version).await?;
-    let row=sqlx::query("SELECT * FROM knowledge_semantic_index_intents WHERE id=$1 AND target_revision=$2 FOR UPDATE")
-        .bind(id).bind(target).fetch_optional(&mut *conn).await?;
+    let row = sqlx::query(
+        "SELECT * FROM knowledge_semantic_index_intents WHERE id=$1 AND target_revision=$2 FOR UPDATE",
+    )
+    .bind(id)
+    .bind(target)
+    .fetch_optional(&mut *conn)
+    .await?;
     let Some(row) = row else {
-        return Ok("duplicate".into());
+        return Ok(None);
     };
-    let value = intent(row)?;
-    if complete && value.status == crate::SemanticIndexIntentStatus::Completed {
-        return Ok("duplicate".into());
+    Ok(Some(LockedIntent {
+        version,
+        live,
+        intent: intent(row)?,
+    }))
+}
+
+/// `complete` reports an already completed row as duplicate.
+/// Every other non-pending status is returned unchanged.
+fn closed_intent_status(
+    complete: bool,
+    status: crate::SemanticIndexIntentStatus,
+) -> Option<&'static str> {
+    match status {
+        crate::SemanticIndexIntentStatus::Completed if complete => Some("duplicate"),
+        crate::SemanticIndexIntentStatus::Pending => None,
+        other => Some(other.as_str()),
     }
-    if value.status != crate::SemanticIndexIntentStatus::Pending {
-        return Ok(value.status.as_str().into());
-    }
-    if !live {
+}
+
+enum PendingGate {
+    Stop(&'static str),
+    Ready { snapshot: String, count: i64 },
+}
+
+/// A dead version or moved snapshot supersedes the pending row.
+/// An unsupported binding makes it terminal. In-flight derived work returns
+/// before the snapshot is compared.
+async fn screen_pending_intent(
+    conn: &mut PgConnection,
+    id: Uuid,
+    locked: &LockedIntent,
+) -> Result<PendingGate, sqlx::Error> {
+    if !locked.live {
         set_status(
             conn,
             id,
@@ -320,9 +398,15 @@ pub(crate) async fn preflight(
             "product version is no longer live",
         )
         .await?;
-        return Ok("superseded".into());
+        return Ok(PendingGate::Stop("superseded"));
     }
-    if !supported_binding(conn, version, &value.embedding_revision_sha256).await? {
+    if !supported_binding(
+        conn,
+        locked.version,
+        &locked.intent.embedding_revision_sha256,
+    )
+    .await?
+    {
         set_status(
             conn,
             id,
@@ -331,15 +415,19 @@ pub(crate) async fn preflight(
             "embedding binding or revision is unsupported",
         )
         .await?;
-        return Ok("terminal".into());
+        return Ok(PendingGate::Stop("terminal"));
     }
-    lock_sources(conn, version).await?;
-    if pending_derived(conn, version).await? {
-        return Ok("pending_derived".into());
+    lock_sources(conn, locked.version).await?;
+    if pending_derived(conn, locked.version).await? {
+        return Ok(PendingGate::Stop("pending_derived"));
     }
-    let (snapshot, count) =
-        source_snapshot_v2(conn, version, &value.embedding_revision_sha256).await?;
-    if snapshot != value.source_snapshot_sha256 {
+    let (snapshot, count) = source_snapshot_v2(
+        conn,
+        locked.version,
+        &locked.intent.embedding_revision_sha256,
+    )
+    .await?;
+    if snapshot != locked.intent.source_snapshot_sha256 {
         set_status(
             conn,
             id,
@@ -348,25 +436,42 @@ pub(crate) async fn preflight(
             "source snapshot changed before index publication",
         )
         .await?;
-        return Ok("superseded".into());
+        return Ok(PendingGate::Stop("superseded"));
     }
-    if !complete {
-        return Ok("current".into());
-    }
+    Ok(PendingGate::Ready { snapshot, count })
+}
+
+/// Keyword and vector generations that must still match before completion.
+struct ReadyGeneration<'a> {
+    id: Uuid,
+    version: Uuid,
+    revision: &'a str,
+    snapshot: &'a str,
+    count: i64,
+}
+
+async fn complete_matching_generations(
+    conn: &mut PgConnection,
+    ready: ReadyGeneration<'_>,
+) -> Result<String, sqlx::Error> {
     if !generations_match(
         conn,
-        version,
-        &value.embedding_revision_sha256,
-        &snapshot,
-        count,
+        ready.version,
+        ready.revision,
+        ready.snapshot,
+        ready.count,
     )
     .await?
     {
         return Ok("not_ready".into());
     }
-    sqlx::query("UPDATE knowledge_semantic_index_intents SET status='completed',generation_marker_sha256=source_snapshot_sha256,
-        last_error_code=NULL,last_error_detail=NULL,completed_at=clock_timestamp() WHERE id=$1 AND status='pending'")
-        .bind(id).execute(conn).await?;
+    sqlx::query(
+        "UPDATE knowledge_semantic_index_intents SET status='completed',generation_marker_sha256=source_snapshot_sha256,
+        last_error_code=NULL,last_error_detail=NULL,completed_at=clock_timestamp() WHERE id=$1 AND status='pending'",
+    )
+    .bind(ready.id)
+    .execute(conn)
+    .await?;
     Ok("completed".into())
 }
 
