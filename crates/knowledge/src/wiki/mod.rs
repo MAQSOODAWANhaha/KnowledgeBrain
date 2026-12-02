@@ -394,15 +394,38 @@ fn schedule_open_wiki_lanes(store: &mut WikiJob, version_id: Uuid) {
     }
 }
 
+/// Finished slug and change ids, held folder prunes, and whether pages must be rebuilt.
+struct ClaimedFinalize {
+    finished_ids: Vec<i64>,
+    prune_ids: Vec<i64>,
+    rebuild_index: bool,
+}
+
 pub fn process_finalize_on_job(store: &mut WikiJob, version_id: Uuid) -> Result<(), String> {
     let rows = claim_lane(store, TYPE_WIKI_FINALIZE, version_id, 5000);
     if rows.is_empty() {
         return Ok(());
     }
-    let mut ids = Vec::new();
+    let claimed = apply_claimed_finalize(store, version_id, &rows);
+    if claimed.rebuild_index {
+        publish_finalize_pages(store, version_id);
+    }
+    trim_ops(store, &claimed.finished_ids);
+    settle_folder_prunes(store, version_id, &claimed.prune_ids);
+    Ok(())
+}
+
+/// A folder prune stays unfinished. A locked slug is reduced and dirties the index.
+/// A change only dirties the index. Both slug and change ids finish in this pass.
+fn apply_claimed_finalize(
+    store: &mut WikiJob,
+    version_id: Uuid,
+    rows: &[WikiPendingOp],
+) -> ClaimedFinalize {
+    let mut finished_ids = Vec::new();
     let mut prune_ids = Vec::new();
     let mut rebuild_index = false;
-    for op in &rows {
+    for op in rows {
         if op.op == OP_FOLDER_PRUNE {
             prune_ids.push(op.id);
             continue;
@@ -415,39 +438,49 @@ pub fn process_finalize_on_job(store: &mut WikiJob, version_id: Uuid) -> Result<
         if op.op == OP_CHANGE {
             rebuild_index = true;
         }
-        ids.push(op.id);
+        finished_ids.push(op.id);
     }
-    if rebuild_index {
-        write_index_page(store, version_id);
-        write_log_page(store, version_id);
-        write_synthesis_pages(store, version_id);
-        linkify_version(store, version_id);
+    ClaimedFinalize {
+        finished_ids,
+        prune_ids,
+        rebuild_index,
     }
-    trim_ops(store, &ids);
-    if !prune_ids.is_empty() {
-        let ingest_live = store
-            .wiki_ops
-            .iter()
-            .any(|o| o.lane == TYPE_WIKI_INGEST && o.version_id == version_id);
-        if ingest_live {
-            for op in store.wiki_ops.iter_mut() {
-                if prune_ids.contains(&op.id) {
-                    op.claimed_at = None;
-                }
+}
+
+/// Index, log, then synthesis, then links. Linkify must see the pages just written.
+fn publish_finalize_pages(store: &mut WikiJob, version_id: Uuid) {
+    write_index_page(store, version_id);
+    write_log_page(store, version_id);
+    write_synthesis_pages(store, version_id);
+    linkify_version(store, version_id);
+}
+
+/// Live ingest unclaims the prune and retries later. An idle ingest deletes empty folders.
+fn settle_folder_prunes(store: &mut WikiJob, version_id: Uuid, prune_ids: &[i64]) {
+    if prune_ids.is_empty() {
+        return;
+    }
+    let ingest_live = store
+        .wiki_ops
+        .iter()
+        .any(|op| op.lane == TYPE_WIKI_INGEST && op.version_id == version_id);
+    if ingest_live {
+        for op in store.wiki_ops.iter_mut() {
+            if prune_ids.contains(&op.id) {
+                op.claimed_at = None;
             }
-            schedule_trigger(
-                store,
-                TYPE_WIKI_FINALIZE,
-                version_id,
-                LOCK_RETRY_SECS,
-                &finalize_task_id(version_id),
-            );
-        } else {
-            prune_empty_folders(store, version_id);
-            trim_ops(store, &prune_ids);
         }
+        schedule_trigger(
+            store,
+            TYPE_WIKI_FINALIZE,
+            version_id,
+            LOCK_RETRY_SECS,
+            &finalize_task_id(version_id),
+        );
+        return;
     }
-    Ok(())
+    prune_empty_folders(store, version_id);
+    trim_ops(store, prune_ids);
 }
 
 pub fn finalize_on_job(store: &mut WikiJob, product_version_id: Uuid) {
