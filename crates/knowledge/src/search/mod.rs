@@ -305,6 +305,29 @@ pub async fn assembly_pg(
     req: &SearchRequest,
     owner_user_id: Uuid,
 ) -> Result<AssemblyResponse, SearchError> {
+    let product_id = owned_assembly_product(pool, req, owner_user_id).await?;
+    let query = assembly_query(req)?;
+    let targets = assembly_targets(pool, product_id, req).await?;
+    let query_vector = assembly_query_vector(pool, &targets, &query).await?;
+    let (hits, warnings) = collect_assembly_hits(
+        pool,
+        AssemblySearch {
+            product_id,
+            req,
+            targets: &targets,
+            query: &query,
+            query_vector: &query_vector,
+        },
+    )
+    .await?;
+    Ok(AssemblyResponse { hits, warnings })
+}
+
+async fn owned_assembly_product(
+    pool: &sqlx::PgPool,
+    req: &SearchRequest,
+    owner_user_id: Uuid,
+) -> Result<Uuid, SearchError> {
     let product_id = req.product_id.ok_or(SearchError {
         code: "VALIDATION",
         message: "product_id required for assembly".into(),
@@ -317,9 +340,9 @@ pub async fn assembly_pg(
     .bind(owner_user_id)
     .fetch_one(pool)
     .await
-    .map_err(|e| SearchError {
+    .map_err(|error| SearchError {
         code: "INTERNAL",
-        message: e.to_string(),
+        message: error.to_string(),
     })?;
     if !owned {
         return Err(SearchError {
@@ -327,6 +350,10 @@ pub async fn assembly_pg(
             message: "product not found".into(),
         });
     }
+    Ok(product_id)
+}
+
+fn assembly_query(req: &SearchRequest) -> Result<String, SearchError> {
     let query = req.query.clone().unwrap_or_default();
     if query.trim().is_empty() {
         return Err(SearchError {
@@ -334,6 +361,14 @@ pub async fn assembly_pg(
             message: "query required".into(),
         });
     }
+    Ok(query)
+}
+
+async fn assembly_targets(
+    pool: &sqlx::PgPool,
+    product_id: Uuid,
+    req: &SearchRequest,
+) -> Result<Vec<Uuid>, SearchError> {
     let targets = crate::resolve_pg_assembly_targets(
         pool,
         product_id,
@@ -341,9 +376,9 @@ pub async fn assembly_pg(
         req.include_library,
     )
     .await
-    .map_err(|e| SearchError {
+    .map_err(|error| SearchError {
         code: "INTERNAL",
-        message: e.to_string(),
+        message: error.to_string(),
     })?;
     if targets.is_empty() {
         let code = if req.version_id.as_deref() == Some("current") {
@@ -366,15 +401,23 @@ pub async fn assembly_pg(
             message: "more than 20 target versions".into(),
         });
     }
-    // Resolve branches before touching the vector model/provider. A keyword-only
-    // version remains usable when no embedding service is configured.
+    Ok(targets)
+}
+
+/// Resolve vector targets before touching the embedding provider. A keyword-only
+/// version remains usable when no embedding service is configured.
+async fn assembly_query_vector(
+    pool: &sqlx::PgPool,
+    targets: &[Uuid],
+    query: &str,
+) -> Result<String, SearchError> {
     let mut vector_targets = Vec::new();
-    for version_id in &targets {
+    for version_id in targets {
         let (vector_on, _) = crate::version_indexing_flags(pool, *version_id)
             .await
-            .map_err(|e| SearchError {
+            .map_err(|error| SearchError {
                 code: "INTERNAL",
-                message: e.to_string(),
+                message: error.to_string(),
             })?;
         if vector_on {
             vector_targets.push(*version_id);
@@ -382,66 +425,107 @@ pub async fn assembly_pg(
     }
     let models = crate::embedding_models_for_versions(pool, &vector_targets)
         .await
-        .map_err(|e| SearchError {
+        .map_err(|error| SearchError {
             code: "INTERNAL",
-            message: e.to_string(),
+            message: error.to_string(),
         })?;
     let mut seen: Option<String> = None;
     for (_, model_id) in &models {
         require_same_embedding_model(&mut seen, model_id)?;
     }
-    let qv = query_vector_if_enabled(
+    query_vector_if_enabled(
         !vector_targets.is_empty(),
         seen.as_deref().unwrap_or(""),
-        &query,
-    )?;
+        query,
+    )
+}
+
+struct AssemblySearch<'a> {
+    product_id: Uuid,
+    req: &'a SearchRequest,
+    targets: &'a [Uuid],
+    query: &'a str,
+    query_vector: &'a str,
+}
+
+/// Search four versions at a time. One failed version is a warning; every
+/// version failing is an upstream error. Hits are fused and grouped after.
+async fn collect_assembly_hits(
+    pool: &sqlx::PgPool,
+    search: AssemblySearch<'_>,
+) -> Result<(Vec<Hit>, Vec<String>), SearchError> {
+    let AssemblySearch {
+        product_id,
+        req,
+        targets,
+        query,
+        query_vector,
+    } = search;
     let limit = per_target_limit(req.match_count, targets.len()) as i64;
-    let (vth, kth) = crate::workspace_thresholds_for_product(pool, product_id)
-        .await
-        .unwrap_or((0.15, 0.3));
+    let (vector_threshold, keyword_threshold) =
+        crate::workspace_thresholds_for_product(pool, product_id)
+            .await
+            .unwrap_or((0.15, 0.3));
     let mut hits = Vec::new();
     let mut warnings = Vec::new();
     let mut failed = 0usize;
     for chunk in targets.chunks(4) {
         let mut handles = Vec::new();
-        for vid in chunk {
+        for version_id in chunk {
             let pool = pool.clone();
-            let q = query.clone();
-            let qv = qv.clone();
+            let query = query.to_string();
+            let query_vector = query_vector.to_string();
             let tags = req.tag_ids.clone();
             let wiki = req.expand_wiki;
             let graph = req.expand_graph;
-            let vid = *vid;
+            let version_id = *version_id;
             handles.push(tokio::spawn(async move {
-                let rows = crate::hybrid_search_pg(&pool, vid, &q, &qv, &tags, wiki, limit).await;
+                let rows = crate::hybrid_search_pg(
+                    &pool,
+                    version_id,
+                    &query,
+                    &query_vector,
+                    &tags,
+                    wiki,
+                    limit,
+                )
+                .await;
                 match rows {
                     Ok(rows) => {
-                        let mut h = hits_from_pg_rows(rows, vth, kth);
+                        let mut found =
+                            hits_from_pg_rows(rows, vector_threshold, keyword_threshold);
                         if graph {
-                            h.extend(
-                                graph_hits_for_version(&pool, vid, &q, limit as usize, kth, &tags)
-                                    .await?,
+                            found.extend(
+                                graph_hits_for_version(
+                                    &pool,
+                                    version_id,
+                                    &query,
+                                    limit as usize,
+                                    keyword_threshold,
+                                    &tags,
+                                )
+                                .await?,
                             );
                         }
-                        Ok::<_, SearchError>(h)
+                        Ok::<_, SearchError>(found)
                     }
-                    Err(e) => Err(SearchError {
+                    Err(error) => Err(SearchError {
                         code: "INTERNAL",
-                        message: e.to_string(),
+                        message: error.to_string(),
                     }),
                 }
             }));
         }
-        for h in handles {
-            match h.await {
+        for handle in handles {
+            match handle.await {
                 Ok(Ok(mut got)) => hits.append(&mut got),
-                Ok(Err(e)) => {
+                Ok(Err(error)) => {
                     failed += 1;
-                    warnings.push(e.message);
+                    warnings.push(error.message);
                 }
-                Err(e) => {
+                Err(error) => {
                     failed += 1;
-                    warnings.push(e.to_string());
+                    warnings.push(error.to_string());
                 }
             }
         }
@@ -453,7 +537,7 @@ pub async fn assembly_pg(
         });
     }
     let hits = apply_group_by(fuse_by_chunk_id(hits), &req.group_by, req.match_count);
-    Ok(AssemblyResponse { hits, warnings })
+    Ok((hits, warnings))
 }
 
 fn hits_from_pg_rows(rows: Vec<crate::PgSearchHit>, vth: f64, kth: f64) -> Vec<Hit> {
