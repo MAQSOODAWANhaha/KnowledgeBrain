@@ -647,76 +647,25 @@ pub async fn matching_pg(
     if scoped_lines {
         check_product_line_thresholds_pg(pool, owner_user_id).await?;
     }
-    let rows = if scoped_lines {
-        sqlx::query(
-            "SELECT p.id AS product_id, p.name AS product_name, pv.id AS version_id,
-                    pv.label AS version_label, COALESCE(pv.embedding_model_id, '') AS emb
-             FROM knowledge_products p
-             JOIN knowledge_workspaces w ON w.id = p.workspace_id
-             JOIN knowledge_product_versions pv ON pv.product_id = p.id
-             WHERE COALESCE(w.kind, 'product_line') = 'product_line'
-               AND p.kind = 'product'
-               AND pv.deleted_at IS NULL
-               AND pv.status = 'active'
-               AND ($1 OR pv.id = p.current_version_id)
-               AND w.owner_user_id=$2 AND w.deleted_at IS NULL",
-        )
-        .bind(all_active)
-        .bind(owner_user_id)
-        .fetch_all(pool)
-    } else {
-        sqlx::query(
-            "SELECT p.id AS product_id, p.name AS product_name, pv.id AS version_id,
-                    pv.label AS version_label, COALESCE(pv.embedding_model_id, '') AS emb
-             FROM knowledge_products p
-             JOIN knowledge_product_versions pv ON pv.product_id = p.id
-             WHERE p.workspace_id = $1
-               AND p.kind = 'product'
-               AND pv.deleted_at IS NULL
-               AND pv.status = 'active'
-               AND ($2 OR pv.id = p.current_version_id)",
-        )
-        .bind(workspace_id)
-        .bind(all_active)
-        .fetch_all(pool)
-    }
-    .await
-    .map_err(|e| SearchError {
-        code: "INTERNAL",
-        message: e.to_string(),
-    })?;
-    #[derive(Clone)]
-    struct Ver {
-        product_id: Uuid,
-        product_name: String,
-        version_id: Uuid,
-        version_label: String,
-        emb: String,
-    }
-    let mut versions = Vec::new();
-    for r in rows {
-        use sqlx::Row;
-        let pid: Uuid = r.try_get("product_id").map_err(|e| SearchError {
-            code: "INTERNAL",
-            message: e.to_string(),
-        })?;
-        if !req.product_ids.is_empty() && !req.product_ids.contains(&pid) {
-            continue;
-        }
-        versions.push(Ver {
-            product_id: pid,
-            product_name: r.try_get("product_name").unwrap_or_default(),
-            version_id: r.try_get("version_id").map_err(|e| SearchError {
-                code: "INTERNAL",
-                message: e.to_string(),
-            })?,
-            version_label: r.try_get("version_label").unwrap_or_default(),
-            emb: r.try_get("emb").unwrap_or_default(),
-        });
-    }
+    let versions = load_matching_product_versions(
+        pool,
+        if scoped_lines {
+            MatchingVersionScope::ProductLines {
+                owner_user_id,
+                all_active,
+            }
+        } else {
+            MatchingVersionScope::Workspace {
+                workspace_id,
+                all_active,
+            }
+        },
+        &req.product_ids,
+    )
+    .await?;
     let mut seen: Option<String> = None;
     for version in &versions {
-        require_same_embedding_model(&mut seen, &version.emb)?;
+        require_same_embedding_model(&mut seen, &version.embedding_model_id)?;
     }
     let lib_ids: Vec<Uuid> =
         if !scoped_lines && (req.include_library || requirements.iter().any(|r| r.use_library)) {
@@ -746,7 +695,7 @@ pub async fn matching_pg(
     }
     let mut candidates = Vec::new();
     let mut warnings = Vec::new();
-    let mut by_product: std::collections::HashMap<Uuid, Vec<Ver>> =
+    let mut by_product: std::collections::HashMap<Uuid, Vec<MatchingProductVersion>> =
         std::collections::HashMap::new();
     for v in versions {
         by_product.entry(v.product_id).or_default().push(v);
@@ -771,7 +720,7 @@ pub async fn matching_pg(
                     product_title: &product_title,
                     version_id: version.version_id,
                     version_label: &version.version_label,
-                    embedding_model_id: &version.emb,
+                    embedding_model_id: &version.embedding_model_id,
                 },
                 &requirements,
                 req,
@@ -811,6 +760,100 @@ pub async fn matching_pg(
         clauses: Vec::new(),
         warnings,
     })
+}
+
+struct MatchingProductVersion {
+    product_id: Uuid,
+    product_name: String,
+    version_id: Uuid,
+    version_label: String,
+    embedding_model_id: String,
+}
+
+/// Where `matching_pg` looks for active product versions.
+enum MatchingVersionScope {
+    ProductLines {
+        owner_user_id: Uuid,
+        all_active: bool,
+    },
+    Workspace {
+        workspace_id: Uuid,
+        all_active: bool,
+    },
+}
+
+async fn load_matching_product_versions(
+    pool: &sqlx::PgPool,
+    scope: MatchingVersionScope,
+    product_ids: &[Uuid],
+) -> Result<Vec<MatchingProductVersion>, SearchError> {
+    use sqlx::Row;
+    fn internal(error: sqlx::Error) -> SearchError {
+        SearchError {
+            code: "INTERNAL",
+            message: error.to_string(),
+        }
+    }
+    let rows = match scope {
+        MatchingVersionScope::ProductLines {
+            owner_user_id,
+            all_active,
+        } => {
+            sqlx::query(
+                "SELECT p.id AS product_id, p.name AS product_name, pv.id AS version_id,
+                        pv.label AS version_label, COALESCE(pv.embedding_model_id, '') AS emb
+                 FROM knowledge_products p
+                 JOIN knowledge_workspaces w ON w.id = p.workspace_id
+                 JOIN knowledge_product_versions pv ON pv.product_id = p.id
+                 WHERE COALESCE(w.kind, 'product_line') = 'product_line'
+                   AND p.kind = 'product'
+                   AND pv.deleted_at IS NULL
+                   AND pv.status = 'active'
+                   AND ($1 OR pv.id = p.current_version_id)
+                   AND w.owner_user_id=$2 AND w.deleted_at IS NULL",
+            )
+            .bind(all_active)
+            .bind(owner_user_id)
+            .fetch_all(pool)
+            .await
+        }
+        MatchingVersionScope::Workspace {
+            workspace_id,
+            all_active,
+        } => {
+            sqlx::query(
+                "SELECT p.id AS product_id, p.name AS product_name, pv.id AS version_id,
+                        pv.label AS version_label, COALESCE(pv.embedding_model_id, '') AS emb
+                 FROM knowledge_products p
+                 JOIN knowledge_product_versions pv ON pv.product_id = p.id
+                 WHERE p.workspace_id = $1
+                   AND p.kind = 'product'
+                   AND pv.deleted_at IS NULL
+                   AND pv.status = 'active'
+                   AND ($2 OR pv.id = p.current_version_id)",
+            )
+            .bind(workspace_id)
+            .bind(all_active)
+            .fetch_all(pool)
+            .await
+        }
+    }
+    .map_err(internal)?;
+    let mut versions = Vec::new();
+    for row in rows {
+        let product_id: Uuid = row.try_get("product_id").map_err(internal)?;
+        if !product_ids.is_empty() && !product_ids.contains(&product_id) {
+            continue;
+        }
+        versions.push(MatchingProductVersion {
+            product_id,
+            product_name: row.try_get("product_name").unwrap_or_default(),
+            version_id: row.try_get("version_id").map_err(internal)?,
+            version_label: row.try_get("version_label").unwrap_or_default(),
+            embedding_model_id: row.try_get("emb").unwrap_or_default(),
+        });
+    }
+    Ok(versions)
 }
 
 struct MatchingVersion<'a> {
