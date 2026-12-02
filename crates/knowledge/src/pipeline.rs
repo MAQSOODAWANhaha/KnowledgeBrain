@@ -1,6 +1,6 @@
 //! Production knowledge jobs. Callers pass PgPool; jobs load SQL into DocJob/WikiJob.
 
-use crate::workflow::{self, Work};
+use crate::workflow::{self, ChunkCommit, Work};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -277,12 +277,14 @@ pub async fn run_image(
     workflow::commit_chunks(
         pool,
         &job,
-        attempt,
-        &key,
-        &["image_ocr", "image_caption", "image_ocr_partial"],
-        Some(image_key),
-        &[],
-        outcome.is_ok(),
+        ChunkCommit {
+            attempt,
+            key: &key,
+            types: &["image_ocr", "image_caption", "image_ocr_partial"],
+            image_key: Some(image_key),
+            parent_ids: &[],
+            complete: outcome.is_ok(),
+        },
     )
     .await?;
     outcome?;
@@ -753,12 +755,14 @@ pub async fn run_summary(
     workflow::commit_chunks(
         pool,
         &job,
-        attempt,
-        "summary",
-        &["summary"],
-        None,
-        &[],
-        true,
+        ChunkCommit {
+            attempt,
+            key: "summary",
+            types: &["summary"],
+            image_key: None,
+            parent_ids: &[],
+            complete: true,
+        },
     )
     .await?;
     schedule_semantic_index_for_document_v2(pool, document_id).await
@@ -794,12 +798,14 @@ pub async fn run_questions(
     workflow::commit_chunks(
         pool,
         &job,
-        attempt,
-        &key,
-        &["question"],
-        None,
-        chunk_ids,
-        true,
+        ChunkCommit {
+            attempt,
+            key: &key,
+            types: &["question"],
+            image_key: None,
+            parent_ids: chunk_ids,
+            complete: true,
+        },
     )
     .await?;
     schedule_semantic_index_for_document_v2(pool, document_id).await
@@ -911,12 +917,14 @@ pub async fn run_datatable(pool: &PgPool, document_id: Uuid, attempt: i32) -> Re
     workflow::commit_chunks(
         pool,
         &job,
-        attempt,
-        "datatable",
-        &["table_summary", "table_column"],
-        None,
-        &[],
-        true,
+        ChunkCommit {
+            attempt,
+            key: "datatable",
+            types: &["table_summary", "table_column"],
+            image_key: None,
+            parent_ids: &[],
+            complete: true,
+        },
     )
     .await?;
     Ok(())

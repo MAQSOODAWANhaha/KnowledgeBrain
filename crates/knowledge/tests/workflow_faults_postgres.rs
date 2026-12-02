@@ -202,9 +202,17 @@ async fn queue_failure_keeps_obligation_and_duplicate_summary_has_one_commit() {
     let mut job = DocJob::from_pool(&pool, did).await.unwrap().unwrap();
     job.document.summary_status = SummaryStatus::Completed;
     job.document.description = "durable summary".into();
+    let commit = workflow::ChunkCommit {
+        attempt: 1,
+        key: "summary",
+        types: &["summary"],
+        image_key: None,
+        parent_ids: &[],
+        complete: true,
+    };
     let (left, right) = tokio::join!(
-        workflow::commit_chunks(&pool, &job, 1, "summary", &["summary"], None, &[], true),
-        workflow::commit_chunks(&pool, &job, 1, "summary", &["summary"], None, &[], true)
+        workflow::commit_chunks(&pool, &job, commit),
+        workflow::commit_chunks(&pool, &job, commit)
     );
     assert_eq!(usize::from(left.unwrap()) + usize::from(right.unwrap()), 1);
     let state: (String, i32, String) = sqlx::query_as(

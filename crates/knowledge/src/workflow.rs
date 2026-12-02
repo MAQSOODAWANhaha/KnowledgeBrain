@@ -209,19 +209,33 @@ pub async fn begin_postprocess(
     Ok(true)
 }
 
+/// Selectors for one generated-chunk commit. Empty `parent_ids` matches every
+/// parent; `image_key` is set only for a single image lane.
+#[derive(Clone, Copy)]
+pub struct ChunkCommit<'a> {
+    pub attempt: i32,
+    pub key: &'a str,
+    pub types: &'a [&'a str],
+    pub image_key: Option<&'a str>,
+    pub parent_ids: &'a [Uuid],
+    pub complete: bool,
+}
+
 /// A single commit boundary for generated chunks, metadata and the receipt.
 /// Work is computed in memory first; a stale generation performs zero writes.
-#[allow(clippy::too_many_arguments)] // One atomic commit contract; all selectors are explicit.
 pub async fn commit_chunks(
     pool: &PgPool,
     job: &crate::DocJob,
-    attempt: i32,
-    key: &str,
-    types: &[&str],
-    image_key: Option<&str>,
-    parent_ids: &[Uuid],
-    complete: bool,
+    commit: ChunkCommit<'_>,
 ) -> Result<bool, String> {
+    let ChunkCommit {
+        attempt,
+        key,
+        types,
+        image_key,
+        parent_ids,
+        complete,
+    } = commit;
     let did = job.document.id;
     let chunks: Vec<_> = job
         .chunks
