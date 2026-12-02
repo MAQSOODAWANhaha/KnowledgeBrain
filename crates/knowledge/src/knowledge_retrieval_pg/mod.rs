@@ -147,110 +147,24 @@ impl PostgresKnowledgeRetrievalAdapter {
             policy.max_chunk_bytes,
             policy.max_total_bytes,
         )?;
-        let selected_version_ids = selected_versions.iter().copied().collect::<HashSet<_>>();
-        if selected_version_ids.len() != selected_versions.len()
-            || selected_version_ids.contains(&Uuid::nil())
-        {
-            return Err(KnowledgeRetrievalError::InvalidRequest(
-                "selected versions must be unique, non-nil UUIDs".into(),
-            ));
-        }
-        let rows = sqlx::query(
-            "SELECT c.id AS source_chunk_id,c.content,d.id AS document_id,d.file_name,
-                    p.id AS product_id,pv.id AS product_version_id,w.kind AS workspace_kind
-               FROM knowledge_workspaces w
-               JOIN knowledge_products p ON p.workspace_id=w.id
-               JOIN knowledge_product_versions pv ON pv.product_id=p.id AND p.current_version_id=pv.id
-               LEFT JOIN knowledge_documents d ON d.product_version_id=pv.id
-                AND d.deleted_at IS NULL AND d.parse_status NOT IN ('deleting','deleted','cancelled') AND d.enable_status='enabled' AND d.index_ready
-               LEFT JOIN knowledge_chunks c ON c.document_id=d.id AND c.product_version_id=pv.id AND c.generation=d.active_generation
-                AND octet_length(convert_to(c.content,'UTF8')) <= $3
-              WHERE w.kind=$1 AND pv.status='active' AND pv.deleted_at IS NULL
-                AND (($1='product_line' AND p.kind='product') OR ($1='company' AND p.kind='library'))
-                AND (cardinality($2::uuid[])=0 OR pv.id=ANY($2::uuid[]))
-              ORDER BY p.id,pv.id,d.id,c.id",
+        require_unique_selected_versions(selected_versions)?;
+        let rows = load_lexical_rows(
+            &self.pool,
+            workspace_kind,
+            selected_versions,
+            policy.max_chunk_bytes,
         )
-        .bind(workspace_kind)
-        .bind(selected_versions)
-        .bind(i64::from(policy.max_chunk_bytes))
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|error| KnowledgeRetrievalError::Unavailable(error.to_string()))?;
-
-        let mut ranked = Vec::new();
-        let mut eligible_versions = BTreeMap::new();
-        for row in rows {
-            let product_id = row.get::<Uuid, _>("product_id");
-            let product_version_id = row.get::<Uuid, _>("product_version_id");
-            eligible_versions
-                .entry((product_id, product_version_id))
-                .or_insert_with(|| EligibleEvidenceVersionV1 {
-                    product_id,
-                    product_version_id,
-                    workspace_kind: workspace_kind.to_string(),
-                    frozen_display_name: product_version_id.to_string(),
-                });
-            let Some(chunk_utf8) = row.get::<Option<String>, _>("content") else {
-                continue;
-            };
-            let (Some(document_id), Some(source_chunk_id), Some(file_name)) = (
-                row.get::<Option<Uuid>, _>("document_id"),
-                row.get::<Option<Uuid>, _>("source_chunk_id"),
-                row.get::<Option<String>, _>("file_name"),
-            ) else {
-                return Err(KnowledgeRetrievalError::Unavailable(
-                    "retrieval query returned a partial hit projection".into(),
-                ));
-            };
-            let raw_score = lexical_score(requirement_text, &chunk_utf8);
-            ranked.push(LexicalCandidate {
-                score: raw_score,
-                product_id,
-                product_version_id,
-                document_id,
-                source_chunk_id,
-                file_name,
-                chunk_utf8,
-            });
-        }
-        if !selected_version_ids.is_empty()
-            && eligible_versions
-                .values()
-                .map(|version| version.product_version_id)
-                .collect::<HashSet<_>>()
-                != selected_version_ids
-        {
-            return Err(KnowledgeRetrievalError::InvalidRequest(
-                "selected versions are not the exact current eligible workspace scope".into(),
-            ));
-        }
-        let chosen = take_lexical_hits(ranked, policy);
-        let mut hits = Vec::new();
-        for candidate in chosen {
-            let chunk_byte_length = candidate.chunk_utf8.len() as u64;
-            let chunk_sha256 = hex::encode(Sha256::digest(candidate.chunk_utf8.as_bytes()));
-            hits.push(KnowledgeEvidenceHitV1 {
-                schema_version: KNOWLEDGE_EVIDENCE_SCHEMA_V1,
-                document_id: candidate.document_id,
-                source_chunk_id: candidate.source_chunk_id,
-                product_id: candidate.product_id,
-                product_version_id: candidate.product_version_id,
-                workspace_kind: workspace_kind.to_string(),
-                frozen_document_display_name: candidate.file_name,
-                chunk_utf8: candidate.chunk_utf8,
-                chunk_sha256,
-                chunk_byte_length,
-                quote_start_offset: 0,
-                quote_end_offset: chunk_byte_length,
-                offset_unit: UTF8_BYTE_OFFSET_UNIT.to_string(),
-                retrieval_rank: hits.len() as u32 + 1,
-                retrieval_raw_score: fixed_six(candidate.score),
-                retrieval_contract_version: policy.contract_version.clone(),
-            });
-        }
+        .await?;
+        let scope = fold_lexical_candidates(rows, workspace_kind, requirement_text)?;
+        require_exact_selected_scope(selected_versions, &scope.eligible_versions)?;
+        let hits = lexical_evidence_hits(
+            take_lexical_hits(scope.candidates, policy),
+            workspace_kind,
+            &policy.contract_version,
+        );
         let batch = KnowledgeEvidenceBatchV1 {
             schema_version: KNOWLEDGE_EVIDENCE_SCHEMA_V1,
-            eligible_versions: eligible_versions.into_values().collect(),
+            eligible_versions: scope.eligible_versions.into_values().collect(),
             hits,
         };
         validate_evidence_batch(workspace_kind, &batch, policy)?;
@@ -300,6 +214,156 @@ fn take_lexical_hits(
         }
     }
     chosen
+}
+
+fn require_unique_selected_versions(
+    selected_versions: &[Uuid],
+) -> Result<(), KnowledgeRetrievalError> {
+    let selected_version_ids = selected_versions.iter().copied().collect::<HashSet<_>>();
+    if selected_version_ids.len() != selected_versions.len()
+        || selected_version_ids.contains(&Uuid::nil())
+    {
+        return Err(KnowledgeRetrievalError::InvalidRequest(
+            "selected versions must be unique, non-nil UUIDs".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Current active versions of one workspace kind. An empty selection is every
+/// current version. SQL drops a chunk larger than `max_chunk_bytes`.
+async fn load_lexical_rows(
+    pool: &PgPool,
+    workspace_kind: &str,
+    selected_versions: &[Uuid],
+    max_chunk_bytes: u32,
+) -> Result<Vec<sqlx::postgres::PgRow>, KnowledgeRetrievalError> {
+    sqlx::query(
+        "SELECT c.id AS source_chunk_id,c.content,d.id AS document_id,d.file_name,
+                p.id AS product_id,pv.id AS product_version_id,w.kind AS workspace_kind
+           FROM knowledge_workspaces w
+           JOIN knowledge_products p ON p.workspace_id=w.id
+           JOIN knowledge_product_versions pv ON pv.product_id=p.id AND p.current_version_id=pv.id
+           LEFT JOIN knowledge_documents d ON d.product_version_id=pv.id
+            AND d.deleted_at IS NULL AND d.parse_status NOT IN ('deleting','deleted','cancelled') AND d.enable_status='enabled' AND d.index_ready
+           LEFT JOIN knowledge_chunks c ON c.document_id=d.id AND c.product_version_id=pv.id AND c.generation=d.active_generation
+            AND octet_length(convert_to(c.content,'UTF8')) <= $3
+          WHERE w.kind=$1 AND pv.status='active' AND pv.deleted_at IS NULL
+            AND (($1='product_line' AND p.kind='product') OR ($1='company' AND p.kind='library'))
+            AND (cardinality($2::uuid[])=0 OR pv.id=ANY($2::uuid[]))
+          ORDER BY p.id,pv.id,d.id,c.id",
+    )
+    .bind(workspace_kind)
+    .bind(selected_versions)
+    .bind(i64::from(max_chunk_bytes))
+    .fetch_all(pool)
+    .await
+    .map_err(|error| KnowledgeRetrievalError::Unavailable(error.to_string()))
+}
+
+/// Eligible versions plus scored chunks. A version with no chunk is still
+/// eligible. A chunk missing its document projection is a broken query.
+struct LexicalScope {
+    eligible_versions: BTreeMap<(Uuid, Uuid), EligibleEvidenceVersionV1>,
+    candidates: Vec<LexicalCandidate>,
+}
+
+fn fold_lexical_candidates(
+    rows: Vec<sqlx::postgres::PgRow>,
+    workspace_kind: &str,
+    requirement_text: &str,
+) -> Result<LexicalScope, KnowledgeRetrievalError> {
+    let mut candidates = Vec::new();
+    let mut eligible_versions = BTreeMap::new();
+    for row in rows {
+        let product_id = row.get::<Uuid, _>("product_id");
+        let product_version_id = row.get::<Uuid, _>("product_version_id");
+        eligible_versions
+            .entry((product_id, product_version_id))
+            .or_insert_with(|| EligibleEvidenceVersionV1 {
+                product_id,
+                product_version_id,
+                workspace_kind: workspace_kind.to_string(),
+                frozen_display_name: product_version_id.to_string(),
+            });
+        let Some(chunk_utf8) = row.get::<Option<String>, _>("content") else {
+            continue;
+        };
+        let (Some(document_id), Some(source_chunk_id), Some(file_name)) = (
+            row.get::<Option<Uuid>, _>("document_id"),
+            row.get::<Option<Uuid>, _>("source_chunk_id"),
+            row.get::<Option<String>, _>("file_name"),
+        ) else {
+            return Err(KnowledgeRetrievalError::Unavailable(
+                "retrieval query returned a partial hit projection".into(),
+            ));
+        };
+        candidates.push(LexicalCandidate {
+            score: lexical_score(requirement_text, &chunk_utf8),
+            product_id,
+            product_version_id,
+            document_id,
+            source_chunk_id,
+            file_name,
+            chunk_utf8,
+        });
+    }
+    Ok(LexicalScope {
+        eligible_versions,
+        candidates,
+    })
+}
+
+/// A non-empty selection must be exactly the eligible set, not a subset.
+fn require_exact_selected_scope(
+    selected_versions: &[Uuid],
+    eligible_versions: &BTreeMap<(Uuid, Uuid), EligibleEvidenceVersionV1>,
+) -> Result<(), KnowledgeRetrievalError> {
+    let selected_version_ids = selected_versions.iter().copied().collect::<HashSet<_>>();
+    if !selected_version_ids.is_empty()
+        && eligible_versions
+            .values()
+            .map(|version| version.product_version_id)
+            .collect::<HashSet<_>>()
+            != selected_version_ids
+    {
+        return Err(KnowledgeRetrievalError::InvalidRequest(
+            "selected versions are not the exact current eligible workspace scope".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Ranks are 1-based and follow the order `take_lexical_hits` already chose.
+fn lexical_evidence_hits(
+    chosen: Vec<LexicalCandidate>,
+    workspace_kind: &str,
+    contract_version: &str,
+) -> Vec<KnowledgeEvidenceHitV1> {
+    let mut hits = Vec::new();
+    for candidate in chosen {
+        let chunk_byte_length = candidate.chunk_utf8.len() as u64;
+        let chunk_sha256 = hex::encode(Sha256::digest(candidate.chunk_utf8.as_bytes()));
+        hits.push(KnowledgeEvidenceHitV1 {
+            schema_version: KNOWLEDGE_EVIDENCE_SCHEMA_V1,
+            document_id: candidate.document_id,
+            source_chunk_id: candidate.source_chunk_id,
+            product_id: candidate.product_id,
+            product_version_id: candidate.product_version_id,
+            workspace_kind: workspace_kind.to_string(),
+            frozen_document_display_name: candidate.file_name,
+            chunk_utf8: candidate.chunk_utf8,
+            chunk_sha256,
+            chunk_byte_length,
+            quote_start_offset: 0,
+            quote_end_offset: chunk_byte_length,
+            offset_unit: UTF8_BYTE_OFFSET_UNIT.to_string(),
+            retrieval_rank: hits.len() as u32 + 1,
+            retrieval_raw_score: fixed_six(candidate.score),
+            retrieval_contract_version: contract_version.to_string(),
+        });
+    }
+    hits
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -570,7 +634,6 @@ impl PostgresKnowledgeRetrievalAdapter {
             selected_versions,
             requirement_text,
         } = scope;
-        let selected_version_ids = selected_versions.iter().copied().collect::<HashSet<_>>();
         let trusted_types = ["text", "parent_text", "image_ocr"];
         let rows = sqlx::query(
             "SELECT c.id AS source_chunk_id,c.content,c.chunk_type,
@@ -646,17 +709,7 @@ impl PostgresKnowledgeRetrievalAdapter {
                 source_type,
             });
         }
-        if !selected_version_ids.is_empty()
-            && eligible_versions
-                .values()
-                .map(|version| version.product_version_id)
-                .collect::<HashSet<_>>()
-                != selected_version_ids
-        {
-            return Err(KnowledgeRetrievalError::InvalidRequest(
-                "selected versions are not the exact current eligible workspace scope".into(),
-            ));
-        }
+        require_exact_selected_scope(selected_versions, &eligible_versions)?;
         Ok(ExactScopeRows {
             eligible_versions,
             candidates,
