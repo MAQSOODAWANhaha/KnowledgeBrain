@@ -787,47 +787,69 @@ fn reduce_grouped(
 }
 
 fn run_reduce_job(model: &str, job: &ReduceJob) -> Option<ReducePatch> {
-    let mut summary_u = None;
+    let (summary, additions, retracts) = classify_reduce_updates(&job.updates);
+    // A summary update is the whole page; additions and retractions are not merged in.
+    if let Some(summary) = summary {
+        return Some(reduce_summary_patch(job, summary));
+    }
+    reduce_merged_page(model, job, &additions, &retracts)
+}
+
+/// The last summary update wins when one job carries more than one.
+fn classify_reduce_updates(
+    updates: &[SlugUpdate],
+) -> (Option<&SlugUpdate>, Vec<&SlugUpdate>, Vec<&SlugUpdate>) {
+    let mut summary = None;
     let mut additions = Vec::new();
     let mut retracts = Vec::new();
-    for u in &job.updates {
-        match u.update_type.as_str() {
-            t if t == PAGE_SUMMARY => summary_u = Some(u),
-            "retract" | "retractStale" => retracts.push(u),
-            _ => additions.push(u),
+    for update in updates {
+        match update.update_type.as_str() {
+            kind if kind == PAGE_SUMMARY => summary = Some(update),
+            "retract" | "retractStale" => retracts.push(update),
+            _ => additions.push(update),
         }
     }
-    if let Some(sum) = summary_u {
-        let content = if !sum.summary_body.is_empty() {
-            sum.summary_body.clone()
-        } else {
-            format!("# {}\n", sum.title)
-        };
-        let lede = if !sum.summary_line.is_empty() {
-            sum.summary_line.clone()
-        } else {
-            first_lede(&content)
-        };
-        let mut source_refs = job
-            .existing
-            .as_ref()
-            .map(|p| p.source_refs.clone())
-            .unwrap_or_default();
-        if !source_refs.contains(&sum.document_id) {
-            source_refs.push(sum.document_id);
-        }
-        return Some(ReducePatch {
-            slug: job.slug.clone(),
-            title: sum.title.clone(),
-            page_type: PAGE_SUMMARY.into(),
-            content,
-            summary: lede,
-            aliases: Vec::new(),
-            source_refs,
-            chunk_refs: Vec::new(),
-            owner_doc: sum.document_id,
-        });
+    (summary, additions, retracts)
+}
+
+fn reduce_summary_patch(job: &ReduceJob, summary: &SlugUpdate) -> ReducePatch {
+    let content = if !summary.summary_body.is_empty() {
+        summary.summary_body.clone()
+    } else {
+        format!("# {}\n", summary.title)
+    };
+    let lede = if !summary.summary_line.is_empty() {
+        summary.summary_line.clone()
+    } else {
+        first_lede(&content)
+    };
+    let mut source_refs = job
+        .existing
+        .as_ref()
+        .map(|page| page.source_refs.clone())
+        .unwrap_or_default();
+    if !source_refs.contains(&summary.document_id) {
+        source_refs.push(summary.document_id);
     }
+    ReducePatch {
+        slug: job.slug.clone(),
+        title: summary.title.clone(),
+        page_type: PAGE_SUMMARY.into(),
+        content,
+        summary: lede,
+        aliases: Vec::new(),
+        source_refs,
+        chunk_refs: Vec::new(),
+        owner_doc: summary.document_id,
+    }
+}
+
+fn reduce_merged_page(
+    model: &str,
+    job: &ReduceJob,
+    additions: &[&SlugUpdate],
+    retracts: &[&SlugUpdate],
+) -> Option<ReducePatch> {
     if additions.is_empty() && retracts.is_empty() {
         return None;
     }
@@ -838,17 +860,17 @@ fn run_reduce_job(model: &str, job: &ReduceJob) -> Option<ReducePatch> {
     let mut aliases = job
         .existing
         .as_ref()
-        .map(|p| p.aliases.clone())
+        .map(|page| page.aliases.clone())
         .unwrap_or_default();
     let mut source_refs = job
         .existing
         .as_ref()
-        .map(|p| p.source_refs.clone())
+        .map(|page| page.source_refs.clone())
         .unwrap_or_default();
     let mut chunk_refs = job
         .existing
         .as_ref()
-        .map(|p| p.chunk_refs.clone())
+        .map(|page| page.chunk_refs.clone())
         .unwrap_or_default();
     if !retracts.is_empty() {
         // Surviving-source additions below rebuild this set without retaining any
@@ -856,57 +878,57 @@ fn run_reduce_job(model: &str, job: &ReduceJob) -> Option<ReducePatch> {
         chunk_refs.clear();
     }
     let retract_ids: std::collections::HashSet<Uuid> =
-        retracts.iter().map(|u| u.document_id).collect();
+        retracts.iter().map(|update| update.document_id).collect();
     source_refs.retain(|id| !retract_ids.contains(id));
     let mut about = String::new();
     let mut details = String::new();
     let mut title = job
         .existing
         .as_ref()
-        .map(|p| p.title.clone())
+        .map(|page| page.title.clone())
         .unwrap_or_default();
     let mut page_type = job
         .existing
         .as_ref()
-        .map(|p| p.page_type.clone())
+        .map(|page| page.page_type.clone())
         .unwrap_or_default();
     let mut cited: Vec<&Chunk> = Vec::new();
     let mut deleted = String::new();
-    for u in &retracts {
-        if !u.retract_content.is_empty() {
+    for update in retracts {
+        if !update.retract_content.is_empty() {
             deleted.push_str(&format!(
                 "<document>\n<title>{}</title>\n<content>\n{}\n</content>\n</document>\n",
-                u.doc_title, u.retract_content
+                update.doc_title, update.retract_content
             ));
         }
     }
-    for u in &additions {
+    for update in additions {
         if title.is_empty() {
-            title = u.title.clone();
+            title = update.title.clone();
         }
         if page_type.is_empty() {
-            page_type = u.update_type.clone();
+            page_type = update.update_type.clone();
         }
-        if about.len() < u.about.len() {
-            about = u.about.clone();
+        if about.len() < update.about.len() {
+            about = update.about.clone();
         }
-        if details.len() < u.details.len() {
-            details = u.details.clone();
+        if details.len() < update.details.len() {
+            details = update.details.clone();
         }
-        for a in &u.aliases {
-            if !aliases.iter().any(|x| x == a) {
-                aliases.push(a.clone());
+        for alias in &update.aliases {
+            if !aliases.iter().any(|existing| existing == alias) {
+                aliases.push(alias.clone());
             }
         }
-        if !source_refs.contains(&u.document_id) {
-            source_refs.push(u.document_id);
+        if !source_refs.contains(&update.document_id) {
+            source_refs.push(update.document_id);
         }
-        for id in &u.chunk_ids {
+        for id in &update.chunk_ids {
             if !chunk_refs.contains(id) {
                 chunk_refs.push(*id);
             }
-            if let Some(ch) = job.chunks.iter().find(|c| c.id == *id) {
-                cited.push(ch);
+            if let Some(chunk) = job.chunks.iter().find(|chunk| chunk.id == *id) {
+                cited.push(chunk);
             }
         }
     }
@@ -919,7 +941,7 @@ fn run_reduce_job(model: &str, job: &ReduceJob) -> Option<ReducePatch> {
     let existing = job
         .existing
         .as_ref()
-        .map(|p| p.content.as_str())
+        .map(|page| page.content.as_str())
         .unwrap_or("");
     let (content, lede) = reduce_page(taxonomy::ReduceInput {
         model,
