@@ -1027,6 +1027,114 @@ async fn load_sources(
         .collect())
 }
 
+/// Keyword ranks for live indexed chunks. An empty token stream matches nothing.
+const KEYWORD_RANK_SQL: &str = "\
+WITH prepared AS (SELECT $3::text AS stream),
+query_value AS (
+    SELECT CASE WHEN stream = '' THEN NULL::tsquery
+                ELSE to_tsquery('simple', replace(stream, ' ', ' | '))
+           END AS value
+      FROM prepared
+),
+scored AS (
+    SELECT c.id, p.id AS product_id, c.product_version_id, c.document_id,
+           floor(least(1.0::real, greatest(0.0::real, ts_rank_cd(k.tsv, q.value, 32))) * 1000000)::bigint AS score
+      FROM query_value q
+      JOIN knowledge_chunks c ON true
+      JOIN knowledge_documents d
+        ON d.id = c.document_id AND d.product_version_id = c.product_version_id
+      JOIN knowledge_product_versions pv ON pv.id = c.product_version_id
+      JOIN knowledge_products p ON p.id = pv.product_id
+      JOIN knowledge_workspaces w ON w.id = p.workspace_id
+      JOIN knowledge_chunk_keyword_indexes k
+        ON k.chunk_id = c.id AND k.tokenizer = $4 AND k.tokenizer_version = $5
+     WHERE q.value IS NOT NULL
+       AND w.kind = $1
+       AND c.product_version_id = ANY($2::uuid[])
+       AND d.deleted_at IS NULL
+       AND d.parse_status NOT IN ('deleting', 'deleted', 'cancelled')
+       AND c.generation = d.active_generation
+       AND d.enable_status = 'enabled'
+       AND d.index_ready
+       AND c.chunk_type = ANY($8::text[])
+       AND (c.chunk_type <> 'image_ocr' OR EXISTS (
+            SELECT 1 FROM knowledge_image_chunk_links mapping WHERE mapping.chunk_id = c.id))
+       AND k.tsv @@ q.value
+),
+chosen AS (
+    SELECT *, row_number() OVER (
+        ORDER BY score DESC, product_id, product_version_id, document_id, id
+    ) AS rank
+      FROM scored
+     WHERE score >= $6
+)
+SELECT id, rank FROM chosen WHERE rank <= $7 ORDER BY rank";
+
+/// Counts non-finite cosine distances. Any hit fails the vector channel.
+const NON_FINITE_DISTANCE_SQL: &str = "\
+SELECT count(*)
+  FROM knowledge_chunks c
+  JOIN knowledge_documents d
+    ON d.id = c.document_id AND d.product_version_id = c.product_version_id
+  JOIN knowledge_product_versions pv ON pv.id = c.product_version_id
+  JOIN knowledge_products p ON p.id = pv.product_id
+  JOIN knowledge_workspaces w ON w.id = p.workspace_id
+  JOIN knowledge_chunk_vector_indexes v
+    ON v.chunk_id = c.id
+   AND v.product_version_id = c.product_version_id
+   AND v.embedding_revision_sha256 = $4
+ WHERE w.kind = $1
+   AND c.product_version_id = ANY($2::uuid[])
+   AND d.deleted_at IS NULL
+   AND d.parse_status NOT IN ('deleting', 'deleted', 'cancelled')
+   AND c.generation = d.active_generation
+   AND d.enable_status = 'enabled'
+   AND d.index_ready
+   AND c.chunk_type = ANY($5::text[])
+   AND (c.chunk_type <> 'image_ocr' OR EXISTS (
+        SELECT 1 FROM knowledge_image_chunk_links mapping WHERE mapping.chunk_id = c.id))
+   AND ((v.embedding <=> CAST($3 AS vector))::float8)::text IN ('NaN', 'Infinity', '-Infinity')";
+
+/// Vector ranks for the same live chunks. Finite distances only; caller rejects NaN first.
+const VECTOR_RANK_SQL: &str = "\
+WITH distances AS (
+    SELECT c.id, p.id AS product_id, c.product_version_id, c.document_id,
+           (v.embedding <=> CAST($3 AS vector))::float8 AS distance
+      FROM knowledge_chunks c
+      JOIN knowledge_documents d
+        ON d.id = c.document_id AND d.product_version_id = c.product_version_id
+      JOIN knowledge_product_versions pv ON pv.id = c.product_version_id
+      JOIN knowledge_products p ON p.id = pv.product_id
+      JOIN knowledge_workspaces w ON w.id = p.workspace_id
+      JOIN knowledge_chunk_vector_indexes v
+        ON v.chunk_id = c.id
+       AND v.product_version_id = c.product_version_id
+       AND v.embedding_revision_sha256 = $4
+     WHERE w.kind = $1
+       AND c.product_version_id = ANY($2::uuid[])
+       AND d.deleted_at IS NULL
+       AND d.parse_status NOT IN ('deleting', 'deleted', 'cancelled')
+       AND c.generation = d.active_generation
+       AND d.enable_status = 'enabled'
+       AND d.index_ready
+       AND c.chunk_type = ANY($7::text[])
+       AND (c.chunk_type <> 'image_ocr' OR EXISTS (
+            SELECT 1 FROM knowledge_image_chunk_links mapping WHERE mapping.chunk_id = c.id))
+),
+scored AS (
+    SELECT *, floor(least(1.0::float8, greatest(0.0::float8, 1.0 - distance)) * 1000000)::bigint AS score
+      FROM distances
+     WHERE distance::text NOT IN ('NaN', 'Infinity', '-Infinity')
+),
+chosen AS (
+    SELECT *, row_number() OVER (
+        ORDER BY score DESC, product_id, product_version_id, document_id, id
+    ) AS rank
+      FROM scored
+     WHERE score >= $5
+)
+SELECT id, rank FROM chosen WHERE rank <= $6 ORDER BY rank";
+
 async fn keyword_ranks(
     tx: &mut Transaction<'_, Postgres>,
     workspace_kind: &str,
@@ -1034,32 +1142,19 @@ async fn keyword_ranks(
     query: &str,
     policy: &RetrievalPolicyV2,
 ) -> Result<HashMap<Uuid, u32>, KnowledgeRetrievalError> {
-    let rows=sqlx::query(
-        "WITH prepared AS (SELECT $3::text AS stream),
-         query_value AS (SELECT CASE WHEN stream='' THEN NULL::tsquery ELSE to_tsquery('simple',replace(stream,' ',' | ')) END AS value FROM prepared),
-         scored AS (SELECT c.id,p.id AS product_id,c.product_version_id,c.document_id,
-                    floor(least(1.0::real,greatest(0.0::real,ts_rank_cd(k.tsv,q.value,32)))*1000000)::bigint AS score
-           FROM query_value q JOIN knowledge_chunks c ON true JOIN knowledge_documents d ON d.id=c.document_id AND d.product_version_id=c.product_version_id
-           JOIN knowledge_product_versions pv ON pv.id=c.product_version_id JOIN knowledge_products p ON p.id=pv.product_id JOIN knowledge_workspaces w ON w.id=p.workspace_id
-           JOIN knowledge_chunk_keyword_indexes k ON k.chunk_id=c.id AND k.tokenizer=$4 AND k.tokenizer_version=$5
-          WHERE q.value IS NOT NULL AND w.kind=$1 AND c.product_version_id=ANY($2::uuid[]) AND d.deleted_at IS NULL AND d.parse_status NOT IN ('deleting','deleted','cancelled') AND c.generation=d.active_generation
-            AND d.enable_status='enabled' AND d.index_ready AND c.chunk_type=ANY($8::text[])
-AND (c.chunk_type<>'image_ocr' OR EXISTS (SELECT 1 FROM knowledge_image_chunk_links mapping WHERE mapping.chunk_id=c.id))
-AND k.tsv @@ q.value),
-         chosen AS (SELECT *,row_number() OVER(ORDER BY score DESC,product_id,product_version_id,document_id,id) AS rank FROM scored WHERE score >= $6)
-         SELECT id,rank FROM chosen WHERE rank <= $7 ORDER BY rank"
-    ).bind(workspace_kind).bind(versions).bind(crate::index::keyword_token_stream_v2(query)).bind(&policy.keyword.tokenizer).bind(&policy.keyword.tokenizer_version)
-      .bind(i64::from(policy.keyword.threshold_millionths)).bind(i64::from(policy.keyword.top_k)).bind(SIGNAL_TYPES.as_slice())
-      .fetch_all(&mut **tx).await.map_err(db)?;
-    rows.into_iter()
-        .map(|row| {
-            Ok((
-                row.get("id"),
-                u32::try_from(row.get::<i64, _>("rank"))
-                    .map_err(|_| integrity("keyword rank overflow"))?,
-            ))
-        })
-        .collect()
+    let rows = sqlx::query(KEYWORD_RANK_SQL)
+        .bind(workspace_kind)
+        .bind(versions)
+        .bind(crate::index::keyword_token_stream_v2(query))
+        .bind(&policy.keyword.tokenizer)
+        .bind(&policy.keyword.tokenizer_version)
+        .bind(i64::from(policy.keyword.threshold_millionths))
+        .bind(i64::from(policy.keyword.top_k))
+        .bind(SIGNAL_TYPES.as_slice())
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(db)?;
+    channel_ranks(rows, "keyword rank overflow")
 }
 
 async fn vector_ranks(
@@ -1069,52 +1164,53 @@ async fn vector_ranks(
     query_vector: &str,
     policy: &RetrievalPolicyV2,
 ) -> Result<HashMap<Uuid, u32>, KnowledgeRetrievalError> {
-    let invalid_distance_count: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM knowledge_chunks c
-           JOIN knowledge_documents d ON d.id=c.document_id AND d.product_version_id=c.product_version_id
-           JOIN knowledge_product_versions pv ON pv.id=c.product_version_id
-           JOIN knowledge_products p ON p.id=pv.product_id JOIN knowledge_workspaces w ON w.id=p.workspace_id
-           JOIN knowledge_chunk_vector_indexes v ON v.chunk_id=c.id
-            AND v.product_version_id=c.product_version_id
-            AND v.embedding_revision_sha256=$4
-          WHERE w.kind=$1 AND c.product_version_id=ANY($2::uuid[]) AND d.deleted_at IS NULL AND d.parse_status NOT IN ('deleting','deleted','cancelled') AND c.generation=d.active_generation
-            AND d.enable_status='enabled' AND d.index_ready AND c.chunk_type=ANY($5::text[])
-            AND (c.chunk_type<>'image_ocr' OR EXISTS (SELECT 1 FROM knowledge_image_chunk_links mapping WHERE mapping.chunk_id=c.id))
-            AND ((v.embedding <=> CAST($3 AS vector))::float8)::text IN ('NaN','Infinity','-Infinity')",
-    )
-    .bind(workspace_kind)
-    .bind(versions)
-    .bind(query_vector)
-    .bind(&policy.embedding.model_revision_sha256)
-    .bind(SIGNAL_TYPES.as_slice())
-    .fetch_one(&mut **tx)
-    .await
-    .map_err(db)?;
+    reject_non_finite_vector_distances(tx, workspace_kind, versions, query_vector, policy).await?;
+    let rows = sqlx::query(VECTOR_RANK_SQL)
+        .bind(workspace_kind)
+        .bind(versions)
+        .bind(query_vector)
+        .bind(&policy.embedding.model_revision_sha256)
+        .bind(i64::from(policy.embedding.threshold_millionths))
+        .bind(i64::from(policy.embedding.top_k))
+        .bind(SIGNAL_TYPES.as_slice())
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(db)?;
+    channel_ranks(rows, "vector rank overflow")
+}
+
+/// A non-finite cosine distance is not a low score. It fails the vector channel.
+async fn reject_non_finite_vector_distances(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_kind: &str,
+    versions: &[Uuid],
+    query_vector: &str,
+    policy: &RetrievalPolicyV2,
+) -> Result<(), KnowledgeRetrievalError> {
+    let invalid_distance_count: i64 = sqlx::query_scalar(NON_FINITE_DISTANCE_SQL)
+        .bind(workspace_kind)
+        .bind(versions)
+        .bind(query_vector)
+        .bind(&policy.embedding.model_revision_sha256)
+        .bind(SIGNAL_TYPES.as_slice())
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(db)?;
     if invalid_distance_count != 0 {
         return Err(integrity("non-finite V2 cosine distance"));
     }
-    let rows=sqlx::query(
-        "WITH distances AS (SELECT c.id,p.id AS product_id,c.product_version_id,c.document_id,(v.embedding <=> CAST($3 AS vector))::float8 AS distance
-           FROM knowledge_chunks c JOIN knowledge_documents d ON d.id=c.document_id AND d.product_version_id=c.product_version_id
-           JOIN knowledge_product_versions pv ON pv.id=c.product_version_id JOIN knowledge_products p ON p.id=pv.product_id JOIN knowledge_workspaces w ON w.id=p.workspace_id
-           JOIN knowledge_chunk_vector_indexes v ON v.chunk_id=c.id
-            AND v.product_version_id=c.product_version_id
-            AND v.embedding_revision_sha256=$4
-          WHERE w.kind=$1 AND c.product_version_id=ANY($2::uuid[]) AND d.deleted_at IS NULL AND d.parse_status NOT IN ('deleting','deleted','cancelled') AND c.generation=d.active_generation AND d.enable_status='enabled' AND d.index_ready AND c.chunk_type=ANY($7::text[])
-AND (c.chunk_type<>'image_ocr' OR EXISTS (SELECT 1 FROM knowledge_image_chunk_links mapping WHERE mapping.chunk_id=c.id))),
-         scored AS (SELECT *,floor(least(1.0::float8,greatest(0.0::float8,1.0-distance))*1000000)::bigint AS score FROM distances
-                    WHERE distance::text NOT IN ('NaN','Infinity','-Infinity')),
-         chosen AS (SELECT *,row_number() OVER(ORDER BY score DESC,product_id,product_version_id,document_id,id) AS rank FROM scored WHERE score >= $5)
-         SELECT id,rank FROM chosen WHERE rank <= $6 ORDER BY rank"
-    ).bind(workspace_kind).bind(versions).bind(query_vector).bind(&policy.embedding.model_revision_sha256)
-      .bind(i64::from(policy.embedding.threshold_millionths)).bind(i64::from(policy.embedding.top_k)).bind(SIGNAL_TYPES.as_slice())
-      .fetch_all(&mut **tx).await.map_err(db)?;
+    Ok(())
+}
+
+fn channel_ranks(
+    rows: Vec<sqlx::postgres::PgRow>,
+    overflow: &str,
+) -> Result<HashMap<Uuid, u32>, KnowledgeRetrievalError> {
     rows.into_iter()
         .map(|row| {
             Ok((
                 row.get("id"),
-                u32::try_from(row.get::<i64, _>("rank"))
-                    .map_err(|_| integrity("vector rank overflow"))?,
+                u32::try_from(row.get::<i64, _>("rank")).map_err(|_| integrity(overflow))?,
             ))
         })
         .collect()
