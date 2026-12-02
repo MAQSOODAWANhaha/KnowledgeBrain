@@ -162,16 +162,42 @@ impl FrozenRetrievalPolicyIdentityV1 {
     }
 
     pub fn validate(&self) -> Result<RetrievalPolicyIdentityV1, String> {
+        // Envelope, policy, embedding, rerank, then scope. A later digest is
+        // not checked once an earlier gate has already failed.
+        self.require_exact_frozen_identity()?;
+        let policy = self.decoded_frozen_policy()?;
+        self.require_frozen_policy_identity(&policy)?;
+        self.require_frozen_embedding_identity(&policy)?;
+        self.require_frozen_rerank_identity(&policy)?;
+        self.require_sorted_eligible_scope()?;
+        Ok(RetrievalPolicyIdentityV1 {
+            contract_version: self.contract_version.clone(),
+            policy_sha256: self.policy_sha256.clone(),
+            max_hits: self.max_hits,
+            max_chunk_bytes: self.max_chunk_bytes,
+            max_total_bytes: self.max_total_bytes,
+        })
+    }
+
+    fn require_exact_frozen_identity(&self) -> Result<(), String> {
         if self.schema_version != 1 || self.mode != "exact" {
             return Err(
                 "CONTENT_RETRIEVAL_INVALID_POLICY: invalid frozen retrieval identity".into(),
             );
         }
+        Ok(())
+    }
+
+    fn decoded_frozen_policy(&self) -> Result<RetrievalPolicyV2, String> {
         let policy: RetrievalPolicyV2 = serde_json::from_str(&self.canonical_policy_utf8)
             .map_err(|error| format!("CONTENT_RETRIEVAL_INVALID_POLICY: policy JSON: {error}"))?;
         policy
             .validate()
             .map_err(|error| format!("CONTENT_RETRIEVAL_INVALID_POLICY: {error}"))?;
+        Ok(policy)
+    }
+
+    fn require_frozen_policy_identity(&self, policy: &RetrievalPolicyV2) -> Result<(), String> {
         if policy.sha256().map_err(|error| error.to_string())? != self.policy_sha256
             || policy.contract_version != self.contract_version
             || policy.request_quotas.max_hits != self.max_hits
@@ -182,6 +208,10 @@ impl FrozenRetrievalPolicyIdentityV1 {
                 "CONTENT_RETRIEVAL_DIGEST_MISMATCH: frozen policy identity mismatch".into(),
             );
         }
+        Ok(())
+    }
+
+    fn require_frozen_embedding_identity(&self, policy: &RetrievalPolicyV2) -> Result<(), String> {
         let embedding: EmbeddingRevisionV2 =
             serde_json::from_str(&self.canonical_embedding_revision_utf8).map_err(|error| {
                 format!("CONTENT_RETRIEVAL_INVALID_POLICY: embedding JSON: {error}")
@@ -192,6 +222,10 @@ impl FrozenRetrievalPolicyIdentityV1 {
         {
             return Err("CONTENT_RETRIEVAL_DIGEST_MISMATCH: embedding identity mismatch".into());
         }
+        Ok(())
+    }
+
+    fn require_frozen_rerank_identity(&self, policy: &RetrievalPolicyV2) -> Result<(), String> {
         let rerank: RerankRevisionV2 = serde_json::from_str(&self.canonical_rerank_revision_utf8)
             .map_err(|error| {
             format!("CONTENT_RETRIEVAL_INVALID_POLICY: rerank JSON: {error}")
@@ -202,14 +236,13 @@ impl FrozenRetrievalPolicyIdentityV1 {
         {
             return Err("CONTENT_RETRIEVAL_DIGEST_MISMATCH: rerank identity mismatch".into());
         }
-        if self
-            .product_version_ids
-            .windows(2)
-            .any(|pair| pair[0] >= pair[1])
-            || self
-                .library_version_ids
-                .windows(2)
-                .any(|pair| pair[0] >= pair[1])
+        Ok(())
+    }
+
+    fn require_sorted_eligible_scope(&self) -> Result<(), String> {
+        let unsorted = |ids: &[Uuid]| ids.windows(2).any(|pair| pair[0] >= pair[1]);
+        if unsorted(&self.product_version_ids)
+            || unsorted(&self.library_version_ids)
             || Self::eligible_scope_sha256_for(
                 &self.product_version_ids,
                 &self.library_version_ids,
@@ -217,13 +250,7 @@ impl FrozenRetrievalPolicyIdentityV1 {
         {
             return Err("CONTENT_RETRIEVAL_DIGEST_MISMATCH: eligible scope mismatch".into());
         }
-        Ok(RetrievalPolicyIdentityV1 {
-            contract_version: self.contract_version.clone(),
-            policy_sha256: self.policy_sha256.clone(),
-            max_hits: self.max_hits,
-            max_chunk_bytes: self.max_chunk_bytes,
-            max_total_bytes: self.max_total_bytes,
-        })
+        Ok(())
     }
 }
 
