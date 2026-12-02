@@ -52,7 +52,6 @@ pub fn generate_summary_on_job(
     job_attempt: i32,
     fallback: bool,
 ) -> Result<SummaryOutcome, String> {
-    let document_id = job.document.id;
     let doc = job.document.clone();
     if attempt_superseded(doc.attempt, job_attempt) {
         return Ok(SummaryOutcome::Superseded);
@@ -63,6 +62,29 @@ pub fn generate_summary_on_job(
     }
     let version = job.version.clone();
     job.document.summary_status = SummaryStatus::Processing;
+    let source = summary_source(job);
+    if real_text_rune_count(&source.body) < MIN_SUMMARY_RUNES {
+        return Ok(reject_short_summary(job));
+    }
+    let SummaryText::Ready(summary) = summary_text(job, &source, &version, fallback)? else {
+        return Ok(SummaryOutcome::Done);
+    };
+    write_summary_chunk(job, &doc, &version, summary, source.parent_id)?;
+    Ok(SummaryOutcome::Done)
+}
+
+struct SummarySource {
+    parent_id: Option<Uuid>,
+    texts: Vec<Chunk>,
+    body: String,
+}
+
+enum SummaryText {
+    Ready(String),
+    Finished,
+}
+
+fn summary_source(job: &DocJob) -> SummarySource {
     let mut texts: Vec<_> = job
         .chunks
         .values()
@@ -70,66 +92,110 @@ pub fn generate_summary_on_job(
         .cloned()
         .collect();
     texts.sort_by_key(|c| c.start_at);
-    let parent_id = texts.first().map(|c| c.id);
-    let mut body = assemble_by_start_at(&texts);
-    body = sample_long_content(&body, SUMMARY_MAX_INPUT);
+    let body = summary_body(job, &texts);
+    SummarySource {
+        parent_id: texts.first().map(|c| c.id),
+        texts,
+        body,
+    }
+}
+
+/// Sampled text in start order. Image OCR and captions are appended only when
+/// that sample is shorter than an image-dominated document.
+fn summary_body(job: &DocJob, texts: &[Chunk]) -> String {
+    let mut body = sample_long_content(&assemble_by_start_at(texts), SUMMARY_MAX_INPUT);
     if real_text_rune_count(&body) < IMAGE_DOMINATED_RUNES {
-        let extra: String = job
-            .chunks
-            .values()
-            .filter(|c| matches!(c.chunk_type.as_str(), "image_ocr" | "image_caption"))
-            .map(|c| {
-                if c.chunk_type == "image_ocr" {
-                    format!("<image_ocr>{}</image_ocr>", c.content)
-                } else {
-                    format!("<image_caption>{}</image_caption>", c.content)
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        body.push_str(&extra);
+        body.push_str(&image_summary_lines(job));
         body = sample_long_content(&body, SUMMARY_MAX_INPUT);
     }
-    if real_text_rune_count(&body) < MIN_SUMMARY_RUNES {
-        job.document.description.clear();
-        job.document.summary_status = SummaryStatus::Failed;
-        job.finalize_subtask();
-        return Ok(SummaryOutcome::Done);
-    }
+    body
+}
+
+fn image_summary_lines(job: &DocJob) -> String {
+    job.chunks
+        .values()
+        .filter(|c| matches!(c.chunk_type.as_str(), "image_ocr" | "image_caption"))
+        .map(|c| {
+            if c.chunk_type == "image_ocr" {
+                format!("<image_ocr>{}</image_ocr>", c.content)
+            } else {
+                format!("<image_caption>{}</image_caption>", c.content)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn summary_text(
+    job: &mut DocJob,
+    source: &SummarySource,
+    version: &crate::ProductVersion,
+    fallback: bool,
+) -> Result<SummaryText, String> {
+    let document_id = job.document.id;
     let language = language_for_job(job);
     tracing::info!(%document_id, language = %language, "summary language");
     let system = render_summary_prompt(&language);
-    let user = format!("Output language: {language}\n\n{body}");
-    let summary = match chat::chat_complete(&system, &user, &version.summary_model_id) {
-        Ok(s) if !s.trim().is_empty() => s,
-        other => {
-            if fallback {
-                let stem: String = texts
-                    .first()
-                    .map(|c| c.content.chars().take(500).collect())
-                    .unwrap_or_default();
-                if real_text_rune_count(&stem) < MIN_SUMMARY_RUNES {
-                    job.document.description.clear();
-                    job.document.summary_status = SummaryStatus::Failed;
-                    job.finalize_subtask();
-                    return Ok(SummaryOutcome::Done);
-                }
-                stem
-            } else if chat_http_configured() && version.summary_model_id != "stub-chat" {
-                return Err(other.err().unwrap_or_else(|| "chat empty".into()));
-            } else {
-                job.document.summary_status = SummaryStatus::Failed;
-                job.finalize_subtask();
-                return Ok(SummaryOutcome::Done);
-            }
+    let user = format!("Output language: {language}\n\n{}", source.body);
+    match chat::chat_complete(&system, &user, &version.summary_model_id) {
+        Ok(summary) if !summary.trim().is_empty() => Ok(SummaryText::Ready(summary)),
+        other => summary_text_fallback(job, source, version, fallback, other),
+    }
+}
+
+fn summary_text_fallback(
+    job: &mut DocJob,
+    source: &SummarySource,
+    version: &crate::ProductVersion,
+    fallback: bool,
+    other: Result<String, String>,
+) -> Result<SummaryText, String> {
+    if fallback {
+        let stem: String = source
+            .texts
+            .first()
+            .map(|c| c.content.chars().take(500).collect())
+            .unwrap_or_default();
+        if real_text_rune_count(&stem) < MIN_SUMMARY_RUNES {
+            reject_short_summary(job);
+            return Ok(SummaryText::Finished);
         }
-    };
+        return Ok(SummaryText::Ready(stem));
+    }
+    if chat_http_configured() && version.summary_model_id != "stub-chat" {
+        return Err(other.err().unwrap_or_else(|| "chat empty".into()));
+    }
+    finish_unconfigured_summary(job);
+    Ok(SummaryText::Finished)
+}
+
+/// Text was too short to summarize, so any previous description is cleared.
+fn reject_short_summary(job: &mut DocJob) -> SummaryOutcome {
+    job.document.description.clear();
+    job.document.summary_status = SummaryStatus::Failed;
+    job.finalize_subtask();
+    SummaryOutcome::Done
+}
+
+/// Chat is not configured. Stop without replacing the existing description.
+fn finish_unconfigured_summary(job: &mut DocJob) {
+    job.document.summary_status = SummaryStatus::Failed;
+    job.finalize_subtask();
+}
+
+fn write_summary_chunk(
+    job: &mut DocJob,
+    doc: &crate::Document,
+    version: &crate::ProductVersion,
+    summary: String,
+    parent_id: Option<Uuid>,
+) -> Result<(), String> {
     drop_prior_summary_chunks_job(job);
     job.document.description = summary.clone();
     job.document.summary_status = SummaryStatus::Completed;
     let chunk = Chunk {
         id: Uuid::new_v4(),
-        document_id,
+        document_id: doc.id,
         product_version_id: doc.product_version_id,
         chunk_type: "summary".into(),
         content: summary.clone(),
@@ -149,7 +215,7 @@ pub fn generate_summary_on_job(
     )?;
     job.chunks.insert(chunk.id, chunk);
     job.finalize_subtask();
-    Ok(SummaryOutcome::Done)
+    Ok(())
 }
 
 fn language_for_job(job: &DocJob) -> String {
