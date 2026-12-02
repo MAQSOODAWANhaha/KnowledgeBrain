@@ -424,6 +424,20 @@ fn select_exact_prefix_v2(
     policy: &RetrievalPolicyIdentityV1,
 ) -> Result<ExactSelectionV2, KnowledgeRetrievalError> {
     let total_exact_hits = candidates.len() as u64;
+    let by_version = group_exact_candidates(candidates);
+    let exact_versions_truncated = (by_version.len() as u64).saturating_sub(policy.max_hits as u64);
+    let mut chosen = take_exact_primaries(&by_version, policy)?;
+    fill_exact_remainder(&mut chosen, by_version, policy);
+    Ok(ExactSelectionV2 {
+        exact_hits_truncated: total_exact_hits.saturating_sub(chosen.hits.len() as u64),
+        exact_versions_truncated,
+        hits: chosen.hits,
+    })
+}
+
+fn group_exact_candidates(
+    candidates: Vec<ExactCandidateV2>,
+) -> BTreeMap<(Uuid, Uuid), Vec<ExactCandidateV2>> {
     let mut by_version: BTreeMap<(Uuid, Uuid), Vec<ExactCandidateV2>> = BTreeMap::new();
     for candidate in candidates {
         by_version
@@ -434,8 +448,21 @@ fn select_exact_prefix_v2(
     for version_candidates in by_version.values_mut() {
         version_candidates.sort_by(compare_primary_v2);
     }
+    by_version
+}
 
-    let exact_versions_truncated = (by_version.len() as u64).saturating_sub(policy.max_hits as u64);
+struct ChosenExactPrefix {
+    hits: Vec<ExactCandidateV2>,
+    primary_ids: HashSet<Uuid>,
+    chosen_bytes: u64,
+}
+
+/// Shortest chunk of each of the first `max_hits` versions, in product then
+/// version id order. An oversized primary fails the request; it is not skipped.
+fn take_exact_primaries(
+    by_version: &BTreeMap<(Uuid, Uuid), Vec<ExactCandidateV2>>,
+    policy: &RetrievalPolicyIdentityV1,
+) -> Result<ChosenExactPrefix, KnowledgeRetrievalError> {
     let mut hits = Vec::new();
     let mut primary_ids = HashSet::new();
     let mut chosen_bytes = 0u64;
@@ -464,34 +491,41 @@ fn select_exact_prefix_v2(
         primary_ids.insert(primary.source_chunk_id);
         hits.push(primary.clone());
     }
+    Ok(ChosenExactPrefix {
+        hits,
+        primary_ids,
+        chosen_bytes,
+    })
+}
 
+/// Later chunks fill leftover hit and byte room. A chunk that does not fit is
+/// skipped, unlike an oversized primary.
+fn fill_exact_remainder(
+    chosen: &mut ChosenExactPrefix,
+    by_version: BTreeMap<(Uuid, Uuid), Vec<ExactCandidateV2>>,
+    policy: &RetrievalPolicyIdentityV1,
+) {
     let mut remaining = by_version
         .into_values()
         .flatten()
-        .filter(|candidate| !primary_ids.contains(&candidate.source_chunk_id))
+        .filter(|candidate| !chosen.primary_ids.contains(&candidate.source_chunk_id))
         .collect::<Vec<_>>();
     remaining.sort_by(compare_b_v2);
     for candidate in remaining {
-        if hits.len() >= policy.max_hits as usize
+        if chosen.hits.len() >= policy.max_hits as usize
             || candidate.byte_length() > u64::from(policy.max_chunk_bytes)
         {
             continue;
         }
-        let Some(next_bytes) = chosen_bytes.checked_add(candidate.byte_length()) else {
+        let Some(next_bytes) = chosen.chosen_bytes.checked_add(candidate.byte_length()) else {
             continue;
         };
         if next_bytes > policy.max_total_bytes {
             continue;
         }
-        chosen_bytes = next_bytes;
-        hits.push(candidate);
+        chosen.chosen_bytes = next_bytes;
+        chosen.hits.push(candidate);
     }
-
-    Ok(ExactSelectionV2 {
-        exact_hits_truncated: total_exact_hits.saturating_sub(hits.len() as u64),
-        exact_versions_truncated,
-        hits,
-    })
 }
 
 #[async_trait]
