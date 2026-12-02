@@ -1195,9 +1195,44 @@ pub fn validate_evidence_batch_v3(
     batch: &KnowledgeEvidenceBatchV3,
     policy: &RetrievalPolicyIdentityV1,
 ) -> Result<(), KnowledgeRetrievalError> {
-    let max_hits = usize::try_from(policy.max_hits).map_err(|_| {
+    let max_hits = representable_v3_max_hits(policy)?;
+    validate_v3_batch_envelope(expected_workspace_kind, batch, policy, max_hits)?;
+    let eligible = collect_eligible_versions(
+        expected_workspace_kind,
+        &batch.eligible_versions,
+        "invalid or duplicate eligible v2 evidence version",
+    )?;
+    validate_v3_exact_truncation(batch, eligible.len(), max_hits)?;
+    let (total_bytes, exact_version_count) =
+        validate_v3_hits(batch, policy, expected_workspace_kind, &eligible)?;
+    validate_v3_semantic_order(batch)?;
+    if total_bytes > policy.max_total_bytes {
+        return Err(KnowledgeRetrievalError::InvalidHit(
+            "returned v2 hit byte quota exceeded".into(),
+        ));
+    }
+    if batch.exact_versions_truncated > 0 && exact_version_count != max_hits {
+        return Err(KnowledgeRetrievalError::InvalidHit(
+            "v2 truncated exact versions require a complete distinct primary prefix".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn representable_v3_max_hits(
+    policy: &RetrievalPolicyIdentityV1,
+) -> Result<usize, KnowledgeRetrievalError> {
+    usize::try_from(policy.max_hits).map_err(|_| {
         KnowledgeRetrievalError::InvalidHit("v2 max_hits cannot be represented".into())
-    })?;
+    })
+}
+
+fn validate_v3_batch_envelope(
+    expected_workspace_kind: &str,
+    batch: &KnowledgeEvidenceBatchV3,
+    policy: &RetrievalPolicyIdentityV1,
+    max_hits: usize,
+) -> Result<(), KnowledgeRetrievalError> {
     if batch.schema_version != KNOWLEDGE_EVIDENCE_SCHEMA_V3
         || policy.contract_version != KNOWLEDGE_EVIDENCE_CONTRACT_V2
         || !matches!(expected_workspace_kind, "product_line" | "company")
@@ -1213,19 +1248,21 @@ pub fn validate_evidence_batch_v3(
             "invalid v2 evidence schema, contract, scope, quota, or metric".into(),
         ));
     }
+    Ok(())
+}
 
-    let eligible = collect_eligible_versions(
-        expected_workspace_kind,
-        &batch.eligible_versions,
-        "invalid or duplicate eligible v2 evidence version",
-    )?;
+fn validate_v3_exact_truncation(
+    batch: &KnowledgeEvidenceBatchV3,
+    eligible_count: usize,
+    max_hits: usize,
+) -> Result<(), KnowledgeRetrievalError> {
     let exact_versions_truncated =
         usize::try_from(batch.exact_versions_truncated).map_err(|_| {
             KnowledgeRetrievalError::InvalidHit(
                 "v2 exact_versions_truncated cannot be represented".into(),
             )
         })?;
-    if exact_versions_truncated > eligible.len().saturating_sub(max_hits)
+    if exact_versions_truncated > eligible_count.saturating_sub(max_hits)
         || batch.exact_hits_truncated < batch.exact_versions_truncated
         || (batch.exact_prefix_hit_count == 0
             && (batch.exact_versions_truncated != 0 || batch.exact_hits_truncated != 0))
@@ -1236,38 +1273,29 @@ pub fn validate_evidence_batch_v3(
             "inconsistent v2 exact truncation metrics".into(),
         ));
     }
+    Ok(())
+}
 
+/// Every hit shares one error. Later checks run only after earlier ones pass,
+/// so a duplicate identity is recorded only for an otherwise valid hit.
+fn validate_v3_hits(
+    batch: &KnowledgeEvidenceBatchV3,
+    policy: &RetrievalPolicyIdentityV1,
+    expected_workspace_kind: &str,
+    eligible: &HashSet<(Uuid, Uuid)>,
+) -> Result<(u64, usize), KnowledgeRetrievalError> {
     let mut identities = HashSet::new();
-    let mut hit_versions = HashSet::new();
+    let mut exact_versions = HashSet::new();
     let mut total_bytes = 0u64;
     for (index, hit) in batch.hits.iter().enumerate() {
         let chunk = hit.chunk_utf8.as_bytes();
         total_bytes = total_bytes.checked_add(chunk.len() as u64).ok_or_else(|| {
             KnowledgeRetrievalError::InvalidHit("v2 hit byte quota overflow".into())
         })?;
-        let media_valid = evidence_media_matches_source(hit);
-        if hit.schema_version != KNOWLEDGE_EVIDENCE_SCHEMA_V3
-            || !media_valid
-            || hit.workspace_kind != expected_workspace_kind
-            || hit.document_id.is_nil()
-            || hit.source_chunk_id.is_nil()
-            || hit.product_id.is_nil()
-            || hit.product_version_id.is_nil()
-            || hit.frozen_document_display_name.is_empty()
-            || hit.retrieval_contract_version != KNOWLEDGE_EVIDENCE_CONTRACT_V2
-            || hit.offset_unit != UTF8_BYTE_OFFSET_UNIT
-            || hit.chunk_byte_length != chunk.len() as u64
-            || hit.chunk_byte_length > u64::from(policy.max_chunk_bytes)
-            || hit.chunk_sha256 != hex::encode(Sha256::digest(chunk))
-            || hit.quote_start_offset != 0
-            || hit.quote_end_offset != chunk.len() as u64
-            || !hit.chunk_utf8.is_char_boundary(chunk.len())
-            || hit.retrieval_rank != index as u32 + 1
-            || (index < batch.exact_prefix_hit_count as usize
-                && (hit.retrieval_raw_score != "1.000000" || hit.pre_rerank_rrf_rank.is_some()))
-            || (index >= batch.exact_prefix_hit_count as usize
-                && (!is_unit_interval_millionths(&hit.retrieval_raw_score)
-                    || hit.pre_rerank_rrf_rank.is_none_or(|rank| rank == 0)))
+        let exact_prefix = index < batch.exact_prefix_hit_count as usize;
+        if v3_hit_scope_invalid(hit, expected_workspace_kind)
+            || v3_hit_bytes_invalid(hit, policy)
+            || v3_hit_rank_invalid(hit, index, exact_prefix)
             || !eligible.contains(&(hit.product_id, hit.product_version_id))
             || !identities.insert((hit.document_id, hit.source_chunk_id))
         {
@@ -1276,12 +1304,49 @@ pub fn validate_evidence_batch_v3(
                     .into(),
             ));
         }
-        if index < batch.exact_prefix_hit_count as usize {
-            hit_versions.insert((hit.product_id, hit.product_version_id));
+        if exact_prefix {
+            exact_versions.insert((hit.product_id, hit.product_version_id));
         }
     }
-    let semantic_start = batch.exact_prefix_hit_count as usize;
-    let semantic = &batch.hits[semantic_start..];
+    Ok((total_bytes, exact_versions.len()))
+}
+
+fn v3_hit_scope_invalid(hit: &KnowledgeEvidenceHitV3, expected_workspace_kind: &str) -> bool {
+    hit.schema_version != KNOWLEDGE_EVIDENCE_SCHEMA_V3
+        || !evidence_media_matches_source(hit)
+        || hit.workspace_kind != expected_workspace_kind
+        || hit.document_id.is_nil()
+        || hit.source_chunk_id.is_nil()
+        || hit.product_id.is_nil()
+        || hit.product_version_id.is_nil()
+        || hit.frozen_document_display_name.is_empty()
+}
+
+fn v3_hit_bytes_invalid(hit: &KnowledgeEvidenceHitV3, policy: &RetrievalPolicyIdentityV1) -> bool {
+    let chunk = hit.chunk_utf8.as_bytes();
+    hit.retrieval_contract_version != KNOWLEDGE_EVIDENCE_CONTRACT_V2
+        || hit.offset_unit != UTF8_BYTE_OFFSET_UNIT
+        || hit.chunk_byte_length != chunk.len() as u64
+        || hit.chunk_byte_length > u64::from(policy.max_chunk_bytes)
+        || hit.chunk_sha256 != hex::encode(Sha256::digest(chunk))
+        || hit.quote_start_offset != 0
+        || hit.quote_end_offset != chunk.len() as u64
+        || !hit.chunk_utf8.is_char_boundary(chunk.len())
+}
+
+fn v3_hit_rank_invalid(hit: &KnowledgeEvidenceHitV3, index: usize, exact_prefix: bool) -> bool {
+    hit.retrieval_rank != index as u32 + 1
+        || (exact_prefix
+            && (hit.retrieval_raw_score != "1.000000" || hit.pre_rerank_rrf_rank.is_some()))
+        || (!exact_prefix
+            && (!is_unit_interval_millionths(&hit.retrieval_raw_score)
+                || hit.pre_rerank_rrf_rank.is_none_or(|rank| rank == 0)))
+}
+
+fn validate_v3_semantic_order(
+    batch: &KnowledgeEvidenceBatchV3,
+) -> Result<(), KnowledgeRetrievalError> {
+    let semantic = &batch.hits[batch.exact_prefix_hit_count as usize..];
     let mut semantic_rrf_ranks = HashSet::new();
     for (index, hit) in semantic.iter().enumerate() {
         let rrf_rank = hit
@@ -1292,7 +1357,7 @@ pub fn validate_evidence_batch_v3(
                 "duplicate v2 semantic pre-rerank rank".into(),
             ));
         }
-        if let Some(previous) = index.checked_sub(1).and_then(|i| semantic.get(i)) {
+        if let Some(previous) = index.checked_sub(1).and_then(|offset| semantic.get(offset)) {
             let incorrectly_ordered = previous.retrieval_raw_score < hit.retrieval_raw_score
                 || (previous.retrieval_raw_score == hit.retrieval_raw_score
                     && previous.pre_rerank_rrf_rank > hit.pre_rerank_rrf_rank);
@@ -1302,16 +1367,6 @@ pub fn validate_evidence_batch_v3(
                 ));
             }
         }
-    }
-    if total_bytes > policy.max_total_bytes {
-        return Err(KnowledgeRetrievalError::InvalidHit(
-            "returned v2 hit byte quota exceeded".into(),
-        ));
-    }
-    if batch.exact_versions_truncated > 0 && hit_versions.len() != max_hits {
-        return Err(KnowledgeRetrievalError::InvalidHit(
-            "v2 truncated exact versions require a complete distinct primary prefix".into(),
-        ));
     }
     Ok(())
 }
