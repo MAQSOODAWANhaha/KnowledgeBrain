@@ -202,132 +202,223 @@ pub(crate) fn parse_kind(s: &str) -> crate::ProductKind {
 
 pub(crate) fn product_version_from_row(
     product_id: Uuid,
-    v: &sqlx::postgres::PgRow,
+    row: &sqlx::postgres::PgRow,
 ) -> Result<crate::ProductVersion, sqlx::Error> {
-    let vid: Uuid = v.try_get("id")?;
-    let idx: serde_json::Value = v
-        .try_get("indexing_strategy")
-        .unwrap_or_else(|_| serde_json::json!({}));
-    let asr_cfg: serde_json::Value = v
-        .try_get("asr_config")
-        .unwrap_or_else(|_| serde_json::json!({}));
-    let ext_cfg: serde_json::Value = v
-        .try_get("extract_config")
-        .unwrap_or_else(|_| serde_json::json!({}));
-    let mut pv = crate::ProductVersion::new(product_id, v.try_get("label")?);
-    pv.id = vid;
-    pv.status = v.try_get("status")?;
-    pv.cloned_from = v.try_get("cloned_from_version_id")?;
-    pv.vector_enabled = idx.get("vector").and_then(|x| x.as_bool()).unwrap_or(true);
-    pv.keyword_enabled = idx.get("keyword").and_then(|x| x.as_bool()).unwrap_or(true);
-    pv.wiki_enabled = idx.get("wiki").and_then(|x| x.as_bool()).unwrap_or(true);
-    pv.graph_enabled = idx.get("graph").and_then(|x| x.as_bool()).unwrap_or(true);
-    let img_cfg: serde_json::Value = v
-        .try_get("image_processing_config")
-        .unwrap_or_else(|_| serde_json::json!({}));
-    pv.enable_multimodel = img_cfg
+    let id = row.try_get("id")?;
+    let mut version = crate::ProductVersion::new(product_id, row.try_get("label")?);
+    version.id = id;
+    version.status = row.try_get("status")?;
+    version.cloned_from = row.try_get("cloned_from_version_id")?;
+    apply_stored_version_config(&mut version, &StoredVersionConfig::from_row(row));
+    Ok(version)
+}
+
+struct StoredVersionConfig {
+    indexing: serde_json::Value,
+    image: serde_json::Value,
+    asr: serde_json::Value,
+    extract: serde_json::Value,
+    vlm: serde_json::Value,
+    wiki: serde_json::Value,
+    question: serde_json::Value,
+    chunking: serde_json::Value,
+    embedding_model_id: Option<String>,
+    summary_model_id: Option<String>,
+    asr_model_id: Option<String>,
+    vlm_model_id: Option<String>,
+}
+
+impl StoredVersionConfig {
+    fn from_row(row: &sqlx::postgres::PgRow) -> Self {
+        Self {
+            indexing: json_object(row, "indexing_strategy"),
+            image: json_object(row, "image_processing_config"),
+            asr: json_object(row, "asr_config"),
+            extract: json_object(row, "extract_config"),
+            vlm: json_object(row, "vlm_config"),
+            wiki: json_object(row, "wiki_config"),
+            question: json_object(row, "question_generation_config"),
+            chunking: json_object(row, "chunking_config"),
+            embedding_model_id: present_model_id(row, "embedding_model_id"),
+            summary_model_id: present_model_id(row, "summary_model_id"),
+            asr_model_id: present_model_id(row, "asr_model_id"),
+            vlm_model_id: present_model_id(row, "vlm_model_id"),
+        }
+    }
+
+    #[cfg(test)]
+    fn blank() -> Self {
+        Self {
+            indexing: serde_json::json!({}),
+            image: serde_json::json!({}),
+            asr: serde_json::json!({}),
+            extract: serde_json::json!({}),
+            vlm: serde_json::json!({}),
+            wiki: serde_json::json!({}),
+            question: serde_json::json!({}),
+            chunking: serde_json::json!({}),
+            embedding_model_id: None,
+            summary_model_id: None,
+            asr_model_id: None,
+            vlm_model_id: None,
+        }
+    }
+}
+
+fn json_object(row: &sqlx::postgres::PgRow, column: &str) -> serde_json::Value {
+    row.try_get(column)
+        .unwrap_or_else(|_| serde_json::json!({}))
+}
+
+fn present_model_id(row: &sqlx::postgres::PgRow, column: &str) -> Option<String> {
+    row.try_get::<Option<String>, _>(column).ok().flatten()
+}
+
+fn json_flag(value: &serde_json::Value, key: &str, default: bool) -> bool {
+    value
+        .get(key)
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(default)
+}
+
+fn json_strings(value: &serde_json::Value, key: &str) -> Option<Vec<String>> {
+    value
+        .get(key)
+        .and_then(serde_json::Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+}
+
+fn apply_stored_version_config(version: &mut crate::ProductVersion, stored: &StoredVersionConfig) {
+    apply_index_flags(version, stored);
+    apply_model_ids(version, stored);
+    apply_question_config(version, &stored.question);
+    apply_chunking_config(version, &stored.chunking);
+}
+
+fn apply_index_flags(version: &mut crate::ProductVersion, stored: &StoredVersionConfig) {
+    version.vector_enabled = json_flag(&stored.indexing, "vector", true);
+    version.keyword_enabled = json_flag(&stored.indexing, "keyword", true);
+    version.wiki_enabled = json_flag(&stored.indexing, "wiki", true);
+    version.graph_enabled = json_flag(&stored.indexing, "graph", true);
+    version.enable_multimodel = stored
+        .image
         .get("enable_multimodel")
-        .and_then(|x| x.as_bool())
-        .or_else(|| idx.get("multimodal").and_then(|x| x.as_bool()))
+        .and_then(serde_json::Value::as_bool)
+        .or_else(|| {
+            stored
+                .indexing
+                .get("multimodal")
+                .and_then(serde_json::Value::as_bool)
+        })
         .unwrap_or(true);
-    pv.extract_enabled = ext_cfg
-        .get("enabled")
-        .and_then(|x| x.as_bool())
-        .unwrap_or(true);
-    pv.asr_enabled = asr_cfg
-        .get("enabled")
-        .and_then(|x| x.as_bool())
-        .unwrap_or(false);
-    if let Ok(Some(m)) = v.try_get::<Option<String>, _>("embedding_model_id") {
-        pv.embedding_model_id = m;
+    version.extract_enabled = json_flag(&stored.extract, "enabled", true);
+    version.asr_enabled = json_flag(&stored.asr, "enabled", false);
+}
+
+fn apply_model_ids(version: &mut crate::ProductVersion, stored: &StoredVersionConfig) {
+    if let Some(model_id) = &stored.embedding_model_id {
+        version.embedding_model_id.clone_from(model_id);
     }
-    if let Ok(Some(m)) = v.try_get::<Option<String>, _>("summary_model_id") {
-        pv.summary_model_id = m;
+    if let Some(model_id) = &stored.summary_model_id {
+        version.summary_model_id.clone_from(model_id);
     }
-    if let Ok(Some(m)) = v.try_get::<Option<String>, _>("asr_model_id") {
-        pv.asr_model_id = m;
+    if let Some(model_id) = &stored.asr_model_id {
+        version.asr_model_id.clone_from(model_id);
     }
-    if let Ok(Some(m)) = v.try_get::<Option<String>, _>("vlm_model_id") {
-        pv.vlm_model_id = m;
+    if let Some(model_id) = &stored.vlm_model_id {
+        version.vlm_model_id.clone_from(model_id);
     }
-    pv.vlm_config = v
-        .try_get("vlm_config")
-        .unwrap_or_else(|_| serde_json::json!({}));
-    let wiki_cfg: serde_json::Value = v
-        .try_get("wiki_config")
-        .unwrap_or_else(|_| serde_json::json!({}));
-    if let Some(m) = wiki_cfg
+    version.vlm_config.clone_from(&stored.vlm);
+    if let Some(model_id) = stored
+        .wiki
         .get("synthesis_model_id")
-        .and_then(|x| x.as_str())
-        .filter(|s| !s.is_empty())
+        .and_then(serde_json::Value::as_str)
+        .filter(|model_id| !model_id.is_empty())
     {
-        pv.wiki_synthesis_model_id = m.to_string();
+        version.wiki_synthesis_model_id = model_id.to_string();
     }
-    let q_cfg: serde_json::Value = v
-        .try_get("question_generation_config")
-        .unwrap_or_else(|_| serde_json::json!({}));
-    if let Some(b) = q_cfg.get("enabled").and_then(|x| x.as_bool()) {
-        pv.question_enabled = b;
+}
+
+fn apply_question_config(version: &mut crate::ProductVersion, question: &serde_json::Value) {
+    if let Some(enabled) = question.get("enabled").and_then(serde_json::Value::as_bool) {
+        version.question_enabled = enabled;
     }
-    if let Some(n) = q_cfg.get("question_count").and_then(|x| x.as_u64()) {
-        pv.question_count = n as usize;
+    if let Some(count) = question
+        .get("question_count")
+        .and_then(serde_json::Value::as_u64)
+    {
+        version.question_count = count as usize;
     }
-    if let Some(s) = q_cfg.get("custom_instructions").and_then(|x| x.as_str()) {
-        pv.question_custom_instructions = s.to_string();
+    if let Some(instructions) = question
+        .get("custom_instructions")
+        .and_then(serde_json::Value::as_str)
+    {
+        version.question_custom_instructions = instructions.to_string();
     }
-    let chunk_cfg: serde_json::Value = v
-        .try_get("chunking_config")
-        .unwrap_or_else(|_| serde_json::json!({}));
-    if let Some(n) = chunk_cfg.get("chunk_size").and_then(|x| x.as_u64()) {
-        pv.chunk_size = n as usize;
+}
+
+fn apply_chunking_config(version: &mut crate::ProductVersion, chunking: &serde_json::Value) {
+    if let Some(size) = chunking
+        .get("chunk_size")
+        .and_then(serde_json::Value::as_u64)
+    {
+        version.chunk_size = size as usize;
     }
-    if let Some(n) = chunk_cfg.get("chunk_overlap").and_then(|x| x.as_u64()) {
-        pv.chunk_overlap = n as usize;
+    if let Some(overlap) = chunking
+        .get("chunk_overlap")
+        .and_then(serde_json::Value::as_u64)
+    {
+        version.chunk_overlap = overlap as usize;
     }
-    if let Some(s) = chunk_cfg.get("strategy").and_then(|x| x.as_str()) {
-        pv.chunk_strategy = s.to_string();
+    if let Some(strategy) = chunking.get("strategy").and_then(serde_json::Value::as_str) {
+        version.chunk_strategy = strategy.to_string();
     }
-    pv.enable_parent_child = chunk_cfg
-        .get("enable_parent_child")
-        .and_then(|x| x.as_bool())
-        .unwrap_or(false);
-    if let Some(n) = chunk_cfg.get("parent_chunk_size").and_then(|x| x.as_u64()) {
-        pv.parent_chunk_size = n as usize;
+    version.enable_parent_child = json_flag(chunking, "enable_parent_child", false);
+    if let Some(size) = chunking
+        .get("parent_chunk_size")
+        .and_then(serde_json::Value::as_u64)
+    {
+        version.parent_chunk_size = size as usize;
     }
-    if let Some(n) = chunk_cfg.get("child_chunk_size").and_then(|x| x.as_u64()) {
-        pv.child_chunk_size = n as usize;
+    if let Some(size) = chunking
+        .get("child_chunk_size")
+        .and_then(serde_json::Value::as_u64)
+    {
+        version.child_chunk_size = size as usize;
     }
-    if let Some(seps) = chunk_cfg.get("separators").and_then(|x| x.as_array()) {
-        pv.chunk_separators = seps
-            .iter()
-            .filter_map(|s| s.as_str().map(str::to_string))
-            .collect();
+    if let Some(separators) = json_strings(chunking, "separators") {
+        version.chunk_separators = separators;
     }
-    if let Some(n) = chunk_cfg.get("token_limit").and_then(|x| x.as_u64()) {
-        pv.chunk_token_limit = n as usize;
+    if let Some(limit) = chunking
+        .get("token_limit")
+        .and_then(serde_json::Value::as_u64)
+    {
+        version.chunk_token_limit = limit as usize;
     }
-    if let Some(langs) = chunk_cfg.get("languages").and_then(|x| x.as_array()) {
-        pv.chunk_languages = langs
-            .iter()
-            .filter_map(|s| s.as_str().map(str::to_string))
-            .collect();
+    if let Some(languages) = json_strings(chunking, "languages") {
+        version.chunk_languages = languages;
     }
-    if let Some(rules) = chunk_cfg
+    if let Some(rules) = chunking
         .get("parser_engine_rules")
-        .and_then(|x| x.as_array())
+        .and_then(serde_json::Value::as_array)
     {
-        pv.parser_engine_rules = rules
+        version.parser_engine_rules = rules
             .iter()
-            .filter_map(|r| serde_json::from_value(r.clone()).ok())
+            .filter_map(|rule| serde_json::from_value(rule.clone()).ok())
             .collect();
     }
-    if let Some(s) = chunk_cfg
+    if let Some(instructions) = chunking
         .get("table_metadata_instructions")
-        .and_then(|x| x.as_str())
+        .and_then(serde_json::Value::as_str)
     {
-        pv.table_metadata_instructions = s.to_string();
+        version.table_metadata_instructions = instructions.to_string();
     }
-    Ok(pv)
 }
 
 pub async fn version_workspace_id(
@@ -568,7 +659,171 @@ pub async fn version_indexing_flags(
     .await?;
     let idx = idx.unwrap_or_else(|| serde_json::json!({}));
     Ok((
-        idx.get("vector").and_then(|v| v.as_bool()).unwrap_or(true),
-        idx.get("keyword").and_then(|v| v.as_bool()).unwrap_or(true),
+        json_flag(&idx, "vector", true),
+        json_flag(&idx, "keyword", true),
     ))
+}
+
+#[cfg(test)]
+mod stored_version_config_tests {
+    use super::{StoredVersionConfig, apply_stored_version_config};
+    use crate::default_parser_engine_rules;
+    use uuid::Uuid;
+
+    fn applied(stored: StoredVersionConfig) -> crate::ProductVersion {
+        let mut version = crate::ProductVersion::new(Uuid::nil(), "v1".into());
+        version.vector_enabled = false;
+        version.keyword_enabled = false;
+        version.wiki_enabled = false;
+        version.graph_enabled = false;
+        version.enable_multimodel = false;
+        version.extract_enabled = false;
+        version.asr_enabled = true;
+        version.enable_parent_child = true;
+        version.question_enabled = false;
+        version.question_count = 9;
+        version.question_custom_instructions = "keep-question".into();
+        version.chunk_size = 77;
+        version.chunk_overlap = 7;
+        version.chunk_strategy = "keep-strategy".into();
+        version.chunk_separators = vec!["old".into()];
+        version.chunk_languages = vec!["old".into()];
+        version.embedding_model_id = "keep-embedding".into();
+        version.summary_model_id = "keep-summary".into();
+        version.asr_model_id = "keep-asr".into();
+        version.vlm_model_id = "keep-vlm".into();
+        version.wiki_synthesis_model_id = "keep-wiki".into();
+        version.vlm_config = serde_json::json!({"keep": true});
+        version.table_metadata_instructions = "keep-table".into();
+        apply_stored_version_config(&mut version, &stored);
+        version
+    }
+
+    #[test]
+    fn missing_keys_keep_optional_fields_and_reset_flags() {
+        let version = applied(StoredVersionConfig::blank());
+        assert!(version.vector_enabled);
+        assert!(version.keyword_enabled);
+        assert!(version.wiki_enabled);
+        assert!(version.graph_enabled);
+        assert!(version.enable_multimodel);
+        assert!(version.extract_enabled);
+        assert!(!version.asr_enabled);
+        assert!(!version.enable_parent_child);
+        assert!(!version.question_enabled);
+        assert_eq!(version.question_count, 9);
+        assert_eq!(version.question_custom_instructions, "keep-question");
+        assert_eq!(version.chunk_size, 77);
+        assert_eq!(version.chunk_overlap, 7);
+        assert_eq!(version.chunk_strategy, "keep-strategy");
+        assert_eq!(version.chunk_separators, ["old"]);
+        assert_eq!(version.chunk_languages, ["old"]);
+        assert_eq!(version.embedding_model_id, "keep-embedding");
+        assert_eq!(version.summary_model_id, "keep-summary");
+        assert_eq!(version.asr_model_id, "keep-asr");
+        assert_eq!(version.vlm_model_id, "keep-vlm");
+        assert_eq!(version.wiki_synthesis_model_id, "keep-wiki");
+        assert_eq!(version.vlm_config, serde_json::json!({}));
+        assert_eq!(version.table_metadata_instructions, "keep-table");
+        assert_eq!(version.parser_engine_rules, default_parser_engine_rules());
+    }
+
+    #[test]
+    fn present_and_mistyped_fields_follow_the_column_rules() {
+        let mut stored = StoredVersionConfig::blank();
+        stored.indexing = serde_json::json!({
+            "vector": false,
+            "keyword": "yes",
+            "wiki": false,
+            "graph": false,
+            "multimodal": false
+        });
+        stored.image = serde_json::json!({"enable_multimodel": "no"});
+        stored.extract = serde_json::json!({"enabled": false});
+        stored.asr = serde_json::json!({"enabled": true});
+        stored.vlm = serde_json::json!({"temperature": 0});
+        stored.wiki = serde_json::json!({"synthesis_model_id": ""});
+        stored.embedding_model_id = Some(String::new());
+        stored.summary_model_id = Some("chat-a".into());
+        stored.question = serde_json::json!({
+            "enabled": "false",
+            "question_count": "4",
+            "custom_instructions": 1
+        });
+        stored.chunking = serde_json::json!({
+            "chunk_size": "big",
+            "strategy": "",
+            "separators": "\n",
+            "languages": ["zh", 1, "en"],
+            "parser_engine_rules": [{"engine": "builtin", "file_types": ["pdf"]}, 3]
+        });
+        let version = applied(stored);
+        assert!(!version.vector_enabled);
+        assert!(version.keyword_enabled);
+        assert!(!version.wiki_enabled);
+        assert!(!version.graph_enabled);
+        assert!(!version.enable_multimodel);
+        assert!(!version.extract_enabled);
+        assert!(version.asr_enabled);
+        assert_eq!(version.embedding_model_id, "");
+        assert_eq!(version.summary_model_id, "chat-a");
+        assert_eq!(version.asr_model_id, "keep-asr");
+        assert_eq!(version.vlm_model_id, "keep-vlm");
+        assert_eq!(version.wiki_synthesis_model_id, "keep-wiki");
+        assert_eq!(version.vlm_config, serde_json::json!({"temperature": 0}));
+        assert!(!version.question_enabled);
+        assert_eq!(version.question_count, 9);
+        assert_eq!(version.question_custom_instructions, "keep-question");
+        assert_eq!(version.chunk_size, 77);
+        assert_eq!(version.chunk_strategy, "");
+        assert_eq!(version.chunk_separators, ["old"]);
+        assert_eq!(version.chunk_languages, ["zh", "en"]);
+        assert_eq!(
+            version.parser_engine_rules,
+            vec![crate::ParserEngineRule {
+                file_types: vec!["pdf".into()],
+                engine: "builtin".into(),
+            }]
+        );
+
+        let mut overrides = StoredVersionConfig::blank();
+        overrides.image = serde_json::json!({"enable_multimodel": false});
+        overrides.indexing = serde_json::json!({"multimodal": true});
+        overrides.wiki = serde_json::json!({"synthesis_model_id": "wiki-chat"});
+        overrides.question = serde_json::json!({
+            "enabled": false,
+            "question_count": 4,
+            "custom_instructions": ""
+        });
+        overrides.chunking = serde_json::json!({
+            "chunk_size": 100,
+            "chunk_overlap": 10,
+            "strategy": "heading",
+            "enable_parent_child": true,
+            "parent_chunk_size": 2000,
+            "child_chunk_size": 200,
+            "separators": ["\n\n"],
+            "token_limit": 30,
+            "languages": [],
+            "parser_engine_rules": [],
+            "table_metadata_instructions": "describe columns"
+        });
+        let version = applied(overrides);
+        assert!(!version.enable_multimodel);
+        assert_eq!(version.wiki_synthesis_model_id, "wiki-chat");
+        assert!(!version.question_enabled);
+        assert_eq!(version.question_count, 4);
+        assert_eq!(version.question_custom_instructions, "");
+        assert_eq!(version.chunk_size, 100);
+        assert_eq!(version.chunk_overlap, 10);
+        assert_eq!(version.chunk_strategy, "heading");
+        assert!(version.enable_parent_child);
+        assert_eq!(version.parent_chunk_size, 2000);
+        assert_eq!(version.child_chunk_size, 200);
+        assert_eq!(version.chunk_separators, ["\n\n"]);
+        assert_eq!(version.chunk_token_limit, 30);
+        assert!(version.chunk_languages.is_empty());
+        assert!(version.parser_engine_rules.is_empty());
+        assert_eq!(version.table_metadata_instructions, "describe columns");
+    }
 }
