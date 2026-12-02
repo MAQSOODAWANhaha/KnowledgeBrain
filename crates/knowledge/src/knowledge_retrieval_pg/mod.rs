@@ -203,15 +203,15 @@ impl PostgresKnowledgeRetrievalAdapter {
                 ));
             };
             let raw_score = lexical_score(requirement_text, &chunk_utf8);
-            ranked.push((
-                raw_score,
+            ranked.push(LexicalCandidate {
+                score: raw_score,
                 product_id,
                 product_version_id,
                 document_id,
                 source_chunk_id,
                 file_name,
                 chunk_utf8,
-            ));
+            });
         }
         if !selected_version_ids.is_empty()
             && eligible_versions
@@ -224,54 +224,27 @@ impl PostgresKnowledgeRetrievalAdapter {
                 "selected versions are not the exact current eligible workspace scope".into(),
             ));
         }
-        ranked.sort_by(|left, right| {
-            right
-                .0
-                .cmp(&left.0)
-                .then(left.1.cmp(&right.1))
-                .then(left.2.cmp(&right.2))
-                .then(left.3.cmp(&right.3))
-                .then(left.4.cmp(&right.4))
-        });
-
-        let mut chosen = Vec::new();
-        let mut chosen_chunks = HashSet::new();
-        let mut chosen_bytes = 0u64;
-        for row in ranked {
-            if chosen.len() >= policy.max_hits as usize {
-                break;
-            }
-            if row.0 <= Decimal::ZERO || !chosen_chunks.insert(row.4) {
-                continue;
-            }
-            let next_bytes = chosen_bytes + row.6.len() as u64;
-            if next_bytes <= policy.max_total_bytes {
-                chosen_bytes = next_bytes;
-                chosen.push(row);
-            }
-        }
+        let chosen = take_lexical_hits(ranked, policy);
         let mut hits = Vec::new();
-        for (score, product_id, product_version_id, document_id, source_chunk_id, name, chunk) in
-            chosen
-        {
-            let chunk_byte_length = chunk.len() as u64;
-            let chunk_sha256 = hex::encode(Sha256::digest(chunk.as_bytes()));
+        for candidate in chosen {
+            let chunk_byte_length = candidate.chunk_utf8.len() as u64;
+            let chunk_sha256 = hex::encode(Sha256::digest(candidate.chunk_utf8.as_bytes()));
             hits.push(KnowledgeEvidenceHitV1 {
                 schema_version: KNOWLEDGE_EVIDENCE_SCHEMA_V1,
-                document_id,
-                source_chunk_id,
-                product_id,
-                product_version_id,
+                document_id: candidate.document_id,
+                source_chunk_id: candidate.source_chunk_id,
+                product_id: candidate.product_id,
+                product_version_id: candidate.product_version_id,
                 workspace_kind: workspace_kind.to_string(),
-                frozen_document_display_name: name,
-                chunk_utf8: chunk,
+                frozen_document_display_name: candidate.file_name,
+                chunk_utf8: candidate.chunk_utf8,
                 chunk_sha256,
                 chunk_byte_length,
                 quote_start_offset: 0,
                 quote_end_offset: chunk_byte_length,
                 offset_unit: UTF8_BYTE_OFFSET_UNIT.to_string(),
                 retrieval_rank: hits.len() as u32 + 1,
-                retrieval_raw_score: fixed_six(score),
+                retrieval_raw_score: fixed_six(candidate.score),
                 retrieval_contract_version: policy.contract_version.clone(),
             });
         }
@@ -283,6 +256,50 @@ impl PostgresKnowledgeRetrievalAdapter {
         validate_evidence_batch(workspace_kind, &batch, policy)?;
         Ok(batch)
     }
+}
+
+/// One lexical row before the hit and byte caps. Higher score wins; ties break
+/// by product, version, document, then chunk id.
+struct LexicalCandidate {
+    score: Decimal,
+    product_id: Uuid,
+    product_version_id: Uuid,
+    document_id: Uuid,
+    source_chunk_id: Uuid,
+    file_name: String,
+    chunk_utf8: String,
+}
+
+fn take_lexical_hits(
+    mut ranked: Vec<LexicalCandidate>,
+    policy: &RetrievalPolicyIdentityV1,
+) -> Vec<LexicalCandidate> {
+    ranked.sort_by(|left, right| {
+        right
+            .score
+            .cmp(&left.score)
+            .then(left.product_id.cmp(&right.product_id))
+            .then(left.product_version_id.cmp(&right.product_version_id))
+            .then(left.document_id.cmp(&right.document_id))
+            .then(left.source_chunk_id.cmp(&right.source_chunk_id))
+    });
+    let mut chosen = Vec::new();
+    let mut chosen_chunks = HashSet::new();
+    let mut chosen_bytes = 0u64;
+    for candidate in ranked {
+        if chosen.len() >= policy.max_hits as usize {
+            break;
+        }
+        if candidate.score <= Decimal::ZERO || !chosen_chunks.insert(candidate.source_chunk_id) {
+            continue;
+        }
+        let next_bytes = chosen_bytes + candidate.chunk_utf8.len() as u64;
+        if next_bytes <= policy.max_total_bytes {
+            chosen_bytes = next_bytes;
+            chosen.push(candidate);
+        }
+    }
+    chosen
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
