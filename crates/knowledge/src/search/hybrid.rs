@@ -119,6 +119,64 @@ pub(crate) fn hybrid_pre_sort_score(vec_score: f64, kw_score: f64) -> f64 {
     }
 }
 
+/// Shared hybrid candidate projection. Placeholders stay aligned across lanes:
+/// `$1` version, `$2` vector, `$3` query text, `$4` include wiki pages,
+/// `$5` tag ids, `$6` row limit, `$7` index-ready bypass.
+macro_rules! hybrid_lane_sql {
+    ($tail:literal) => {
+        concat!("SELECT c.id AS chunk_id, c.content, c.chunk_type, c.document_id,
+                c.start_offset AS start_at, c.end_offset AS end_at, COALESCE(c.context_header, '') AS context_header,
+                COALESCE(d.object_ref, '') AS document_object_ref, d.title, c.generation, d.content_sha256 AS source_sha256,
+                CASE WHEN jsonb_typeof(c.source_locator)='array'
+                     THEN jsonb_path_query_array(c.source_locator,'$[*].evidence_locations[*]')
+                     ELSE c.source_locator->'evidence_locations' END AS evidence_locations,
+                (c.chunk_type='image_ocr' AND EXISTS(SELECT 1 FROM knowledge_image_chunk_links l WHERE l.chunk_id=c.id AND l.object_ref=c.context_header)) AS bound_image,
+                p.id AS product_id, p.kind AS product_kind,
+                pv.id AS version_id, pv.label AS version_label,
+                COALESCE(p.current_version_id = pv.id, false) AS is_current,
+                COALESCE(1.0 - (e.embedding <=> CAST($2 AS vector)), 0.0) AS vec_score,
+                COALESCE(ts_rank_cd(e.tsv, plainto_tsquery('simple', $3)), 0.0)::double precision AS kw_score,
+                COALESCE(
+                    (SELECT array_agg(dt.tag_id) FROM knowledge_document_tags dt WHERE dt.document_id = d.id),
+                    '{}'::uuid[]
+                ) AS tag_ids,
+                COALESCE(
+                    (SELECT array_agg(t.slug) FROM knowledge_document_tags dt
+                     JOIN knowledge_tags t ON t.id = dt.tag_id WHERE dt.document_id = d.id),
+                    '{}'::text[]
+                ) AS tag_slugs
+         FROM knowledge_chunk_embeddings e
+         JOIN knowledge_chunks c ON c.id = e.chunk_id
+         JOIN knowledge_documents d ON d.id = e.document_id
+         JOIN knowledge_product_versions pv ON pv.id = e.product_version_id
+         JOIN knowledge_products p ON p.id = pv.product_id
+         WHERE e.product_version_id = $1
+           AND d.enable_status = 'enabled'
+           AND d.deleted_at IS NULL
+           AND c.generation=d.active_generation
+           AND d.parse_status NOT IN ('deleting', 'deleted', 'cancelled')
+           AND ($7 OR d.index_ready)
+           AND c.chunk_type <> 'image_ocr_partial'
+           AND ($4 OR c.chunk_type <> 'wiki_page')
+           AND (
+                cardinality($5::uuid[]) = 0
+                OR EXISTS (
+                    SELECT 1 FROM knowledge_document_tags dt
+                    WHERE dt.document_id = d.id AND dt.tag_id = ANY($5)
+                )
+           )", $tail)
+    };
+}
+
+/// Nearest embeddings. Callers bind the workspace top-k as `$6`.
+const VECTOR_LANE_SQL: &str =
+    hybrid_lane_sql!("\n         ORDER BY e.embedding <=> CAST($2 AS vector)\n         LIMIT $6");
+
+/// Lexical matches only. Callers bind the request limit as `$6`.
+const KEYWORD_LANE_SQL: &str = hybrid_lane_sql!(
+    "\n           AND e.tsv @@ plainto_tsquery('simple', $3)\n         ORDER BY ts_rank_cd(e.tsv, plainto_tsquery('simple', $3)) DESC\n         LIMIT $6"
+);
+
 pub async fn hybrid_search_pg(
     pool: &PgPool,
     version_id: Uuid,
@@ -135,97 +193,10 @@ pub async fn hybrid_search_pg(
     let top_k = workspace_top_k_for_version(pool, version_id)
         .await
         .unwrap_or(50) as i64;
-    const VEC_SQL: &str = "SELECT c.id AS chunk_id, c.content, c.chunk_type, c.document_id,
-                c.start_offset AS start_at, c.end_offset AS end_at, COALESCE(c.context_header, '') AS context_header,
-                COALESCE(d.object_ref, '') AS document_object_ref, d.title, c.generation, d.content_sha256 AS source_sha256,
-                CASE WHEN jsonb_typeof(c.source_locator)='array'
-                     THEN jsonb_path_query_array(c.source_locator,'$[*].evidence_locations[*]')
-                     ELSE c.source_locator->'evidence_locations' END AS evidence_locations,
-                (c.chunk_type='image_ocr' AND EXISTS(SELECT 1 FROM knowledge_image_chunk_links l WHERE l.chunk_id=c.id AND l.object_ref=c.context_header)) AS bound_image,
-                p.id AS product_id, p.kind AS product_kind,
-                pv.id AS version_id, pv.label AS version_label,
-                COALESCE(p.current_version_id = pv.id, false) AS is_current,
-                COALESCE(1.0 - (e.embedding <=> CAST($2 AS vector)), 0.0) AS vec_score,
-                COALESCE(ts_rank_cd(e.tsv, plainto_tsquery('simple', $3)), 0.0)::double precision AS kw_score,
-                COALESCE(
-                    (SELECT array_agg(dt.tag_id) FROM knowledge_document_tags dt WHERE dt.document_id = d.id),
-                    '{}'::uuid[]
-                ) AS tag_ids,
-                COALESCE(
-                    (SELECT array_agg(t.slug) FROM knowledge_document_tags dt
-                     JOIN knowledge_tags t ON t.id = dt.tag_id WHERE dt.document_id = d.id),
-                    '{}'::text[]
-                ) AS tag_slugs
-         FROM knowledge_chunk_embeddings e
-         JOIN knowledge_chunks c ON c.id = e.chunk_id
-         JOIN knowledge_documents d ON d.id = e.document_id
-         JOIN knowledge_product_versions pv ON pv.id = e.product_version_id
-         JOIN knowledge_products p ON p.id = pv.product_id
-         WHERE e.product_version_id = $1
-           AND d.enable_status = 'enabled'
-           AND d.deleted_at IS NULL
-           AND c.generation=d.active_generation
-           AND d.parse_status NOT IN ('deleting', 'deleted', 'cancelled')
-           AND ($7 OR d.index_ready)
-           AND c.chunk_type <> 'image_ocr_partial'
-           AND ($4 OR c.chunk_type <> 'wiki_page')
-           AND (
-                cardinality($5::uuid[]) = 0
-                OR EXISTS (
-                    SELECT 1 FROM knowledge_document_tags dt
-                    WHERE dt.document_id = d.id AND dt.tag_id = ANY($5)
-                )
-           )
-         ORDER BY e.embedding <=> CAST($2 AS vector)
-         LIMIT $6";
-    const KW_SQL: &str = "SELECT c.id AS chunk_id, c.content, c.chunk_type, c.document_id,
-                c.start_offset AS start_at, c.end_offset AS end_at, COALESCE(c.context_header, '') AS context_header,
-                COALESCE(d.object_ref, '') AS document_object_ref, d.title, c.generation, d.content_sha256 AS source_sha256,
-                CASE WHEN jsonb_typeof(c.source_locator)='array'
-                     THEN jsonb_path_query_array(c.source_locator,'$[*].evidence_locations[*]')
-                     ELSE c.source_locator->'evidence_locations' END AS evidence_locations,
-                (c.chunk_type='image_ocr' AND EXISTS(SELECT 1 FROM knowledge_image_chunk_links l WHERE l.chunk_id=c.id AND l.object_ref=c.context_header)) AS bound_image,
-                p.id AS product_id, p.kind AS product_kind,
-                pv.id AS version_id, pv.label AS version_label,
-                COALESCE(p.current_version_id = pv.id, false) AS is_current,
-                COALESCE(1.0 - (e.embedding <=> CAST($2 AS vector)), 0.0) AS vec_score,
-                COALESCE(ts_rank_cd(e.tsv, plainto_tsquery('simple', $3)), 0.0)::double precision AS kw_score,
-                COALESCE(
-                    (SELECT array_agg(dt.tag_id) FROM knowledge_document_tags dt WHERE dt.document_id = d.id),
-                    '{}'::uuid[]
-                ) AS tag_ids,
-                COALESCE(
-                    (SELECT array_agg(t.slug) FROM knowledge_document_tags dt
-                     JOIN knowledge_tags t ON t.id = dt.tag_id WHERE dt.document_id = d.id),
-                    '{}'::text[]
-                ) AS tag_slugs
-         FROM knowledge_chunk_embeddings e
-         JOIN knowledge_chunks c ON c.id = e.chunk_id
-         JOIN knowledge_documents d ON d.id = e.document_id
-         JOIN knowledge_product_versions pv ON pv.id = e.product_version_id
-         JOIN knowledge_products p ON p.id = pv.product_id
-         WHERE e.product_version_id = $1
-           AND d.enable_status = 'enabled'
-           AND d.deleted_at IS NULL
-           AND c.generation=d.active_generation
-           AND d.parse_status NOT IN ('deleting', 'deleted', 'cancelled')
-           AND ($7 OR d.index_ready)
-           AND c.chunk_type <> 'image_ocr_partial'
-           AND ($4 OR c.chunk_type <> 'wiki_page')
-           AND (
-                cardinality($5::uuid[]) = 0
-                OR EXISTS (
-                    SELECT 1 FROM knowledge_document_tags dt
-                    WHERE dt.document_id = d.id AND dt.tag_id = ANY($5)
-                )
-           )
-           AND e.tsv @@ plainto_tsquery('simple', $3)
-         ORDER BY ts_rank_cd(e.tsv, plainto_tsquery('simple', $3)) DESC
-         LIMIT $6";
     // $7 = bypass: when the gate is on, only index_ready documents are visible.
     let index_ready_bypass = !v1_index_ready_gate_on();
     let vec_rows = if vector_on {
-        sqlx::query(VEC_SQL)
+        sqlx::query(VECTOR_LANE_SQL)
             .bind(version_id)
             .bind(query_vec)
             .bind(query)
@@ -239,7 +210,7 @@ pub async fn hybrid_search_pg(
         Vec::new()
     };
     let kw_rows = if keyword_on {
-        sqlx::query(KW_SQL)
+        sqlx::query(KEYWORD_LANE_SQL)
             .bind(version_id)
             .bind(query_vec)
             .bind(query)
@@ -359,4 +330,31 @@ pub async fn resolve_pg_assembly_targets(
     targets.sort();
     targets.dedup();
     Ok(targets)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{KEYWORD_LANE_SQL, VECTOR_LANE_SQL};
+
+    #[test]
+    fn hybrid_lanes_share_filters_and_keep_their_order() {
+        let vector_filters = VECTOR_LANE_SQL
+            .strip_suffix(
+                "\n         ORDER BY e.embedding <=> CAST($2 AS vector)\n         LIMIT $6",
+            )
+            .expect("vector lane order");
+        let keyword_filters = KEYWORD_LANE_SQL
+            .strip_suffix("\n           AND e.tsv @@ plainto_tsquery('simple', $3)\n         ORDER BY ts_rank_cd(e.tsv, plainto_tsquery('simple', $3)) DESC\n         LIMIT $6")
+            .expect("keyword lane order");
+        assert_eq!(vector_filters, keyword_filters);
+        assert!(!VECTOR_LANE_SQL.contains("e.tsv @@"));
+        for marker in [
+            "($7 OR d.index_ready)",
+            "c.chunk_type <> 'image_ocr_partial'",
+            "($4 OR c.chunk_type <> 'wiki_page')",
+            "cardinality($5::uuid[]) = 0",
+        ] {
+            assert!(vector_filters.contains(marker), "{marker}");
+        }
+    }
 }
