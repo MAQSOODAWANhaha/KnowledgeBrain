@@ -273,31 +273,109 @@ struct StagedCloneDocument {
     kept_document_id: Option<Uuid>,
 }
 
+/// Source row fields copied onto the new document.
+struct ClonedDocumentInsert<'a> {
+    document_id: Uuid,
+    source: &'a sqlx::postgres::PgRow,
+    op: &'a str,
+    target_version_id: Uuid,
+    /// True when a published generation is copied with its index.
+    copy_keep: bool,
+}
+
+/// Published index copy and the postprocess job that renders it.
+struct KeptClonePublish {
+    document_id: Uuid,
+    source_document_id: Uuid,
+    target_version_id: Uuid,
+    render_source: RenderSource,
+}
+
 async fn stage_cloned_document(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     document: ClonedDocument<'_>,
 ) -> Result<StagedCloneDocument, String> {
-    let ClonedDocument {
-        source,
-        source_document_id,
-        op,
-        target_version_id,
-        keep_copy,
-    } = document;
     let document_id = Uuid::new_v4();
-    let source_generation = source
+    let render_source = kept_render_source(&document)?;
+    let copy_keep = render_source.is_some();
+    insert_cloned_document(
+        tx,
+        ClonedDocumentInsert {
+            document_id,
+            source: document.source,
+            op: document.op,
+            target_version_id: document.target_version_id,
+            copy_keep,
+        },
+    )
+    .await?;
+    crate::workflow::record_document_change(&mut *tx, document_id, None)
+        .await
+        .map_err(|e| e.to_string())?;
+    platform::register_knowledge_document_object_in_tx(
+        &mut *tx,
+        document_id,
+        "application/octet-stream",
+        &format!("knowledge-document:{document_id}"),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    sqlx::query(
+        "INSERT INTO knowledge_document_tags (document_id, tag_id)
+         SELECT $1, tag_id FROM knowledge_document_tags WHERE document_id = $2",
+    )
+    .bind(document_id)
+    .bind(document.source_document_id)
+    .execute(&mut **tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    if let Some(render_source) = render_source {
+        publish_kept_clone(
+            tx,
+            KeptClonePublish {
+                document_id,
+                source_document_id: document.source_document_id,
+                target_version_id: document.target_version_id,
+                render_source,
+            },
+        )
+        .await?;
+    }
+    Ok(staged_clone_follow_up(
+        document_id,
+        document.target_version_id,
+        copy_keep,
+    ))
+}
+
+/// A keep reuses the published generation only when the embedding model matches.
+fn kept_render_source(document: &ClonedDocument<'_>) -> Result<Option<RenderSource>, String> {
+    let source_generation = document
+        .source
         .try_get::<Option<i32>, _>("published_generation")
         .map_err(|e| e.to_string())?;
-    let render_source = source_generation
-        .filter(|_| op == "keep" && keep_copy)
+    Ok(source_generation
+        .filter(|_| document.op == "keep" && document.keep_copy)
         .map(|generation| RenderSource {
-            document_id: source_document_id,
+            document_id: document.source_document_id,
             generation,
-        });
-    let copy_keep = render_source.is_some();
-    // Keep copies start processing, bypassing the automatic Convert
-    // obligation. Reparses start pending with their final source metadata
-    // so the trigger captures the correct manual passages at insertion.
+        }))
+}
+
+/// Keep copies start processing, bypassing the automatic Convert obligation.
+/// Reparses start pending with their final source metadata so the trigger
+/// captures the correct manual passages at insertion.
+async fn insert_cloned_document(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    insert: ClonedDocumentInsert<'_>,
+) -> Result<(), String> {
+    let ClonedDocumentInsert {
+        document_id,
+        source,
+        op,
+        target_version_id,
+        copy_keep,
+    } = insert;
     sqlx::query(
         "INSERT INTO knowledge_documents (
             id, product_version_id, title, parse_status, enable_status,
@@ -336,49 +414,49 @@ async fn stage_cloned_document(
     .execute(&mut **tx)
     .await
     .map_err(|e| e.to_string())?;
-    crate::workflow::record_document_change(&mut *tx, document_id, None)
-        .await
-        .map_err(|e| e.to_string())?;
-    platform::register_knowledge_document_object_in_tx(
+    Ok(())
+}
+
+async fn publish_kept_clone(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    publish: KeptClonePublish,
+) -> Result<(), String> {
+    let KeptClonePublish {
+        document_id,
+        source_document_id,
+        target_version_id,
+        render_source,
+    } = publish;
+    crate::catalog::copy_document_index_tx(
+        &mut *tx,
+        source_document_id,
+        document_id,
+        target_version_id,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    crate::workflow::put_tx(
         &mut *tx,
         document_id,
-        "application/octet-stream",
-        &format!("knowledge-document:{document_id}"),
+        target_version_id,
+        1,
+        &crate::workflow::Work::Postprocess {
+            clone_keep: true,
+            render_source: Some(render_source),
+        },
     )
     .await
     .map_err(|e| e.to_string())?;
-    sqlx::query(
-        "INSERT INTO knowledge_document_tags (document_id, tag_id)
-         SELECT $1, tag_id FROM knowledge_document_tags WHERE document_id = $2",
-    )
-    .bind(document_id)
-    .bind(source_document_id)
-    .execute(&mut **tx)
-    .await
-    .map_err(|e| e.to_string())?;
-    if copy_keep {
-        crate::catalog::copy_document_index_tx(
-            &mut *tx,
-            source_document_id,
-            document_id,
-            target_version_id,
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-        crate::workflow::put_tx(
-            &mut *tx,
-            document_id,
-            target_version_id,
-            1,
-            &crate::workflow::Work::Postprocess {
-                clone_keep: true,
-                render_source,
-            },
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-    }
-    Ok(StagedCloneDocument {
+    Ok(())
+}
+
+/// Keep copies continue at postprocess. Reparses start document processing.
+fn staged_clone_follow_up(
+    document_id: Uuid,
+    target_version_id: Uuid,
+    copy_keep: bool,
+) -> StagedCloneDocument {
+    StagedCloneDocument {
         follow_up: FollowUp {
             task_type: if copy_keep {
                 platform::TYPE_POST_PROCESS
@@ -395,7 +473,7 @@ async fn stage_cloned_document(
             clone_keep: copy_keep,
         },
         kept_document_id: copy_keep.then_some(document_id),
-    })
+    }
 }
 
 /// Durable input to the clone's postprocess job, fixed in the index-copy transaction.
