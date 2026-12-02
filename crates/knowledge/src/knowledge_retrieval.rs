@@ -1217,31 +1217,7 @@ pub fn validate_evidence_batch_v3(
         total_bytes = total_bytes.checked_add(chunk.len() as u64).ok_or_else(|| {
             KnowledgeRetrievalError::InvalidHit("v2 hit byte quota overflow".into())
         })?;
-        let media_valid = match (&hit.source_type, &hit.media) {
-            (KnowledgeSourceTypeV2::ImageOcr, Some(media)) => {
-                !media.image_artifact_revision_id.is_nil()
-                    && media.object_ref == format!("objects/{}", media.sha256)
-                    && media.sha256.len() == 64
-                    && media
-                        .sha256
-                        .bytes()
-                        .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-                    && matches!(
-                        media.media_type.as_str(),
-                        "image/png" | "image/jpeg" | "image/webp"
-                    )
-                    && media.width > 0
-                    && media.height > 0
-                    && media.frozen_document_display_name == hit.frozen_document_display_name
-                    && media
-                        .bounding_region
-                        .as_ref()
-                        .is_none_or(|value| value.is_object())
-            }
-            (KnowledgeSourceTypeV2::ImageOcr, None) => false,
-            (_, None) => true,
-            (_, Some(_)) => false,
-        };
+        let media_valid = evidence_media_matches_source(hit);
         if hit.schema_version != KNOWLEDGE_EVIDENCE_SCHEMA_V3
             || !media_valid
             || hit.workspace_kind != expected_workspace_kind
@@ -1310,6 +1286,36 @@ pub fn validate_evidence_batch_v3(
         ));
     }
     Ok(())
+}
+
+/// Image OCR hits must carry one immutable media identity. Every other
+/// trusted source must carry none.
+fn evidence_media_matches_source(hit: &KnowledgeEvidenceHitV3) -> bool {
+    match (&hit.source_type, &hit.media) {
+        (KnowledgeSourceTypeV2::ImageOcr, Some(media)) => {
+            !media.image_artifact_revision_id.is_nil()
+                && media.object_ref == format!("objects/{}", media.sha256)
+                && media.sha256.len() == 64
+                && media
+                    .sha256
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+                && matches!(
+                    media.media_type.as_str(),
+                    "image/png" | "image/jpeg" | "image/webp"
+                )
+                && media.width > 0
+                && media.height > 0
+                && media.frozen_document_display_name == hit.frozen_document_display_name
+                && media
+                    .bounding_region
+                    .as_ref()
+                    .is_none_or(|value| value.is_object())
+        }
+        (KnowledgeSourceTypeV2::ImageOcr, None) => false,
+        (_, None) => true,
+        (_, Some(_)) => false,
+    }
 }
 
 fn is_unit_interval_millionths(value: &str) -> bool {
