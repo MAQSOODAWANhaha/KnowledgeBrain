@@ -230,84 +230,26 @@ pub async fn run_convert(
         )
         .await;
     }
-    let input_key = platform::sha256_hex(
-        &serde_json::to_vec(&(
-            "source-coordinates-v2",
-            platform::sha256_hex(markdown.as_bytes()),
-            &source_contract,
-            &cfg,
-            opts.parent_child,
-            opts.parent_size,
-            opts.child_size,
-            title,
-        ))
-        .map_err(|e| e.to_string())?,
-    );
-    let prior_spans = document_stage_spans(pool, document_id, attempt).await;
-    let existing_chunks = crate::load_document_chunks(pool, document_id)
-        .await
-        .unwrap_or_default();
-    let chunks = if crate::obs::stage_satisfied(&prior_spans, crate::obs::SPAN_CHUNKING)
-        && prior_spans.iter().any(|span| {
-            span.name == crate::obs::SPAN_CHUNKING
-                && span
-                    .output
-                    .as_ref()
-                    .is_some_and(|out| out["input_sha256"].as_str() == Some(input_key.as_str()))
-        })
-        && !existing_chunks.is_empty()
-    {
-        tracing::info!(
-            document_id = %document_id,
-            chunks = existing_chunks.len(),
-            "parse chunking reuse"
-        );
-        existing_chunks
-    } else {
-        let _ = crate::start_span(
-            pool,
+    let Some(chunks) = resolve_convert_chunks(
+        pool,
+        ConvertChunks {
             document_id,
             attempt,
-            crate::obs::SPAN_CHUNKING,
-            Some(crate::obs::ROOT_NAME),
-            None,
-        )
-        .await;
-        let mut split = crate::chunker::split_for_index(
-            &markdown,
             version_id,
-            document_id,
+            markdown: &markdown,
+            source_units: &source_units,
+            source_contract: &source_contract,
             cfg,
-            opts.parent_child
-                .then_some((opts.parent_size, opts.child_size)),
+            parent_child: opts.parent_child,
+            parent_size: opts.parent_size,
+            child_size: opts.child_size,
             room,
-        );
-        // D3: attach structured source locators (page/bbox/table grid) to chunks.
-        crate::chunker::annotate_source_locators(
-            &mut split,
-            &markdown,
-            &source_units,
-            source_contract.as_ref(),
-        );
-        let kept = crate::index::keep_nonempty_chunks(split);
-        if !crate::workflow::stage_index(pool, document_id, attempt, &kept, &[], true).await? {
-            return Ok(());
-        }
-        let _ = crate::finish_span(
-            pool,
-            document_id,
-            attempt,
-            crate::obs::SPAN_CHUNKING,
-            crate::obs::STATUS_DONE,
-            Some(serde_json::json!({"chunks": kept.len(),"input_sha256": input_key})),
-        )
-        .await;
-        tracing::info!(
-            document_id = %document_id,
-            chunks = kept.len(),
-            "parse chunking done"
-        );
-        kept
+            title,
+        },
+    )
+    .await?
+    else {
+        return Ok(());
     };
     let _ = crate::start_span(
         pool,
@@ -731,6 +673,122 @@ async fn index_supplied_passages(pool: &PgPool, job: SuppliedPassages<'_>) -> Re
         }
     }
     Ok(())
+}
+
+struct ConvertChunks<'a> {
+    document_id: Uuid,
+    attempt: i32,
+    version_id: Uuid,
+    markdown: &'a str,
+    source_units: &'a [docparser::StructuredSourceUnit],
+    source_contract: &'a Option<docparser::SourceContract>,
+    cfg: crate::chunker::SplitterConfig,
+    parent_child: bool,
+    parent_size: usize,
+    child_size: usize,
+    room: usize,
+    title: &'a str,
+}
+
+/// Reuse chunks when the chunking span already recorded this source hash.
+/// Otherwise split, attach source locators, and stage the chunk rows.
+///
+/// `Ok(None)` means this generation is no longer current.
+async fn resolve_convert_chunks(
+    pool: &PgPool,
+    job: ConvertChunks<'_>,
+) -> Result<Option<Vec<crate::Chunk>>, String> {
+    let ConvertChunks {
+        document_id,
+        attempt,
+        version_id,
+        markdown,
+        source_units,
+        source_contract,
+        cfg,
+        parent_child,
+        parent_size,
+        child_size,
+        room,
+        title,
+    } = job;
+    let input_key = platform::sha256_hex(
+        &serde_json::to_vec(&(
+            "source-coordinates-v2",
+            platform::sha256_hex(markdown.as_bytes()),
+            source_contract,
+            &cfg,
+            parent_child,
+            parent_size,
+            child_size,
+            title,
+        ))
+        .map_err(|e| e.to_string())?,
+    );
+    let prior_spans = document_stage_spans(pool, document_id, attempt).await;
+    let existing_chunks = crate::load_document_chunks(pool, document_id)
+        .await
+        .unwrap_or_default();
+    if crate::obs::stage_satisfied(&prior_spans, crate::obs::SPAN_CHUNKING)
+        && prior_spans.iter().any(|span| {
+            span.name == crate::obs::SPAN_CHUNKING
+                && span
+                    .output
+                    .as_ref()
+                    .is_some_and(|out| out["input_sha256"].as_str() == Some(input_key.as_str()))
+        })
+        && !existing_chunks.is_empty()
+    {
+        tracing::info!(
+            document_id = %document_id,
+            chunks = existing_chunks.len(),
+            "parse chunking reuse"
+        );
+        return Ok(Some(existing_chunks));
+    }
+    let _ = crate::start_span(
+        pool,
+        document_id,
+        attempt,
+        crate::obs::SPAN_CHUNKING,
+        Some(crate::obs::ROOT_NAME),
+        None,
+    )
+    .await;
+    let mut split = crate::chunker::split_for_index(
+        markdown,
+        version_id,
+        document_id,
+        cfg,
+        parent_child.then_some((parent_size, child_size)),
+        room,
+    );
+    // D3: attach structured source locators (page/bbox/table grid) to chunks.
+    crate::chunker::annotate_source_locators(
+        &mut split,
+        markdown,
+        source_units,
+        source_contract.as_ref(),
+    );
+    let kept = crate::index::keep_nonempty_chunks(split);
+    if !crate::workflow::stage_index(pool, document_id, attempt, &kept, &[], true).await? {
+        return Ok(None);
+    }
+    let _ = crate::finish_span(
+        pool,
+        document_id,
+        attempt,
+        crate::obs::SPAN_CHUNKING,
+        crate::obs::STATUS_DONE,
+        Some(serde_json::json!({"chunks": kept.len(),"input_sha256": input_key})),
+    )
+    .await;
+    tracing::info!(
+        document_id = %document_id,
+        chunks = kept.len(),
+        "parse chunking done"
+    );
+    Ok(Some(kept))
 }
 
 struct ConvertMarkdown<'a> {
