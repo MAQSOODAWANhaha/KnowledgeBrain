@@ -313,6 +313,20 @@ pub fn annotate_source_locators(
     }
 }
 
+/// Facts shared by every rendered span of one source unit.
+struct UnitEvidence<'a> {
+    markdown: &'a str,
+    window: std::ops::Range<usize>,
+    unit_key: &'a str,
+    physical: &'a docparser::StructuredSourceLocator,
+    public_locator: &'a serde_json::Value,
+    parser_version: &'a str,
+    markdown_sha256: &'a str,
+    table_rows: bool,
+    page_region: Option<docparser::PageRegion>,
+    continuations: &'a [&'a docparser::TableContinuation],
+}
+
 fn physical_evidence_locations(
     markdown: &str,
     window: std::ops::Range<usize>,
@@ -323,64 +337,119 @@ fn physical_evidence_locations(
     let Some(physical) = &identity.physical_locator else {
         return Vec::new();
     };
+    let public_locator = public_physical_locator(physical);
+    let table_rows = one_span_per_table_row(physical, unit, identity);
+    let continuations = unit_continuations(contract, &unit.key);
+    let evidence = UnitEvidence {
+        markdown,
+        window,
+        unit_key: &unit.key,
+        physical,
+        public_locator: &public_locator,
+        parser_version: &contract.parser_version,
+        markdown_sha256: &contract.markdown_sha256,
+        table_rows,
+        page_region: identity.page_region,
+        continuations: &continuations,
+    };
+    let mut locations = Vec::new();
+    for (ordinal, span) in identity.rendered_spans.iter().enumerate() {
+        if let Some(location) = location_for_span(&evidence, ordinal, span) {
+            locations.push(location);
+        }
+    }
+    locations
+}
+
+/// Spreadsheet cell grids and the raw image ref stay off the public locator.
+fn public_physical_locator(physical: &docparser::StructuredSourceLocator) -> serde_json::Value {
     let mut public_locator = serde_json::to_value(physical).expect("serializable native locator");
     if let Some(fields) = public_locator.as_object_mut() {
         for key in ["cells", "merged_ranges", "defined_tables", "original_ref"] {
             fields.remove(key);
         }
     }
-    let table_rows = matches!(
+    public_locator
+}
+
+fn one_span_per_table_row(
+    physical: &docparser::StructuredSourceLocator,
+    unit: &docparser::StructuredSourceUnit,
+    identity: &docparser::SourceUnitIdentity,
+) -> bool {
+    matches!(
         physical,
         docparser::StructuredSourceLocator::PageTable { .. }
     ) && unit
         .grid
         .as_ref()
-        .is_some_and(|grid| grid.row_count as usize == identity.rendered_spans.len());
-    let links: Vec<_> = contract
+        .is_some_and(|grid| grid.row_count as usize == identity.rendered_spans.len())
+}
+
+fn unit_continuations<'a>(
+    contract: &'a docparser::SourceContract,
+    unit_key: &str,
+) -> Vec<&'a docparser::TableContinuation> {
+    contract
         .table_continuations
         .iter()
-        .filter(|link| link.before_table_id == unit.key || link.after_table_id == unit.key)
-        .collect();
-    let mut locations = Vec::new();
-    for (ordinal, span) in identity.rendered_spans.iter().enumerate() {
-        let quote = window.start.max(span.start_byte)..window.end.min(span.end_byte);
-        if quote.is_empty() {
-            continue;
-        }
-        let mut location = serde_json::json!({
-            "unit_id":unit.key, "physical":public_locator, "parser_version":contract.parser_version,
-            "markdown_sha256":contract.markdown_sha256, "start_byte":span.start_byte, "end_byte":span.end_byte,
-            "quote_start_byte":quote.start, "quote_end_byte":quote.end,
-        });
-        let source = &markdown[span.start_byte..span.end_byte];
-        let row = table_rows && !source.contains('\n');
-        if row {
-            location["row_ordinal"] = serde_json::json!(ordinal);
-        }
-        if let Some(region) = identity.page_region {
-            location["page_region"] = serde_json::json!(region);
-        }
-        if row || identity.page_region.is_some() {
-            location["quote"] = serde_json::json!(&markdown[quote]);
-        }
-        if !links.is_empty() {
-            location["continuations"] = serde_json::json!(links);
-        }
-        if matches!(physical, docparser::StructuredSourceLocator::Image { .. }) {
-            let key = if source.starts_with("objects/") {
-                Some(source.to_owned())
-            } else {
-                crate::enrichment::markdown_image_keys(source)
-                    .into_iter()
-                    .next()
-            };
-            if let Some(key) = key {
-                location["image_object_ref"] = serde_json::json!(key);
-            }
-        }
-        locations.push(location);
+        .filter(|link| link.before_table_id == unit_key || link.after_table_id == unit_key)
+        .collect()
+}
+
+/// A span that misses the chunk window is omitted. A quote is stored only for a
+/// single table row or a span that already has a page region.
+fn location_for_span(
+    evidence: &UnitEvidence<'_>,
+    ordinal: usize,
+    span: &docparser::RenderedSpan,
+) -> Option<serde_json::Value> {
+    let quote = evidence.window.start.max(span.start_byte)..evidence.window.end.min(span.end_byte);
+    if quote.is_empty() {
+        return None;
     }
-    locations
+    let mut location = serde_json::json!({
+        "unit_id": evidence.unit_key,
+        "physical": evidence.public_locator,
+        "parser_version": evidence.parser_version,
+        "markdown_sha256": evidence.markdown_sha256,
+        "start_byte": span.start_byte,
+        "end_byte": span.end_byte,
+        "quote_start_byte": quote.start,
+        "quote_end_byte": quote.end,
+    });
+    let source = &evidence.markdown[span.start_byte..span.end_byte];
+    let row = evidence.table_rows && !source.contains('\n');
+    if row {
+        location["row_ordinal"] = serde_json::json!(ordinal);
+    }
+    if let Some(region) = evidence.page_region {
+        location["page_region"] = serde_json::json!(region);
+    }
+    if row || evidence.page_region.is_some() {
+        location["quote"] = serde_json::json!(&evidence.markdown[quote]);
+    }
+    if !evidence.continuations.is_empty() {
+        location["continuations"] = serde_json::json!(evidence.continuations);
+    }
+    if let Some(key) = image_object_key(evidence.physical, source) {
+        location["image_object_ref"] = serde_json::json!(key);
+    }
+    Some(location)
+}
+
+/// Plain `objects/` text is the key. Any other image span uses its first markdown image.
+fn image_object_key(physical: &docparser::StructuredSourceLocator, source: &str) -> Option<String> {
+    if !matches!(physical, docparser::StructuredSourceLocator::Image { .. }) {
+        return None;
+    }
+    if source.starts_with("objects/") {
+        Some(source.to_owned())
+    } else {
+        crate::enrichment::markdown_image_keys(source)
+            .into_iter()
+            .next()
+    }
 }
 
 /// Text carries a list of source units; OCR carries the verified image occurrences.
