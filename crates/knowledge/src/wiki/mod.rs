@@ -237,12 +237,34 @@ pub fn process_ingest_on_job(store: &mut WikiJob, version_id: Uuid) -> Result<()
         release_inflight(store, version_id);
         return Ok(());
     }
-    let mut slugs: Vec<(String, String)> = Vec::new();
-    let mut done_ids: Vec<i64> = Vec::new();
+    let model = version.wiki_chat_model().to_string();
+    let mut batch = collect_claimed_ingest(store, version_id, &claimed)?;
+    let (written, failed_docs) = reduce_grouped(store, version_id, &model, batch.grouped);
+    finish_mapped_ingest(store, &batch.mapped, &failed_docs, &mut batch.done_ids);
+    trim_ops(store, &batch.done_ids);
+    enqueue_written_slugs(store, version_id, &written);
+    schedule_open_wiki_lanes(store, version_id);
+    release_inflight(store, version_id);
+    Ok(())
+}
+
+/// Updates produced by one claimed ingest batch, plus ops already finished.
+struct ClaimedIngest {
+    grouped: std::collections::HashMap<String, Vec<SlugUpdate>>,
+    done_ids: Vec<i64>,
+    mapped: Vec<(i64, Uuid)>,
+}
+
+fn collect_claimed_ingest(
+    store: &mut WikiJob,
+    version_id: Uuid,
+    claimed: &[WikiPendingOp],
+) -> Result<ClaimedIngest, String> {
     let mut grouped: std::collections::HashMap<String, Vec<SlugUpdate>> =
         std::collections::HashMap::new();
-    let mut mapped: Vec<(i64, Uuid)> = Vec::new();
-    for op in &claimed {
+    let mut done_ids = Vec::new();
+    let mut mapped = Vec::new();
+    for op in claimed {
         match op.op.as_str() {
             OP_RETRACT => {
                 for update in retract_document_updates(store, version_id, op)? {
@@ -251,49 +273,67 @@ pub fn process_ingest_on_job(store: &mut WikiJob, version_id: Uuid) -> Result<()
                 done_ids.push(op.id);
             }
             _ => {
-                let Some(did) = op.document_id else {
+                let Some(document_id) = op.document_id else {
                     done_ids.push(op.id);
                     continue;
                 };
-                if is_tombstoned_on_job(store, version_id, did) {
-                    store.finalize_subtask(did);
+                if is_tombstoned_on_job(store, version_id, document_id) {
+                    store.finalize_subtask(document_id);
                     done_ids.push(op.id);
                     continue;
                 }
-                match map_document(store, version_id, did) {
+                match map_document(store, version_id, document_id) {
                     Ok(updates) if updates.is_empty() => {
-                        store.finalize_subtask(did);
+                        store.finalize_subtask(document_id);
                         done_ids.push(op.id);
                     }
                     Ok(updates) => {
-                        for u in updates {
-                            grouped.entry(u.slug.clone()).or_default().push(u);
+                        for update in updates {
+                            grouped.entry(update.slug.clone()).or_default().push(update);
                         }
-                        mapped.push((op.id, did));
+                        mapped.push((op.id, document_id));
                     }
                     Err(_) => {
-                        record_ingest_failure(store, op.id, did, "wiki map failed", &mut done_ids);
+                        record_ingest_failure(
+                            store,
+                            op.id,
+                            document_id,
+                            "wiki map failed",
+                            &mut done_ids,
+                        );
                     }
                 }
             }
         }
     }
-    let model = version.wiki_chat_model().to_string();
-    let (written, failed_docs) = reduce_grouped(store, version_id, &model, grouped);
-    slugs.extend(written);
-    for (op_id, did) in mapped {
-        if failed_docs.contains(&did) {
-            record_ingest_failure(store, op_id, did, "wiki reduce failed", &mut done_ids);
+    Ok(ClaimedIngest {
+        grouped,
+        done_ids,
+        mapped,
+    })
+}
+
+fn finish_mapped_ingest(
+    store: &mut WikiJob,
+    mapped: &[(i64, Uuid)],
+    failed_docs: &std::collections::HashSet<Uuid>,
+    done_ids: &mut Vec<i64>,
+) {
+    for (op_id, document_id) in mapped {
+        if failed_docs.contains(document_id) {
+            record_ingest_failure(store, *op_id, *document_id, "wiki reduce failed", done_ids);
             continue;
         }
-        store.finalize_subtask(did);
-        done_ids.push(op_id);
+        store.finalize_subtask(*document_id);
+        done_ids.push(*op_id);
     }
-    trim_ops(store, &done_ids);
-    if !slugs.is_empty() {
-        plan_and_apply_taxonomy(store, version_id, &slugs);
+}
+
+fn enqueue_written_slugs(store: &mut WikiJob, version_id: Uuid, slugs: &[(String, String)]) {
+    if slugs.is_empty() {
+        return;
     }
-    let wrote = !slugs.is_empty();
+    plan_and_apply_taxonomy(store, version_id, slugs);
     for (slug, title) in slugs {
         push_op(
             store,
@@ -301,8 +341,8 @@ pub fn process_ingest_on_job(store: &mut WikiJob, version_id: Uuid) -> Result<()
             version_id,
             OP_SLUG,
             None,
-            &slug,
-            &title,
+            slug,
+            title,
         );
         push_op(
             store,
@@ -311,24 +351,25 @@ pub fn process_ingest_on_job(store: &mut WikiJob, version_id: Uuid) -> Result<()
             OP_CHANGE,
             None,
             "",
-            &title,
+            title,
         );
     }
-    if wrote {
-        push_op(
-            store,
-            TYPE_WIKI_FINALIZE,
-            version_id,
-            OP_FOLDER_PRUNE,
-            None,
-            "",
-            "",
-        );
-    }
+    push_op(
+        store,
+        TYPE_WIKI_FINALIZE,
+        version_id,
+        OP_FOLDER_PRUNE,
+        None,
+        "",
+        "",
+    );
+}
+
+fn schedule_open_wiki_lanes(store: &mut WikiJob, version_id: Uuid) {
     if store
         .wiki_ops
         .iter()
-        .any(|o| o.lane == TYPE_WIKI_FINALIZE && o.version_id == version_id)
+        .any(|op| op.lane == TYPE_WIKI_FINALIZE && op.version_id == version_id)
     {
         schedule_trigger(
             store,
@@ -341,7 +382,7 @@ pub fn process_ingest_on_job(store: &mut WikiJob, version_id: Uuid) -> Result<()
     if store
         .wiki_ops
         .iter()
-        .any(|o| o.lane == TYPE_WIKI_INGEST && o.version_id == version_id)
+        .any(|op| op.lane == TYPE_WIKI_INGEST && op.version_id == version_id)
     {
         schedule_trigger(
             store,
@@ -351,8 +392,6 @@ pub fn process_ingest_on_job(store: &mut WikiJob, version_id: Uuid) -> Result<()
             &ingest_task_id(version_id),
         );
     }
-    release_inflight(store, version_id);
-    Ok(())
 }
 
 pub fn process_finalize_on_job(store: &mut WikiJob, version_id: Uuid) -> Result<(), String> {
