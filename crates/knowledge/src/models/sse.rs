@@ -202,88 +202,93 @@ fn apply_sse_data(
     calls: &mut BTreeMap<u64, ChatToolCall>,
     data: &str,
 ) -> Result<(), String> {
-    let v: Value = serde_json::from_str(data)
+    let event: Value = serde_json::from_str(data)
         .map_err(|e| format!("sse chat json: {e}: {}", truncate(data, 180)))?;
-    if let Some(usage) = usage(&v["usage"]) {
-        // Streaming counts are cumulative snapshots, not increments per event.
-        turn.usage = Some(usage);
-    }
-    if let Some(reason) = v["choices"][0]["finish_reason"].as_str() {
-        turn.finish_reason = reason.to_owned();
-    }
-    if let Some(text) = v["choices"][0]["delta"]["content"].as_str() {
-        turn.content.push_str(text);
-    }
-    if let Some(items) = v["choices"][0]["delta"]["tool_calls"].as_array() {
-        for item in items {
-            let index = item.get("index").and_then(Value::as_u64).unwrap_or(0);
-            let slot = calls.entry(index).or_default();
-            if let Some(id) = item.get("id").and_then(Value::as_str) {
-                slot.id = id.to_owned();
-            }
-            if let Some(name) = item["function"]["name"].as_str() {
-                slot.name.push_str(name);
-            }
-            if let Some(arguments) = item["function"]["arguments"].as_str() {
-                slot.arguments.push_str(arguments);
-            }
-        }
-    }
-    if turn.content.is_empty()
-        && let Some(text) = v["choices"][0]["message"]["content"].as_str()
-    {
-        turn.content.push_str(text);
-    }
-    if let Some(items) = v["choices"][0]["message"]["tool_calls"].as_array() {
-        for (index, item) in items.iter().enumerate() {
-            calls.insert(
-                index as u64,
-                ChatToolCall {
-                    id: item
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned(),
-                    name: item["function"]["name"].as_str().unwrap_or("").to_owned(),
-                    arguments: item["function"]["arguments"]
-                        .as_str()
-                        .unwrap_or("")
-                        .to_owned(),
-                },
-            );
-        }
-    }
+    let choice = &event["choices"][0];
+    record_sse_snapshot(turn, &event, choice);
+    append_sse_delta(turn, calls, choice);
+    apply_sse_message(turn, calls, choice);
     Ok(())
 }
 
+/// Usage and finish reason replace the previous event. Streaming token counts
+/// are cumulative snapshots, not increments.
+fn record_sse_snapshot(turn: &mut ChatTurn, event: &Value, choice: &Value) {
+    if let Some(usage) = usage(&event["usage"]) {
+        turn.usage = Some(usage);
+    }
+    if let Some(reason) = choice["finish_reason"].as_str() {
+        turn.finish_reason = reason.to_owned();
+    }
+}
+
+/// Delta text and tool-call fragments append. A missing tool-call index is 0.
+fn append_sse_delta(turn: &mut ChatTurn, calls: &mut BTreeMap<u64, ChatToolCall>, choice: &Value) {
+    if let Some(text) = choice["delta"]["content"].as_str() {
+        turn.content.push_str(text);
+    }
+    let Some(items) = choice["delta"]["tool_calls"].as_array() else {
+        return;
+    };
+    for item in items {
+        let index = item.get("index").and_then(Value::as_u64).unwrap_or(0);
+        let slot = calls.entry(index).or_default();
+        if let Some(id) = item.get("id").and_then(Value::as_str) {
+            slot.id = id.to_owned();
+        }
+        if let Some(name) = item["function"]["name"].as_str() {
+            slot.name.push_str(name);
+        }
+        if let Some(arguments) = item["function"]["arguments"].as_str() {
+            slot.arguments.push_str(arguments);
+        }
+    }
+}
+
+/// A full message fills content only when no delta text arrived, and replaces
+/// tool calls by array position rather than appending fragments.
+fn apply_sse_message(turn: &mut ChatTurn, calls: &mut BTreeMap<u64, ChatToolCall>, choice: &Value) {
+    if turn.content.is_empty()
+        && let Some(text) = choice["message"]["content"].as_str()
+    {
+        turn.content.push_str(text);
+    }
+    let Some(items) = choice["message"]["tool_calls"].as_array() else {
+        return;
+    };
+    for (index, item) in items.iter().enumerate() {
+        calls.insert(index as u64, chat_tool_call(item));
+    }
+}
+
+fn chat_tool_call(item: &Value) -> ChatToolCall {
+    ChatToolCall {
+        id: item
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        name: item["function"]["name"].as_str().unwrap_or("").to_owned(),
+        arguments: item["function"]["arguments"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned(),
+    }
+}
+
 fn unary_turn(v: &Value) -> Result<ChatTurn, String> {
+    let choice = &v["choices"][0];
     let mut turn = ChatTurn {
         usage: usage(&v["usage"]),
-        content: v["choices"][0]["message"]["content"]
+        content: choice["message"]["content"]
             .as_str()
             .unwrap_or("")
             .to_owned(),
-        finish_reason: v["choices"][0]["finish_reason"]
-            .as_str()
-            .unwrap_or("")
-            .to_owned(),
+        finish_reason: choice["finish_reason"].as_str().unwrap_or("").to_owned(),
         tool_calls: Vec::new(),
     };
-    if let Some(items) = v["choices"][0]["message"]["tool_calls"].as_array() {
-        for item in items {
-            turn.tool_calls.push(ChatToolCall {
-                id: item
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
-                name: item["function"]["name"].as_str().unwrap_or("").to_owned(),
-                arguments: item["function"]["arguments"]
-                    .as_str()
-                    .unwrap_or("")
-                    .to_owned(),
-            });
-        }
+    if let Some(items) = choice["message"]["tool_calls"].as_array() {
+        turn.tool_calls.extend(items.iter().map(chat_tool_call));
     }
     Ok(turn)
 }
