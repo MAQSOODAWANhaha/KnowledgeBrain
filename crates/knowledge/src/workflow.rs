@@ -349,127 +349,294 @@ pub async fn complete(
 pub async fn dispatch(pool: &PgPool) -> Result<(), String> {
     // Recovery is independent of optional housekeeping and creates a fresh
     // generation barrier. A timed-out worker cannot later publish into it.
+    recover_stale_converts(pool).await?;
+    let max_deliveries = outbox_max_deliveries();
+    for job in due_outbox_jobs(pool).await? {
+        deliver_outbox_job(pool, job, max_deliveries).await?;
+    }
+    Ok(())
+}
+
+fn outbox_max_deliveries() -> i32 {
+    std::env::var("KNOWLEDGEBRAIN_OUTBOX_MAX_DELIVERIES")
+        .ok()
+        .and_then(|value| value.parse::<i32>().ok())
+        .filter(|count| *count > 0)
+        .unwrap_or(20)
+}
+
+async fn recover_stale_converts(pool: &PgPool) -> Result<(), String> {
     let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
-    let stale:Vec<Uuid>=sqlx::query_scalar("SELECT d.id FROM knowledge_documents d WHERE d.parse_status='processing' AND d.deleted_at IS NULL AND d.updated_at<now()-make_interval(secs=>$1::double precision) AND EXISTS(SELECT 1 FROM knowledge_job_outbox o WHERE o.document_id=d.id AND o.attempt=d.attempt AND o.job_key='convert' AND o.state IN ('pending','published')) ORDER BY d.id FOR UPDATE")
-        .bind(platform::HOUSEKEEP_STALE_SECS).fetch_all(&mut *tx).await.map_err(|e|e.to_string())?;
+    let stale: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT d.id FROM knowledge_documents d WHERE d.parse_status='processing' AND d.deleted_at IS NULL AND d.updated_at<now()-make_interval(secs=>$1::double precision) AND EXISTS(SELECT 1 FROM knowledge_job_outbox o WHERE o.document_id=d.id AND o.attempt=d.attempt AND o.job_key='convert' AND o.state IN ('pending','published')) ORDER BY d.id FOR UPDATE",
+    )
+    .bind(platform::HOUSEKEEP_STALE_SECS)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
     for id in stale {
         let before = capture_document_state(&mut tx, id)
             .await
             .map_err(|e| e.to_string())?;
         sqlx::query("UPDATE knowledge_documents SET attempt=attempt+1,parse_status='pending',enable_status='disabled',index_ready=false,pending_subtasks_count=0,summary_status='none',error_message='',updated_at=now() WHERE id=$1")
-            .bind(id).execute(&mut *tx).await.map_err(|e|e.to_string())?;
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
         record_document_change(&mut tx, id, before)
             .await
             .map_err(|e| e.to_string())?;
     }
     tx.commit().await.map_err(|e| e.to_string())?;
-    let max_attempts = std::env::var("KNOWLEDGEBRAIN_OUTBOX_MAX_DELIVERIES")
-        .ok()
-        .and_then(|v| v.parse::<i32>().ok())
-        .filter(|n| *n > 0)
-        .unwrap_or(20);
-    let rows:Vec<(Uuid,Uuid,i32,String,serde_json::Value,i32,i64)>=sqlx::query_as("SELECT document_id,product_version_id,attempt,job_key,payload,deliveries,revision FROM knowledge_job_outbox o WHERE state IN ('pending','published') AND next_delivery_at<=now() AND (job_key='reconcile' OR EXISTS(SELECT 1 FROM knowledge_documents d WHERE d.id=o.document_id AND d.attempt=o.attempt AND d.deleted_at IS NULL AND (d.parse_status IN ('pending','processing','finalizing') OR (d.parse_status='failed' AND o.job_key='convert')))) ORDER BY next_delivery_at LIMIT 100")
-        .fetch_all(pool).await.map_err(|e|e.to_string())?;
-    for (did, vid, attempt, key, payload, deliveries, revision) in rows {
-        let work: Work = serde_json::from_value(payload).map_err(|e| e.to_string())?;
-        if !matches!(work, Work::Reconcile) && deliveries >= max_attempts {
-            fail_job(
-                pool,
-                did,
-                attempt,
-                &key,
-                "outbox delivery retries exhausted; retry the document generation",
-            )
-            .await?;
-            continue;
-        }
-        let result = match work {
-            Work::Convert { passages, manual } => {
-                if manual {
-                    platform::enqueue_manual_process(did, vid, attempt).await
-                } else {
-                    platform::enqueue_document_process_with(did, vid, attempt, passages).await
+    Ok(())
+}
+
+struct DueOutboxJob {
+    document_id: Uuid,
+    product_version_id: Uuid,
+    attempt: i32,
+    job_key: String,
+    payload: serde_json::Value,
+    deliveries: i32,
+    revision: i64,
+}
+
+async fn due_outbox_jobs(pool: &PgPool) -> Result<Vec<DueOutboxJob>, String> {
+    let rows: Vec<(Uuid, Uuid, i32, String, serde_json::Value, i32, i64)> = sqlx::query_as(
+        "SELECT document_id,product_version_id,attempt,job_key,payload,deliveries,revision FROM knowledge_job_outbox o WHERE state IN ('pending','published') AND next_delivery_at<=now() AND (job_key='reconcile' OR EXISTS(SELECT 1 FROM knowledge_documents d WHERE d.id=o.document_id AND d.attempt=o.attempt AND d.deleted_at IS NULL AND (d.parse_status IN ('pending','processing','finalizing') OR (d.parse_status='failed' AND o.job_key='convert')))) ORDER BY next_delivery_at LIMIT 100",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(rows
+        .into_iter()
+        .map(
+            |(document_id, product_version_id, attempt, job_key, payload, deliveries, revision)| {
+                DueOutboxJob {
+                    document_id,
+                    product_version_id,
+                    attempt,
+                    job_key,
+                    payload,
+                    deliveries,
+                    revision,
                 }
-            }
-            Work::Postprocess { clone_keep, .. } => {
-                platform::enqueue_post_process(did, vid, clone_keep, attempt).await
-            }
-            Work::Summary => platform::enqueue_summary(did, attempt).await,
-            Work::Datatable => platform::enqueue_datatable(did, attempt).await,
-            Work::Questions {
+            },
+        )
+        .collect())
+}
+
+/// `Settled` already wrote the outbox row. `Queued` still needs a delivery attempt.
+enum OutboxDelivery {
+    Settled,
+    Queued(Result<Option<String>, String>),
+}
+
+async fn deliver_outbox_job(
+    pool: &PgPool,
+    job: DueOutboxJob,
+    max_deliveries: i32,
+) -> Result<(), String> {
+    let work: Work = serde_json::from_value(job.payload.clone()).map_err(|e| e.to_string())?;
+    if !matches!(work, Work::Reconcile) && job.deliveries >= max_deliveries {
+        fail_job(
+            pool,
+            job.document_id,
+            job.attempt,
+            &job.job_key,
+            "outbox delivery retries exhausted; retry the document generation",
+        )
+        .await?;
+        return Ok(());
+    }
+    let delivery = match work {
+        Work::Convert { passages, manual } => OutboxDelivery::Queued(if manual {
+            platform::enqueue_manual_process(job.document_id, job.product_version_id, job.attempt)
+                .await
+        } else {
+            platform::enqueue_document_process_with(
+                job.document_id,
+                job.product_version_id,
+                job.attempt,
+                passages,
+            )
+            .await
+        }),
+        Work::Postprocess { clone_keep, .. } => OutboxDelivery::Queued(
+            platform::enqueue_post_process(
+                job.document_id,
+                job.product_version_id,
+                clone_keep,
+                job.attempt,
+            )
+            .await,
+        ),
+        Work::Summary => {
+            OutboxDelivery::Queued(platform::enqueue_summary(job.document_id, job.attempt).await)
+        }
+        Work::Datatable => {
+            OutboxDelivery::Queued(platform::enqueue_datatable(job.document_id, job.attempt).await)
+        }
+        Work::Questions {
+            chunk_ids,
+            prev_ids,
+            next_ids,
+            batch,
+        } => OutboxDelivery::Queued(
+            platform::enqueue_question_neighbors(
+                job.document_id,
                 chunk_ids,
                 prev_ids,
                 next_ids,
+                job.attempt,
                 batch,
-            } => {
-                platform::enqueue_question_neighbors(
-                    did, chunk_ids, prev_ids, next_ids, attempt, batch,
-                )
-                .await
-            }
-            Work::Extract { chunk_id } => platform::enqueue_extract(chunk_id, did, attempt).await,
-            Work::Image {
-                image_key,
-                image_source_type,
-            } => {
-                platform::enqueue_image_multimodal(
-                    did,
-                    &image_key,
-                    &image_source_type,
-                    true,
-                    true,
-                    attempt,
-                )
-                .await
-            }
-            Work::Wiki => {
-                platform::enqueue_wiki_ingest(vid, did, crate::wiki::OP_INGEST, attempt).await
-            }
-            Work::Reconcile => {
-                let live:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM knowledge_product_versions WHERE id=$1 AND deleted_at IS NULL AND status='active')").bind(vid).fetch_one(pool).await.map_err(|e|e.to_string())?;
-                if !live {
-                    sqlx::query("UPDATE knowledge_job_outbox SET state='complete' WHERE document_id=$1 AND attempt=$2 AND job_key=$3 AND revision=$4")
-                        .bind(did).bind(attempt).bind(&key).bind(revision).execute(pool).await.map_err(|e|e.to_string())?;
-                    continue;
-                }
-                use crate::knowledge_index_v2::SemanticIndexPreparationV2 as P;
-                match crate::knowledge_index_v2::prepare_semantic_index_intent_v2(pool, vid)
-                    .await
-                    .map_err(|e| e.to_string())?
-                {
-                    P::Enqueue(intent) => {
-                        if deliveries >= max_attempts {
-                            sqlx::query("UPDATE knowledge_job_outbox SET state='failed',last_error='semantic delivery retries exhausted' WHERE document_id=$1 AND attempt=$2 AND job_key=$3 AND revision=$4")
-                                .bind(did).bind(attempt).bind(&key).bind(revision).execute(pool).await.map_err(|e|e.to_string())?;
-                            continue;
-                        }
-                        platform::enqueue_semantic_index_v2(intent.id, intent.target_revision).await
-                    }
-                    P::PendingDerived => {
-                        sqlx::query("UPDATE knowledge_job_outbox SET last_error='waiting for derived work',next_delivery_at=now()+interval '1 minute' WHERE document_id=$1 AND attempt=$2 AND job_key=$3 AND revision=$4 AND state IN ('pending','published')")
-                            .bind(did).bind(attempt).bind(&key).bind(revision).execute(pool).await.map_err(|e|e.to_string())?;
-                        continue;
-                    }
-                    P::Ready(_) | P::Unbound | P::Superseded(_) => {
-                        sqlx::query("UPDATE knowledge_job_outbox SET state='complete' WHERE document_id=$1 AND attempt=$2 AND job_key=$3 AND revision=$4").bind(did).bind(attempt).bind(&key).bind(revision).execute(pool).await.map_err(|e|e.to_string())?;
-                        continue;
-                    }
-                    P::Terminal(_) => {
-                        sqlx::query("UPDATE knowledge_job_outbox SET state='failed',last_error='semantic index needs attention' WHERE document_id=$1 AND attempt=$2 AND job_key=$3 AND revision=$4")
-                            .bind(did).bind(attempt).bind(&key).bind(revision).execute(pool).await.map_err(|e|e.to_string())?;
-                        continue;
-                    }
-                }
-            }
-        };
-        let error = match result {
-            Ok(Some(_)) => None,
-            Ok(None) => Some("queue unavailable".to_owned()),
-            Err(e) => Some(e),
-        };
-        sqlx::query("UPDATE knowledge_job_outbox SET state=$6, deliveries=deliveries+1,last_error=$4,next_delivery_at=now()+CASE WHEN $4::text IS NULL THEN interval '15 minutes' ELSE interval '1 minute' END WHERE document_id=$1 AND attempt=$2 AND job_key=$3 AND revision=$5 AND state IN ('pending','published')")
-            .bind(did).bind(attempt).bind(key).bind(&error).bind(revision).bind(if error.is_none() {crate::OutboxState::Published} else {crate::OutboxState::Pending}).execute(pool).await.map_err(|e|e.to_string())?;
+            )
+            .await,
+        ),
+        Work::Extract { chunk_id } => OutboxDelivery::Queued(
+            platform::enqueue_extract(chunk_id, job.document_id, job.attempt).await,
+        ),
+        Work::Image {
+            image_key,
+            image_source_type,
+        } => OutboxDelivery::Queued(
+            platform::enqueue_image_multimodal(
+                job.document_id,
+                &image_key,
+                &image_source_type,
+                true,
+                true,
+                job.attempt,
+            )
+            .await,
+        ),
+        Work::Wiki => OutboxDelivery::Queued(
+            platform::enqueue_wiki_ingest(
+                job.product_version_id,
+                job.document_id,
+                crate::wiki::OP_INGEST,
+                job.attempt,
+            )
+            .await,
+        ),
+        Work::Reconcile => publish_reconcile(pool, &job, max_deliveries).await?,
+    };
+    let OutboxDelivery::Queued(result) = delivery else {
+        return Ok(());
+    };
+    record_queue_attempt(pool, &job, result).await
+}
+
+async fn publish_reconcile(
+    pool: &PgPool,
+    job: &DueOutboxJob,
+    max_deliveries: i32,
+) -> Result<OutboxDelivery, String> {
+    let live: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM knowledge_product_versions WHERE id=$1 AND deleted_at IS NULL AND status='active')",
+    )
+    .bind(job.product_version_id)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    if !live {
+        mark_reconcile_outbox(
+            pool,
+            job,
+            "UPDATE knowledge_job_outbox SET state='complete' WHERE document_id=$1 AND attempt=$2 AND job_key=$3 AND revision=$4",
+        )
+        .await?;
+        return Ok(OutboxDelivery::Settled);
     }
+    use crate::knowledge_index_v2::SemanticIndexPreparationV2 as Preparation;
+    match crate::knowledge_index_v2::prepare_semantic_index_intent_v2(pool, job.product_version_id)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        Preparation::Enqueue(intent) => {
+            if job.deliveries >= max_deliveries {
+                mark_reconcile_outbox(
+                    pool,
+                    job,
+                    "UPDATE knowledge_job_outbox SET state='failed',last_error='semantic delivery retries exhausted' WHERE document_id=$1 AND attempt=$2 AND job_key=$3 AND revision=$4",
+                )
+                .await?;
+                return Ok(OutboxDelivery::Settled);
+            }
+            Ok(OutboxDelivery::Queued(
+                platform::enqueue_semantic_index_v2(intent.id, intent.target_revision).await,
+            ))
+        }
+        Preparation::PendingDerived => {
+            mark_reconcile_outbox(
+                pool,
+                job,
+                "UPDATE knowledge_job_outbox SET last_error='waiting for derived work',next_delivery_at=now()+interval '1 minute' WHERE document_id=$1 AND attempt=$2 AND job_key=$3 AND revision=$4 AND state IN ('pending','published')",
+            )
+            .await?;
+            Ok(OutboxDelivery::Settled)
+        }
+        Preparation::Ready(_) | Preparation::Unbound | Preparation::Superseded(_) => {
+            mark_reconcile_outbox(
+                pool,
+                job,
+                "UPDATE knowledge_job_outbox SET state='complete' WHERE document_id=$1 AND attempt=$2 AND job_key=$3 AND revision=$4",
+            )
+            .await?;
+            Ok(OutboxDelivery::Settled)
+        }
+        Preparation::Terminal(_) => {
+            mark_reconcile_outbox(
+                pool,
+                job,
+                "UPDATE knowledge_job_outbox SET state='failed',last_error='semantic index needs attention' WHERE document_id=$1 AND attempt=$2 AND job_key=$3 AND revision=$4",
+            )
+            .await?;
+            Ok(OutboxDelivery::Settled)
+        }
+    }
+}
+
+async fn mark_reconcile_outbox(
+    pool: &PgPool,
+    job: &DueOutboxJob,
+    sql: &'static str,
+) -> Result<(), String> {
+    sqlx::query(sql)
+        .bind(job.document_id)
+        .bind(job.attempt)
+        .bind(&job.job_key)
+        .bind(job.revision)
+        .execute(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+async fn record_queue_attempt(
+    pool: &PgPool,
+    job: &DueOutboxJob,
+    result: Result<Option<String>, String>,
+) -> Result<(), String> {
+    let error = match result {
+        Ok(Some(_)) => None,
+        Ok(None) => Some("queue unavailable".to_owned()),
+        Err(error) => Some(error),
+    };
+    sqlx::query("UPDATE knowledge_job_outbox SET state=$6, deliveries=deliveries+1,last_error=$4,next_delivery_at=now()+CASE WHEN $4::text IS NULL THEN interval '15 minutes' ELSE interval '1 minute' END WHERE document_id=$1 AND attempt=$2 AND job_key=$3 AND revision=$5 AND state IN ('pending','published')")
+        .bind(job.document_id)
+        .bind(job.attempt)
+        .bind(&job.job_key)
+        .bind(&error)
+        .bind(job.revision)
+        .bind(if error.is_none() {
+            crate::OutboxState::Published
+        } else {
+            crate::OutboxState::Pending
+        })
+        .execute(pool)
+        .await
+        .map_err(|e| e.to_string())?;
     Ok(())
 }
 
