@@ -1262,9 +1262,7 @@ fn index_wiki_page(
     title: &str,
     content: &str,
 ) {
-    let version = store.versions.get(&version_id).cloned();
-    let vector_on = version.as_ref().is_none_or(|v| v.vector_enabled);
-    let keyword_on = version.as_ref().is_none_or(|v| v.keyword_enabled);
+    let (vector_on, keyword_on) = wiki_index_channels(store, version_id);
     let ch = Chunk {
         id: Uuid::new_v4(),
         document_id,
@@ -1662,37 +1660,64 @@ fn reduce_slug(store: &mut WikiJob, version_id: Uuid, op: &WikiPendingOp) -> Res
     if page.status != crate::WikiStatus::Published {
         return Ok(());
     }
-    if let Some(p) = store.wiki.get_mut(&(version_id, op.slug.clone()))
-        && p.page_type.is_empty()
+    fill_empty_page_type(store, version_id, &op.slug);
+    let (vector_on, keyword_on) = wiki_index_channels(store, version_id);
+    let chunk = reduced_wiki_chunk(
+        version_id,
+        &page,
+        matching_reduced_chunk(store, version_id, &page),
+    );
+    crate::index::index_one_in(
+        &mut store.embeddings,
+        &chunk,
+        &page.title,
+        vector_on,
+        keyword_on,
+    )?;
+    store.chunks.insert(chunk.id, chunk);
+    Ok(())
+}
+
+/// An empty type is the legacy summary page. Any other type stays as stored.
+fn fill_empty_page_type(store: &mut WikiJob, version_id: Uuid, slug: &str) {
+    if let Some(page) = store.wiki.get_mut(&(version_id, slug.to_string()))
+        && page.page_type.is_empty()
     {
-        p.page_type = "summary".into();
+        page.page_type = "summary".into();
     }
-    let version = store.versions.get(&version_id).cloned();
-    let vector_on = version.as_ref().is_none_or(|v| v.vector_enabled);
-    let keyword_on = version.as_ref().is_none_or(|v| v.keyword_enabled);
-    let existing = store
+}
+
+/// No stored version still indexes both channels.
+fn wiki_index_channels(store: &WikiJob, version_id: Uuid) -> (bool, bool) {
+    let version = store.versions.get(&version_id);
+    (
+        version.is_none_or(|version| version.vector_enabled),
+        version.is_none_or(|version| version.keyword_enabled),
+    )
+}
+
+/// A wiki chunk with this page's body or slug is the same page.
+fn matching_reduced_chunk(store: &WikiJob, version_id: Uuid, page: &WikiPage) -> Option<Chunk> {
+    store
         .chunks
         .values()
-        .find(|c| {
-            c.product_version_id == version_id
-                && c.chunk_type == "wiki_page"
-                && (c.content == page.content || c.context_header == page.slug)
+        .find(|chunk| {
+            chunk.product_version_id == version_id
+                && chunk.chunk_type == "wiki_page"
+                && (chunk.content == page.content || chunk.context_header == page.slug)
         })
-        .cloned();
-    if let Some(mut existing) = existing {
-        existing.content = page.content.clone();
-        existing.end_at = page.content.chars().count() as i32;
-        crate::index::index_one_in(
-            &mut store.embeddings,
-            &existing,
-            &page.title,
-            vector_on,
-            keyword_on,
-        )?;
-        store.chunks.insert(existing.id, existing);
-        return Ok(());
+        .cloned()
+}
+
+/// Refresh the matched chunk in place. A new page gets a fresh id and no document.
+fn reduced_wiki_chunk(version_id: Uuid, page: &WikiPage, existing: Option<Chunk>) -> Chunk {
+    let end_at = page.content.chars().count() as i32;
+    if let Some(mut chunk) = existing {
+        chunk.content = page.content.clone();
+        chunk.end_at = end_at;
+        return chunk;
     }
-    let ch = Chunk {
+    Chunk {
         id: Uuid::new_v4(),
         document_id: Uuid::nil(),
         product_version_id: version_id,
@@ -1700,20 +1725,11 @@ fn reduce_slug(store: &mut WikiJob, version_id: Uuid, op: &WikiPendingOp) -> Res
         content: page.content.clone(),
         context_header: page.slug.clone(),
         start_at: 0,
-        end_at: page.content.chars().count() as i32,
+        end_at,
         parent_chunk_id: None,
         generated_questions: Vec::new(),
         source_locator: None,
-    };
-    crate::index::index_one_in(
-        &mut store.embeddings,
-        &ch,
-        &page.title,
-        vector_on,
-        keyword_on,
-    )?;
-    store.chunks.insert(ch.id, ch);
-    Ok(())
+    }
 }
 
 fn push_op(
