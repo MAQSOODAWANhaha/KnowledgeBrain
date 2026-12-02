@@ -33,15 +33,12 @@ pub(crate) fn document_from_row(d: sqlx::postgres::PgRow) -> Result<crate::Docum
     Ok(doc)
 }
 
-pub async fn list_documents_in_version(
-    pool: &PgPool,
-    version_id: Uuid,
-    parse_status: Option<crate::ParseStatus>,
-    keyword: Option<&str>,
-    tag_id: Option<Uuid>,
-) -> Result<Vec<crate::Document>, sqlx::Error> {
-    let rows = sqlx::query(
-        "SELECT id, title, file_name, byte_length AS file_size, content_sha256 AS file_hash, object_ref,
+/// Columns decoded by `document_from_row`. List and single-document loads share
+/// this projection so a field cannot be added to only one of them.
+macro_rules! document_row_sql {
+    ($tail:literal) => {
+        concat!(
+            "SELECT id, title, file_name, byte_length AS file_size, content_sha256 AS file_hash, object_ref,
                 parse_status, enable_status, pending_subtasks_count,
                 COALESCE(error_message, '') AS error_message,
                 process_overrides,
@@ -53,7 +50,21 @@ pub async fn list_documents_in_version(
                 CASE WHEN index_ready OR active_generation>1 OR EXISTS
                     (SELECT 1 FROM knowledge_job_receipts r WHERE r.document_id=knowledge_documents.id
                      AND r.attempt=active_generation AND r.job_key='published') THEN active_generation END AS published_generation
-         FROM knowledge_documents
+         ",
+            $tail
+        )
+    };
+}
+
+pub async fn list_documents_in_version(
+    pool: &PgPool,
+    version_id: Uuid,
+    parse_status: Option<crate::ParseStatus>,
+    keyword: Option<&str>,
+    tag_id: Option<Uuid>,
+) -> Result<Vec<crate::Document>, sqlx::Error> {
+    let rows = sqlx::query(document_row_sql!(
+        "FROM knowledge_documents
          WHERE product_version_id = $1 AND deleted_at IS NULL
            AND ($2::text IS NULL OR parse_status = $2)
            AND (
@@ -69,8 +80,8 @@ pub async fn list_documents_in_version(
                 WHERE dt.document_id = knowledge_documents.id AND dt.tag_id = $4
              )
            )
-         ORDER BY updated_at DESC",
-    )
+         ORDER BY updated_at DESC"
+    ))
     .bind(version_id)
     .bind(parse_status)
     .bind(keyword)
@@ -84,21 +95,9 @@ pub async fn load_document(
     pool: &PgPool,
     document_id: Uuid,
 ) -> Result<Option<crate::Document>, sqlx::Error> {
-    let row = sqlx::query(
-        "SELECT id, title, file_name, byte_length AS file_size, content_sha256 AS file_hash, object_ref,
-                parse_status, enable_status, pending_subtasks_count,
-                COALESCE(error_message, '') AS error_message,
-                process_overrides,
-                COALESCE(document_kind, 'file') AS doc_type,
-                COALESCE(attempt, 1) AS attempt,
-                COALESCE(description, '') AS description,
-                COALESCE(summary_status, 'none') AS summary_status,
-                source_passages, index_ready, product_version_id,
-                CASE WHEN index_ready OR active_generation>1 OR EXISTS
-                    (SELECT 1 FROM knowledge_job_receipts r WHERE r.document_id=knowledge_documents.id
-                     AND r.attempt=active_generation AND r.job_key='published') THEN active_generation END AS published_generation
-         FROM knowledge_documents WHERE id = $1 AND deleted_at IS NULL",
-    )
+    let row = sqlx::query(document_row_sql!(
+        "FROM knowledge_documents WHERE id = $1 AND deleted_at IS NULL"
+    ))
     .bind(document_id)
     .fetch_optional(pool)
     .await?;
