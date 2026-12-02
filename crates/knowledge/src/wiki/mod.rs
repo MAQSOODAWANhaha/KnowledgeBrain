@@ -1162,65 +1162,96 @@ fn extract_candidates(
     chunks: &[Chunk],
     language: &str,
 ) -> Vec<Candidate> {
-    let model = store
-        .versions
-        .get(&version_id)
-        .map(|v| v.wiki_chat_model().to_string())
-        .unwrap_or_else(|| "stub-chat".into());
-    let previous: String = store
-        .wiki
-        .values()
-        .filter(|p| {
-            p.product_version_id == version_id
-                && (p.page_type == PAGE_ENTITY || p.page_type == PAGE_CONCEPT)
-        })
-        .map(|p| format!("- {} = {}", p.slug, p.title))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let (sys, user) = candidate_slug_prompt(body, &previous, title, language);
-    let raw = if crate::enrichment::chat_http_configured() {
-        crate::enrichment::chat_complete_wiki(&sys, &user, &model).unwrap_or_default()
+    let model = version_wiki_model(store, version_id);
+    let previous = known_entity_concept_lines(store, version_id);
+    let extracted = request_slug_items(&model, body, &previous, title, language);
+    let candidates = if extracted.is_empty() {
+        graph_entity_candidates(store, version_id, document_id, chunks)
     } else {
-        String::new()
-    };
-    let items = parse_extraction(&raw);
-    let candidates = if items.is_empty() {
-        let nodes: Vec<_> = store
-            .graph
-            .values()
-            .filter(|n| n.version_id == version_id && n.document_id == document_id)
-            .collect();
-        taxonomy::candidates_from_graph(&nodes, chunks)
-    } else {
-        items
+        extracted
             .into_iter()
-            .map(|it| {
-                let page_type = if ALL_PAGE_TYPES.contains(&it.page_type.as_str()) {
-                    it.page_type
-                } else {
-                    PAGE_ENTITY.into()
-                };
-                let slug = if it.slug.is_empty() {
-                    typed_slug(&page_type, &it.name)
-                } else if it.slug.contains('/') {
-                    it.slug
-                } else {
-                    format!("{page_type}/{}", it.slug)
-                };
-                Candidate {
-                    title: it.name,
-                    slug,
-                    page_type,
-                    aliases: it.aliases,
-                    about: it.description,
-                    details: it.details,
-                    source_refs: Vec::new(),
-                }
-            })
+            .map(candidate_from_extracted)
             .collect()
     };
     let (citations, news) = cite_with_llm(&model, &candidates, chunks, language);
     attach_citations(candidates, citations, news, chunks)
+}
+
+fn version_wiki_model(store: &WikiJob, version_id: Uuid) -> String {
+    store
+        .versions
+        .get(&version_id)
+        .map(|version| version.wiki_chat_model().to_string())
+        .unwrap_or_else(|| "stub-chat".into())
+}
+
+fn known_entity_concept_lines(store: &WikiJob, version_id: Uuid) -> String {
+    store
+        .wiki
+        .values()
+        .filter(|page| {
+            page.product_version_id == version_id
+                && (page.page_type == PAGE_ENTITY || page.page_type == PAGE_CONCEPT)
+        })
+        .map(|page| format!("- {} = {}", page.slug, page.title))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Unconfigured chat yields no items, so the caller falls back to graph nodes.
+fn request_slug_items(
+    model: &str,
+    body: &str,
+    previous: &str,
+    title: &str,
+    language: &str,
+) -> Vec<taxonomy::ExtractedItem> {
+    let (system, user) = candidate_slug_prompt(body, previous, title, language);
+    let raw = if crate::enrichment::chat_http_configured() {
+        crate::enrichment::chat_complete_wiki(&system, &user, model).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    parse_extraction(&raw)
+}
+
+fn graph_entity_candidates(
+    store: &WikiJob,
+    version_id: Uuid,
+    document_id: Uuid,
+    chunks: &[Chunk],
+) -> Vec<Candidate> {
+    let nodes: Vec<_> = store
+        .graph
+        .values()
+        .filter(|node| node.version_id == version_id && node.document_id == document_id)
+        .collect();
+    taxonomy::candidates_from_graph(&nodes, chunks)
+}
+
+/// Keep a typed slug. A bare slug is prefixed; an unknown page type becomes entity.
+fn candidate_from_extracted(item: taxonomy::ExtractedItem) -> Candidate {
+    let page_type = if ALL_PAGE_TYPES.contains(&item.page_type.as_str()) {
+        item.page_type
+    } else {
+        PAGE_ENTITY.into()
+    };
+    let slug = if item.slug.is_empty() {
+        typed_slug(&page_type, &item.name)
+    } else if item.slug.contains('/') {
+        item.slug
+    } else {
+        format!("{page_type}/{}", item.slug)
+    };
+    Candidate {
+        title: item.name,
+        slug,
+        page_type,
+        aliases: item.aliases,
+        about: item.description,
+        details: item.details,
+        source_refs: Vec::new(),
+    }
 }
 
 fn index_wiki_page(
