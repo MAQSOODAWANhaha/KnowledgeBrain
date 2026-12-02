@@ -115,6 +115,19 @@ pub async fn list_workspace_ids(pool: &PgPool) -> Result<Vec<Uuid>, sqlx::Error>
         .await
 }
 
+/// Columns decoded by `workspace_from_row`. Owner lists and single loads share
+/// this projection so a stored workspace field cannot be added to only one of them.
+macro_rules! workspace_row_sql {
+    ($tail:literal) => {
+        concat!(
+            "SELECT id, owner_user_id, name, slug, retrieval_config,
+                    COALESCE(kind, 'product_line') AS kind
+             FROM knowledge_workspaces ",
+            $tail
+        )
+    };
+}
+
 pub(crate) fn workspace_from_row(
     r: sqlx::postgres::PgRow,
 ) -> Result<crate::Workspace, sqlx::Error> {
@@ -139,11 +152,9 @@ pub async fn list_workspaces(
     pool: &PgPool,
     owner_user_id: Uuid,
 ) -> Result<Vec<crate::Workspace>, sqlx::Error> {
-    let rows = sqlx::query(
-        "SELECT id, owner_user_id, name, slug, retrieval_config,
-                COALESCE(kind, 'product_line') AS kind
-         FROM knowledge_workspaces WHERE owner_user_id = $1 AND deleted_at IS NULL ORDER BY created_at",
-    )
+    let rows = sqlx::query(workspace_row_sql!(
+        "WHERE owner_user_id = $1 AND deleted_at IS NULL ORDER BY created_at"
+    ))
     .bind(owner_user_id)
     .fetch_all(pool)
     .await?;
@@ -154,14 +165,10 @@ pub async fn load_workspace(
     pool: &PgPool,
     workspace_id: Uuid,
 ) -> Result<Option<crate::Workspace>, sqlx::Error> {
-    let row = sqlx::query(
-        "SELECT id, owner_user_id, name, slug, retrieval_config,
-                COALESCE(kind, 'product_line') AS kind
-         FROM knowledge_workspaces WHERE id = $1 AND deleted_at IS NULL",
-    )
-    .bind(workspace_id)
-    .fetch_optional(pool)
-    .await?;
+    let row = sqlx::query(workspace_row_sql!("WHERE id = $1 AND deleted_at IS NULL"))
+        .bind(workspace_id)
+        .fetch_optional(pool)
+        .await?;
     row.map(workspace_from_row).transpose()
 }
 
@@ -330,4 +337,124 @@ pub async fn workspace_top_k_for_version(
         .and_then(|x| x.as_u64())
         .unwrap_or(50) as usize;
     Ok(n.max(1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_same_workspace(left: &crate::Workspace, right: &crate::Workspace) {
+        assert_eq!(left.id, right.id);
+        assert_eq!(left.owner_user_id, right.owner_user_id);
+        assert_eq!(left.name, right.name);
+        assert_eq!(left.slug, right.slug);
+        assert_eq!(left.kind, right.kind);
+        assert_eq!(
+            left.retrieval.vector_threshold,
+            right.retrieval.vector_threshold
+        );
+        assert_eq!(
+            left.retrieval.keyword_threshold,
+            right.retrieval.keyword_threshold
+        );
+        assert_eq!(
+            left.retrieval.embedding_top_k,
+            right.retrieval.embedding_top_k
+        );
+    }
+
+    #[tokio::test]
+    async fn list_and_load_read_the_same_workspace_row() {
+        let _permit = crate::TEST_PG_SERIAL
+            .acquire()
+            .await
+            .expect("test semaphore closed");
+        let Ok(database_url) = std::env::var("KNOWLEDGEBRAIN_TEST_DATABASE_URL") else {
+            eprintln!("skip: isolated postgres test database not configured");
+            return;
+        };
+        let options: sqlx::postgres::PgConnectOptions = database_url.parse().unwrap();
+        assert_eq!(options.get_host(), "127.0.0.1");
+        assert!(
+            options
+                .get_database()
+                .is_some_and(|name| name.starts_with("knowledgebrain_test_"))
+        );
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect_with(options)
+            .await
+            .unwrap();
+        let owner = Uuid::new_v4();
+        crate::insert_user(&pool, owner, &format!("{owner}@ex.com"), None)
+            .await
+            .unwrap();
+        let slug = format!("w{}", owner.simple());
+        let seeded = crate::create_workspace_with_library(&pool, owner, "Shared row", &slug)
+            .await
+            .unwrap();
+        set_retrieval_config(&pool, seeded.workspace_id, 0.42, 0.27, 17)
+            .await
+            .unwrap();
+        let company_id = Uuid::new_v4();
+        insert_workspace_kind(
+            &pool,
+            company_id,
+            owner,
+            "Company",
+            &format!("company-{}", company_id.simple()),
+            "company",
+        )
+        .await
+        .unwrap();
+        let retired_id = Uuid::new_v4();
+        insert_workspace(
+            &pool,
+            retired_id,
+            owner,
+            "Retired",
+            &format!("retired-{}", retired_id.simple()),
+        )
+        .await
+        .unwrap();
+        retire_workspace(&pool, retired_id).await.unwrap();
+
+        let listed = list_workspaces(&pool, owner).await.unwrap();
+        let listed_ids: Vec<_> = listed.iter().map(|workspace| workspace.id).collect();
+        assert!(listed_ids.contains(&seeded.workspace_id));
+        assert!(listed_ids.contains(&company_id));
+        assert!(!listed_ids.contains(&retired_id));
+        assert!(load_workspace(&pool, retired_id).await.unwrap().is_none());
+
+        let product_line = listed
+            .iter()
+            .find(|workspace| workspace.id == seeded.workspace_id)
+            .expect("product-line workspace");
+        let loaded = load_workspace(&pool, seeded.workspace_id)
+            .await
+            .unwrap()
+            .expect("loaded workspace");
+        assert_same_workspace(product_line, &loaded);
+        assert_eq!(loaded.owner_user_id, owner);
+        assert_eq!(loaded.name, "Shared row");
+        assert_eq!(loaded.slug, slug);
+        assert_eq!(loaded.kind, crate::WorkspaceKind::ProductLine);
+        assert_eq!(loaded.retrieval.vector_threshold, 0.42);
+        assert_eq!(loaded.retrieval.keyword_threshold, 0.27);
+        assert_eq!(loaded.retrieval.embedding_top_k, 17);
+
+        let company = listed
+            .iter()
+            .find(|workspace| workspace.id == company_id)
+            .expect("company workspace");
+        let loaded_company = load_workspace(&pool, company_id)
+            .await
+            .unwrap()
+            .expect("loaded company");
+        assert_same_workspace(company, &loaded_company);
+        assert_eq!(loaded_company.kind, crate::WorkspaceKind::Company);
+        assert_eq!(loaded_company.retrieval.vector_threshold, 0.15);
+        assert_eq!(loaded_company.retrieval.keyword_threshold, 0.3);
+        assert_eq!(loaded_company.retrieval.embedding_top_k, 50);
+    }
 }
