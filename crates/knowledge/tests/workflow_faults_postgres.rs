@@ -655,18 +655,22 @@ async fn delayed_wiki_reducer_cannot_resurrect_tombstoned_or_reparsed_source() {
                 .unwrap();
             workflow::publish_empty(&pool, source, 2).await.unwrap();
         }
+        let changed_slugs = ["shared".to_string()];
+        let source_generations = [(source, 1), (host, 1)];
         let result = knowledge::persist_wiki_changes_atomic(
             &pool,
-            vid,
-            &[page],
-            &[],
-            &[],
-            &[],
-            &["shared".into()],
-            &[],
-            &[],
-            &[(source, 1), (host, 1)],
-            Some((host, 1, "wiki")),
+            knowledge::WikiAtomicChanges {
+                version_id: vid,
+                pages: &[page],
+                removed_page_ids: &[],
+                folders: &[],
+                removed_folder_ids: &[],
+                changed_slugs: &changed_slugs,
+                chunks: &[],
+                embeddings: &[],
+                source_generations: &source_generations,
+                guard: Some((host, 1, "wiki")),
+            },
         )
         .await;
         assert!(

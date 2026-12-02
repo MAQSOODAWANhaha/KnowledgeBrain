@@ -1305,19 +1305,22 @@ async fn wiki_ingest_job_is_direct_idempotent_and_finalizes() {
             sort_order: row.get("sort_order"),
         })
         .collect::<Vec<_>>();
+    let source_generations = [(left, 1), (right, 1)];
     assert!(
         knowledge::persist_wiki_changes_atomic(
             &pool,
-            vid,
-            &[changed_page],
-            &[],
-            &changed_folders,
-            &[],
-            &[],
-            &[],
-            &[],
-            &[(left, 1), (right, 1)],
-            None,
+            knowledge::WikiAtomicChanges {
+                version_id: vid,
+                pages: &[changed_page],
+                removed_page_ids: &[],
+                folders: &changed_folders,
+                removed_folder_ids: &[],
+                changed_slugs: &[],
+                chunks: &[],
+                embeddings: &[],
+                source_generations: &source_generations,
+                guard: None,
+            },
         )
         .await
         .is_err()

@@ -25,20 +25,37 @@ pub async fn replace_wiki_page_chunks(
     append_document_chunks(pool, chunks, embeddings).await
 }
 
-#[allow(clippy::too_many_arguments)]
+/// One atomic Wiki publication. Empty slices still mean "change nothing"
+/// for that set; the row locks and write order stay inside the function.
+pub struct WikiAtomicChanges<'a> {
+    pub version_id: Uuid,
+    pub pages: &'a [crate::WikiPage],
+    pub removed_page_ids: &'a [Uuid],
+    pub folders: &'a [crate::WikiFolder],
+    pub removed_folder_ids: &'a [Uuid],
+    pub changed_slugs: &'a [String],
+    pub chunks: &'a [crate::Chunk],
+    pub embeddings: &'a [crate::ChunkEmbedding],
+    pub source_generations: &'a [(Uuid, i32)],
+    pub guard: Option<(Uuid, i32, &'a str)>,
+}
+
 pub async fn persist_wiki_changes_atomic(
     pool: &PgPool,
-    version_id: Uuid,
-    pages: &[crate::WikiPage],
-    removed_page_ids: &[Uuid],
-    folders: &[crate::WikiFolder],
-    removed_folder_ids: &[Uuid],
-    changed_slugs: &[String],
-    chunks: &[crate::Chunk],
-    embeddings: &[crate::ChunkEmbedding],
-    source_generations: &[(Uuid, i32)],
-    guard: Option<(Uuid, i32, &str)>,
+    changes: WikiAtomicChanges<'_>,
 ) -> Result<(), sqlx::Error> {
+    let WikiAtomicChanges {
+        version_id,
+        pages,
+        removed_page_ids,
+        folders,
+        removed_folder_ids,
+        changed_slugs,
+        chunks,
+        embeddings,
+        source_generations,
+        guard,
+    } = changes;
     let mut tx = pool.begin().await?;
     // A version-level page can be hosted on a different document than any of
     // its sources. Lock every dependency before publishing, so a concurrent

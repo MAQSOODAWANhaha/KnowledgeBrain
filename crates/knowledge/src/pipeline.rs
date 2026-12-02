@@ -668,21 +668,26 @@ async fn persist_wiki_job(
             Some(embedding)
         })
         .collect::<Vec<_>>();
+    let changed_slugs = changed_slugs.into_iter().collect::<Vec<_>>();
+    let source_generations = job
+        .documents
+        .values()
+        .map(|document| (document.id, document.attempt))
+        .collect::<Vec<_>>();
     crate::persist_wiki_changes_atomic(
         pool,
-        version_id,
-        &changed_pages,
-        &removed_page_ids,
-        &changed_folders,
-        &removed_folder_ids,
-        &changed_slugs.into_iter().collect::<Vec<_>>(),
-        &wiki_chunks,
-        &wiki_embeddings,
-        &job.documents
-            .values()
-            .map(|document| (document.id, document.attempt))
-            .collect::<Vec<_>>(),
-        Some((document_id, attempt, receipt)),
+        crate::WikiAtomicChanges {
+            version_id,
+            pages: &changed_pages,
+            removed_page_ids: &removed_page_ids,
+            folders: &changed_folders,
+            removed_folder_ids: &removed_folder_ids,
+            changed_slugs: &changed_slugs,
+            chunks: &wiki_chunks,
+            embeddings: &wiki_embeddings,
+            source_generations: &source_generations,
+            guard: Some((document_id, attempt, receipt)),
+        },
     )
     .await
     .map_err(|error| error.to_string())

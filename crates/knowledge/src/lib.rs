@@ -33,6 +33,7 @@ pub mod pipeline;
 pub mod workflow;
 pub use knowledge_retrieval_pg::PostgresKnowledgeRetrievalAdapter;
 
+pub use catalog::WikiAtomicChanges;
 pub use catalog::{
     NewApiKey, NewDocument, NewIngestDocument, PersistError, PgGraphHit, PgSearchHit,
     SeededWorkspace, SpanRow, VersionConfig, append_document_chunks, bump_document_attempt,

@@ -28,6 +28,6 @@ pub use crate::graph::sql::{
 pub use crate::identity::*;
 pub use crate::search::hybrid::{PgSearchHit, hybrid_search_pg, resolve_pg_assembly_targets};
 pub use crate::wiki::sql::{
-    list_wiki_folders, persist_wiki_changes_atomic, replace_wiki_page_chunks, upsert_wiki_folder,
-    upsert_wiki_page,
+    WikiAtomicChanges, list_wiki_folders, persist_wiki_changes_atomic, replace_wiki_page_chunks,
+    upsert_wiki_folder, upsert_wiki_page,
 };
