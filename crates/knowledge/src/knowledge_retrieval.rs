@@ -490,6 +490,16 @@ pub enum RetrievalPolicyV2Error {
 
 impl RetrievalPolicyV2 {
     pub fn validate(&self) -> Result<(), RetrievalPolicyV2Error> {
+        self.validate_contract_identity()?;
+        self.validate_ranking_policy()?;
+        self.validate_keyword_policy()?;
+        self.validate_embedding_policy()?;
+        self.validate_rrf_policy()?;
+        self.validate_rerank_policy()?;
+        self.validate_request_quotas()
+    }
+
+    fn validate_contract_identity(&self) -> Result<(), RetrievalPolicyV2Error> {
         if self.schema_version != RETRIEVAL_POLICY_SCHEMA_V2 {
             return Err(invalid_policy("schema_version must be 2"));
         }
@@ -507,7 +517,10 @@ impl RetrievalPolicyV2 {
             "trusted_source_types",
             &self.trusted_source_types,
             &RETRIEVAL_TRUSTED_SOURCE_TYPES_V2,
-        )?;
+        )
+    }
+
+    fn validate_ranking_policy(&self) -> Result<(), RetrievalPolicyV2Error> {
         validate_supported_values(
             "ranking.a_primary_comparator",
             &self.ranking.a_primary_comparator,
@@ -552,8 +565,10 @@ impl RetrievalPolicyV2 {
             "ranking.quota_semantics_version",
             &self.ranking.quota_semantics_version,
             RETRIEVAL_QUOTA_SEMANTICS_VERSION_V2,
-        )?;
+        )
+    }
 
+    fn validate_keyword_policy(&self) -> Result<(), RetrievalPolicyV2Error> {
         validate_supported_identity(
             "keyword.tokenizer",
             &self.keyword.tokenizer,
@@ -573,8 +588,10 @@ impl RetrievalPolicyV2 {
         validate_threshold(
             "keyword.threshold_millionths",
             self.keyword.threshold_millionths,
-        )?;
+        )
+    }
 
+    fn validate_embedding_policy(&self) -> Result<(), RetrievalPolicyV2Error> {
         validate_supported_identity(
             "embedding.policy",
             &self.embedding.policy,
@@ -598,8 +615,10 @@ impl RetrievalPolicyV2 {
         validate_threshold(
             "embedding.threshold_millionths",
             self.embedding.threshold_millionths,
-        )?;
+        )
+    }
 
+    fn validate_rrf_policy(&self) -> Result<(), RetrievalPolicyV2Error> {
         if self.rrf.k == 0 || self.rrf.k > RETRIEVAL_POLICY_MAX_RRF_K {
             return Err(invalid_policy("rrf.k is outside the supported range"));
         }
@@ -615,8 +634,10 @@ impl RetrievalPolicyV2 {
             "rrf.score_representation_version",
             &self.rrf.score_representation_version,
             RETRIEVAL_RRF_SCORE_REPRESENTATION_VERSION_V2,
-        )?;
+        )
+    }
 
+    fn validate_rerank_policy(&self) -> Result<(), RetrievalPolicyV2Error> {
         validate_supported_identity(
             "rerank.provider_protocol_version",
             &self.rerank.provider_protocol_version,
@@ -641,8 +662,10 @@ impl RetrievalPolicyV2 {
             "rerank.score_normalization_version",
             &self.rerank.score_normalization_version,
             RETRIEVAL_RERANK_SCORE_NORMALIZATION_VERSION_V2,
-        )?;
+        )
+    }
 
+    fn validate_request_quotas(&self) -> Result<(), RetrievalPolicyV2Error> {
         if self.request_quotas.max_hits == 0
             || self.request_quotas.max_hits > RETRIEVAL_POLICY_MAX_HITS
             || self.request_quotas.max_chunk_bytes == 0
