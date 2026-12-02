@@ -100,46 +100,11 @@ pub fn find_heuristic_boundaries(text: &str, langs: &[String]) -> Vec<Boundary> 
         let trimmed = line.trim();
         if trimmed.starts_with("```") {
             in_fence = !in_fence;
-        } else if !in_fence {
-            let rune_start = pos;
-            let mut added = false;
-            for pat in &chapter_pats {
-                if pat.is_match(line) {
-                    bounds.push(Boundary {
-                        rune_start,
-                        priority: PRIO_CHAPTER_MARKER,
-                    });
-                    added = true;
-                    break;
-                }
-            }
-            if !added && NUMBERED_SECTION.is_match(line) {
-                bounds.push(Boundary {
-                    rune_start,
-                    priority: PRIO_NUMBERED_HEAD,
-                });
-                added = true;
-            }
-            if !added && ALL_CAPS_HEADING.is_match(line) {
-                bounds.push(Boundary {
-                    rune_start,
-                    priority: PRIO_ALL_CAPS_HEADING,
-                });
-                added = true;
-            }
-            if !added && VISUAL_SEPARATOR.is_match(line) {
-                bounds.push(Boundary {
-                    rune_start,
-                    priority: PRIO_VISUAL_SEP,
-                });
-                added = true;
-            }
-            if !added && PAGE_FOOTER.is_match(line) {
-                bounds.push(Boundary {
-                    rune_start,
-                    priority: PRIO_PAGE_FOOTER,
-                });
-            }
+        } else if !in_fence && let Some(priority) = line_boundary_priority(line, &chapter_pats) {
+            bounds.push(Boundary {
+                rune_start: pos,
+                priority,
+            });
         }
         pos += line.chars().count();
         if i + 1 < lines.len() {
@@ -172,6 +137,22 @@ pub fn find_heuristic_boundaries(text: &str, langs: &[String]) -> Vec<Boundary> 
         }
     }
     deduped
+}
+
+/// Chapter markers outrank the fixed markers. The first hit is the line's only boundary.
+fn line_boundary_priority(line: &str, chapter_pats: &[&regex::Regex]) -> Option<i32> {
+    if chapter_pats.iter().any(|pattern| pattern.is_match(line)) {
+        return Some(PRIO_CHAPTER_MARKER);
+    }
+    [
+        (&*NUMBERED_SECTION, PRIO_NUMBERED_HEAD),
+        (&*ALL_CAPS_HEADING, PRIO_ALL_CAPS_HEADING),
+        (&*VISUAL_SEPARATOR, PRIO_VISUAL_SEP),
+        (&*PAGE_FOOTER, PRIO_PAGE_FOOTER),
+    ]
+    .into_iter()
+    .find(|(pattern, _)| pattern.is_match(line))
+    .map(|(_, priority)| priority)
 }
 
 pub fn drop_bounds_inside_spans(bounds: &[Boundary], spans: &[Span]) -> Vec<Boundary> {
