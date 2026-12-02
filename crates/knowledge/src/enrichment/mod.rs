@@ -256,7 +256,6 @@ pub fn generate_questions_on_job(
     next_ids: &[Option<Uuid>],
     job_attempt: i32,
 ) -> Result<QuestionOutcome, String> {
-    let document_id = job.document.id;
     let doc = job.document.clone();
     if attempt_superseded(doc.attempt, job_attempt) {
         return Ok(QuestionOutcome::Superseded);
@@ -269,71 +268,119 @@ pub fn generate_questions_on_job(
     drop_prior_question_chunks_job(job, chunk_ids);
     let want = version.question_count();
     let language = language_for_job(job);
-    tracing::info!(%document_id, language = %language, "question language");
-    for (i, cid) in chunk_ids.iter().enumerate() {
-        let Some(mut ch) = job.chunks.get(cid).cloned() else {
+    tracing::info!(document_id = %doc.id, language = %language, "question language");
+    for (index, chunk_id) in chunk_ids.iter().enumerate() {
+        let Some(mut chunk) = text_chunk_for_questions(&job.chunks, *chunk_id) else {
             continue;
         };
-        if ch.chunk_type != "text" || ch.content.trim().is_empty() {
-            continue;
-        }
-        let prev_content =
-            neighbor_content_in(&job.chunks, prev_ids.get(i).and_then(|x| *x), &ch, true);
-        let next_content =
-            neighbor_content_in(&job.chunks, next_ids.get(i).and_then(|x| *x), &ch, false);
-        let ctx = surrounding_context(&prev_content, &next_content);
-        let prompt = append_custom_instructions(
-            &render_questions_prompt(&doc.title, &ch.content, want, &language, &ctx),
-            &version.question_custom_instructions,
-            "question_generation",
+        let context = question_neighbor_context(
+            &job.chunks,
+            &chunk,
+            prev_ids.get(index).and_then(|id| *id),
+            next_ids.get(index).and_then(|id| *id),
         );
-        let raw = match chat::chat_complete(
-            &prompt,
-            &format!("Output language: {language}\n\n{}", ch.content),
-            &version.summary_model_id,
-        ) {
-            Ok(s) => s,
-            Err(_) if chat_http_configured() && version.summary_model_id != "stub-chat" => {
-                continue;
-            }
-            Err(_) => String::new(),
+        let Some(questions) =
+            question_lines(&chunk, &doc.title, &version, &language, &context, want)
+        else {
+            continue;
         };
-        let mut qs = summary::parse_question_lines(&raw, want);
-        if qs.is_empty() {
-            if chat_http_configured() && version.summary_model_id != "stub-chat" {
-                continue;
-            }
-            let stem: String = ch.content.chars().take(40).collect();
-            qs = fallback_questions(&stem, want);
-        }
-        ch.generated_questions = qs.clone();
-        for q in &qs {
-            let qc = Chunk {
-                id: Uuid::new_v4(),
-                document_id,
-                product_version_id: doc.product_version_id,
-                chunk_type: "question".into(),
-                content: q.clone(),
-                context_header: String::new(),
-                start_at: 0,
-                end_at: q.chars().count() as i32,
-                parent_chunk_id: Some(ch.id),
-                generated_questions: Vec::new(),
-                source_locator: None,
-            };
-            crate::index::index_one_in(
-                &mut job.embeddings,
-                &qc,
-                &doc.title,
-                version.vector_enabled,
-                version.keyword_enabled,
-            )?;
-            job.chunks.insert(qc.id, qc);
-        }
-        job.chunks.insert(*cid, ch);
+        write_question_chunks(job, &doc, &version, &mut chunk, &questions)?;
+        job.chunks.insert(*chunk_id, chunk);
     }
     job.finalize_subtask();
     Ok(QuestionOutcome::Done)
+}
+
+fn text_chunk_for_questions(
+    chunks: &std::collections::HashMap<Uuid, Chunk>,
+    chunk_id: Uuid,
+) -> Option<Chunk> {
+    let chunk = chunks.get(&chunk_id).cloned()?;
+    (chunk.chunk_type == "text" && !chunk.content.trim().is_empty()).then_some(chunk)
+}
+
+fn question_neighbor_context(
+    chunks: &std::collections::HashMap<Uuid, Chunk>,
+    chunk: &Chunk,
+    prev_id: Option<Uuid>,
+    next_id: Option<Uuid>,
+) -> String {
+    let prev = neighbor_content_in(chunks, prev_id, chunk, true);
+    let next = neighbor_content_in(chunks, next_id, chunk, false);
+    surrounding_context(&prev, &next)
+}
+
+/// `None` leaves the chunk unchanged. A configured chat model that fails or
+/// returns no lines must not be replaced by the local question templates.
+fn question_lines(
+    chunk: &Chunk,
+    title: &str,
+    version: &crate::ProductVersion,
+    language: &str,
+    context: &str,
+    want: usize,
+) -> Option<Vec<String>> {
+    let prompt = append_custom_instructions(
+        &render_questions_prompt(title, &chunk.content, want, language, context),
+        &version.question_custom_instructions,
+        "question_generation",
+    );
+    let raw = match chat::chat_complete(
+        &prompt,
+        &format!("Output language: {language}\n\n{}", chunk.content),
+        &version.summary_model_id,
+    ) {
+        Ok(text) => text,
+        Err(_) if question_model_is_live(version) => return None,
+        Err(_) => String::new(),
+    };
+    let parsed = summary::parse_question_lines(&raw, want);
+    if !parsed.is_empty() {
+        return Some(parsed);
+    }
+    if question_model_is_live(version) {
+        return None;
+    }
+    let stem: String = chunk.content.chars().take(40).collect();
+    Some(fallback_questions(&stem, want))
+}
+
+fn question_model_is_live(version: &crate::ProductVersion) -> bool {
+    chat_http_configured() && version.summary_model_id != "stub-chat"
+}
+
+fn write_question_chunks(
+    job: &mut DocJob,
+    doc: &crate::Document,
+    version: &crate::ProductVersion,
+    parent: &mut Chunk,
+    questions: &[String],
+) -> Result<(), String> {
+    parent.generated_questions = questions.to_vec();
+    for question in questions {
+        let chunk = Chunk {
+            id: Uuid::new_v4(),
+            document_id: doc.id,
+            product_version_id: doc.product_version_id,
+            chunk_type: "question".into(),
+            content: question.clone(),
+            context_header: String::new(),
+            start_at: 0,
+            end_at: question.chars().count() as i32,
+            parent_chunk_id: Some(parent.id),
+            generated_questions: Vec::new(),
+            source_locator: None,
+        };
+        crate::index::index_one_in(
+            &mut job.embeddings,
+            &chunk,
+            &doc.title,
+            version.vector_enabled,
+            version.keyword_enabled,
+        )?;
+        job.chunks.insert(chunk.id, chunk);
+    }
+    Ok(())
 }
 
 fn neighbor_content_in(
