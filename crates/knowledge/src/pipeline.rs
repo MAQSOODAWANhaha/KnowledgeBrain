@@ -967,98 +967,49 @@ fn datatable_chunks(
         }
         return Ok((Vec::new(), Vec::new()));
     }
-    let schema = headers
-        .iter()
-        .enumerate()
-        .map(|(i, h)| format!("- col{i}: {h}"))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let schema = column_schema(&headers);
     let sample = sample_rows_json(&headers, &rows);
     let table_name = doc
         .file_name
         .rsplit('/')
         .next()
         .unwrap_or(doc.file_name.as_str());
-    let table_prompt = crate::enrichment::append_custom_instructions(
-        &crate::enrichment::render_table_prompt(
-            crate::enrichment::TABLE_DESCRIPTION_PROMPT,
-            table_name,
-            &schema,
-            &sample,
-        ),
+    let table_raw = describe_table(
+        crate::enrichment::TABLE_DESCRIPTION_PROMPT,
+        table_name,
+        &schema,
+        &sample,
         &version.table_metadata_instructions,
-        "table_metadata",
-    );
-    let col_prompt = crate::enrichment::append_custom_instructions(
-        &crate::enrichment::render_table_prompt(
-            crate::enrichment::COLUMN_DESCRIPTIONS_PROMPT,
-            table_name,
-            &schema,
-            &sample,
-        ),
-        &version.table_metadata_instructions,
-        "table_metadata",
-    );
-    let table_raw = chat_table(&table_prompt, &sample, &version.summary_model_id, || {
-        format!(
-            "tabular file {table_name} with columns: {}",
-            headers.join(", ")
-        )
-    })?;
-    let table_content = format!("# Table Summary\n\nTable name: {table_name}\n\n{table_raw}");
-    let col_raw = chat_table(&col_prompt, &sample, &version.summary_model_id, || {
-        headers.join(", ")
-    })?;
-    let col_content =
-        format!("# Table Column Information\n\nTable name: {table_name}\n\n{col_raw}");
-    // D3: table knowledge_chunks carry a Spreadsheet source locator (sheet = this file).
-    let table_locator = serde_json::json!([{
-        "key": format!("datatable:{table_name}"),
-        "ordinal": 0u32,
-        "kind": "spreadsheet",
-        "locator": {
-            "locator_kind": "spreadsheet",
-            "sheet_ordinal": 0u32,
-            "sheet_name": table_name,
-            "region": {
-                "a1_range": "",
-                "start_row": 0u32,
-                "start_column": 0u32,
-                "end_row": rows.len() as u32,
-                "end_column": headers.len() as u32
-            },
-            "cells": [],
-            "merged_ranges": [],
-            "defined_tables": []
+        &version.summary_model_id,
+        || {
+            format!(
+                "tabular file {table_name} with columns: {}",
+                headers.join(", ")
+            )
         },
-        "grid": null
-    }]);
-    let summary = crate::Chunk {
-        id: Uuid::new_v4(),
-        document_id: doc.id,
-        product_version_id: doc.product_version_id,
-        chunk_type: "table_summary".into(),
-        content: table_content.clone(),
-        context_header: String::new(),
-        start_at: 0,
-        end_at: table_content.chars().count() as i32,
-        parent_chunk_id: None,
-        generated_questions: Vec::new(),
-        source_locator: Some(table_locator.clone()),
-    };
-    let column = crate::Chunk {
-        id: Uuid::new_v4(),
-        document_id: doc.id,
-        product_version_id: doc.product_version_id,
-        chunk_type: "table_column".into(),
-        content: col_content.clone(),
-        context_header: String::new(),
-        start_at: 0,
-        end_at: col_content.chars().count() as i32,
-        parent_chunk_id: Some(summary.id),
-        generated_questions: Vec::new(),
-        source_locator: Some(table_locator),
-    };
+    )?;
+    let column_raw = describe_table(
+        crate::enrichment::COLUMN_DESCRIPTIONS_PROMPT,
+        table_name,
+        &schema,
+        &sample,
+        &version.table_metadata_instructions,
+        &version.summary_model_id,
+        || headers.join(", "),
+    )?;
+    let summary_content = format!("# Table Summary\n\nTable name: {table_name}\n\n{table_raw}");
+    let column_content =
+        format!("# Table Column Information\n\nTable name: {table_name}\n\n{column_raw}");
+    // D3: table knowledge_chunks carry a Spreadsheet source locator (sheet = this file).
+    let locator = spreadsheet_locator(table_name, headers.len(), rows.len());
+    let summary = derived_table_chunk(doc, "table_summary", summary_content, None, locator.clone());
+    let column = derived_table_chunk(
+        doc,
+        "table_column",
+        column_content,
+        Some(summary.id),
+        locator,
+    );
     let mut embeddings = std::collections::HashMap::new();
     for ch in [&summary, &column] {
         crate::index::index_one_in(
@@ -1071,6 +1022,83 @@ fn datatable_chunks(
     }
     let embeds = embeddings.into_values().collect();
     Ok((vec![summary, column], embeds))
+}
+
+fn column_schema(headers: &[String]) -> String {
+    headers
+        .iter()
+        .enumerate()
+        .map(|(index, header)| format!("- col{index}: {header}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn describe_table(
+    template: &str,
+    table_name: &str,
+    schema: &str,
+    sample: &str,
+    instructions: &str,
+    model_id: &str,
+    fallback: impl FnOnce() -> String,
+) -> Result<String, String> {
+    let prompt = crate::enrichment::append_custom_instructions(
+        &crate::enrichment::render_table_prompt(template, table_name, schema, sample),
+        instructions,
+        "table_metadata",
+    );
+    chat_table(&prompt, sample, model_id, fallback)
+}
+
+fn spreadsheet_locator(
+    table_name: &str,
+    column_count: usize,
+    row_count: usize,
+) -> serde_json::Value {
+    serde_json::json!([{
+        "key": format!("datatable:{table_name}"),
+        "ordinal": 0u32,
+        "kind": "spreadsheet",
+        "locator": {
+            "locator_kind": "spreadsheet",
+            "sheet_ordinal": 0u32,
+            "sheet_name": table_name,
+            "region": {
+                "a1_range": "",
+                "start_row": 0u32,
+                "start_column": 0u32,
+                "end_row": row_count as u32,
+                "end_column": column_count as u32
+            },
+            "cells": [],
+            "merged_ranges": [],
+            "defined_tables": []
+        },
+        "grid": null
+    }])
+}
+
+fn derived_table_chunk(
+    doc: &crate::Document,
+    chunk_type: &str,
+    content: String,
+    parent_chunk_id: Option<Uuid>,
+    source_locator: serde_json::Value,
+) -> crate::Chunk {
+    let end_at = content.chars().count() as i32;
+    crate::Chunk {
+        id: Uuid::new_v4(),
+        document_id: doc.id,
+        product_version_id: doc.product_version_id,
+        chunk_type: chunk_type.into(),
+        content,
+        context_header: String::new(),
+        start_at: 0,
+        end_at,
+        parent_chunk_id,
+        generated_questions: Vec::new(),
+        source_locator: Some(source_locator),
+    }
 }
 
 fn chat_table(
