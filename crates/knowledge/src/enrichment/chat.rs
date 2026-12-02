@@ -153,6 +153,49 @@ pub fn chat_complete_turn_with_format_once(
     )
 }
 
+/// Completions body shared by the async text turn and the tools turn.
+/// An empty tool list is omitted. Reasoning effort is sent only for low, medium, or high.
+fn chat_turn_body(
+    model: &str,
+    max_tokens: u32,
+    messages: serde_json::Value,
+    tools: Option<&serde_json::Value>,
+    response_format: Option<&serde_json::Value>,
+) -> serde_json::Value {
+    let mut body = json!({
+        "model": model,
+        "temperature": 0.3,
+        "max_tokens": max_tokens,
+        "messages": messages,
+    });
+    if let Some(object) = body.as_object_mut() {
+        if let Ok(effort) = std::env::var("KNOWLEDGEBRAIN_CHAT_REASONING_EFFORT") {
+            let effort = effort.trim().to_ascii_lowercase();
+            if matches!(effort.as_str(), "low" | "medium" | "high") {
+                object.insert("reasoning_effort".into(), json!(effort));
+            }
+        }
+        if let Some(tools) = tools
+            && tools.as_array().is_some_and(|items| !items.is_empty())
+        {
+            object.insert("tools".into(), tools.clone());
+        }
+        if let Some(format) = response_format {
+            object.insert("response_format".into(), format.clone());
+        }
+    }
+    body
+}
+
+fn stub_chat_turn(user: &str) -> crate::models::ChatTurn {
+    crate::models::ChatTurn {
+        usage: None,
+        content: stub_complete(user),
+        tool_calls: Vec::new(),
+        finish_reason: "stop".into(),
+    }
+}
+
 /// One cancellation-safe async transport attempt with no hidden retry or
 /// response-format fallback. Agent orchestrators own the complete physical-call
 /// budget around this function.
@@ -167,33 +210,18 @@ pub async fn chat_complete_turn_with_format_once_async(
     let base = platform::chat_base_url();
     let model = resolve_chat_model(model_id);
     if base.is_empty() || model == "stub-chat" {
-        return Ok(crate::models::ChatTurn {
-            usage: None,
-            content: stub_complete(user),
-            tool_calls: Vec::new(),
-            finish_reason: "stop".into(),
-        });
+        return Ok(stub_chat_turn(user));
     }
-    let mut body = json!({
-        "model": model,
-        "temperature": 0.3,
-        "max_tokens": max_tokens,
-        "messages": [
+    let body = chat_turn_body(
+        &model,
+        max_tokens,
+        json!([
             {"role": "system", "content": system},
             {"role": "user", "content": user}
-        ]
-    });
-    if let Some(object) = body.as_object_mut() {
-        if let Ok(effort) = std::env::var("KNOWLEDGEBRAIN_CHAT_REASONING_EFFORT") {
-            let effort = effort.trim().to_ascii_lowercase();
-            if matches!(effort.as_str(), "low" | "medium" | "high") {
-                object.insert("reasoning_effort".into(), json!(effort));
-            }
-        }
-        if let Some(format) = response_format {
-            object.insert("response_format".into(), format.clone());
-        }
-    }
+        ]),
+        None,
+        response_format,
+    );
     crate::models::chat_sse_turn_once_async(
         &completions_url(&base),
         &platform::chat_api_key(),
@@ -292,39 +320,17 @@ fn chat_tools_turn_inner(
             .find(|m| m.get("role").and_then(|v| v.as_str()) == Some("user"))
             .and_then(|m| m.get("content").and_then(|v| v.as_str()))
             .unwrap_or("");
-        return Ok(crate::models::ChatTurn {
-            usage: None,
-            content: stub_complete(last),
-            tool_calls: Vec::new(),
-            finish_reason: "stop".into(),
-        });
+        return Ok(stub_chat_turn(last));
     }
     let key = platform::chat_api_key();
     let url = completions_url(&base);
-    let mut body = json!({
-        "model": model,
-        "temperature": 0.3,
-        "max_tokens": max_tokens,
-        "messages": messages
-    });
-    if let Some(obj) = body.as_object_mut() {
-        if let Ok(effort) = std::env::var("KNOWLEDGEBRAIN_CHAT_REASONING_EFFORT") {
-            let effort = effort.trim().to_ascii_lowercase();
-            if matches!(effort.as_str(), "low" | "medium" | "high") {
-                obj.insert("reasoning_effort".into(), json!(effort));
-            }
-        }
-        if tools
-            .as_array()
-            .map(|items| !items.is_empty())
-            .unwrap_or(false)
-        {
-            obj.insert("tools".into(), tools.clone());
-        }
-        if let Some(format) = response_format {
-            obj.insert("response_format".into(), format.clone());
-        }
-    }
+    let body = chat_turn_body(
+        &model,
+        max_tokens,
+        json!(messages),
+        Some(tools),
+        response_format,
+    );
     let call = |payload| {
         if retry_transport {
             crate::models::chat_sse_turn(&url, &key, payload, timeout)
