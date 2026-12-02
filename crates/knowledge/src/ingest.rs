@@ -40,17 +40,37 @@ impl ParseManifest {
     }
 }
 
-pub async fn run_convert(
+enum ConvertClaim {
+    /// This delivery must stop. The result is the caller's return value.
+    Settled(Result<(), String>),
+    Ready(Box<ClaimedConvert>),
+}
+
+struct ClaimedConvert {
+    file_name: String,
+    file_hash: String,
+    ext: String,
+    asr_enabled: bool,
+    asr_model_id: String,
+    parser_engine: String,
+    overrides: Option<crate::ProcessOverrides>,
+    version_id: Uuid,
+    title: String,
+    is_url_document: bool,
+}
+
+/// Own the convert generation, or settle a delivery that must not parse.
+///
+/// A duplicate worker leaves the running generation alone. A completed document
+/// only schedules its semantic index. Aborted and non-current deliveries stop.
+async fn claim_convert_document(
     pool: &PgPool,
     document_id: Uuid,
     attempt: i32,
-    passages: &[String],
-    manual: bool,
-    cancel: &CancellationToken,
-) -> Result<(), String> {
+) -> Result<ConvertClaim, String> {
     let current:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM knowledge_documents WHERE id=$1 AND attempt=$2 AND deleted_at IS NULL AND parse_status IN ('pending','processing','finalizing','failed')) AND EXISTS(SELECT 1 FROM knowledge_job_outbox WHERE document_id=$1 AND attempt=$2 AND job_key='convert' AND state IN ('pending','published')) AND NOT EXISTS(SELECT 1 FROM knowledge_job_receipts WHERE document_id=$1 AND attempt=$2 AND job_key='convert')").bind(document_id).bind(attempt).fetch_one(pool).await.map_err(|e|e.to_string())?;
     if !current {
-        return Ok(());
+        return Ok(ConvertClaim::Settled(Ok(())));
     }
     let row = sqlx::query_as::<
         _,
@@ -104,13 +124,15 @@ pub async fn run_convert(
     {
         asr_enabled = v;
     }
-    let ext = file_name.rsplit('.').next().unwrap_or("txt");
-    let parser_engine = crate::parser_engine_for(&chunking_cfg, overrides.as_ref(), ext);
+    let ext = file_name.rsplit('.').next().unwrap_or("txt").to_string();
+    let parser_engine = crate::parser_engine_for(&chunking_cfg, overrides.as_ref(), &ext);
     if parse_status == crate::ParseStatus::Completed {
-        return crate::pipeline::schedule_semantic_index_v2_if_ready(pool, version_id).await;
+        return Ok(ConvertClaim::Settled(
+            crate::pipeline::schedule_semantic_index_v2_if_ready(pool, version_id).await,
+        ));
     }
     if parse_status.is_aborted() {
-        return Ok(());
+        return Ok(ConvertClaim::Settled(Ok(())));
     }
     let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
     let before = crate::workflow::capture_document_state(&mut tx, document_id)
@@ -123,21 +145,60 @@ pub async fn run_convert(
         .map_err(|e| e.to_string())?;
     tx.commit().await.map_err(|e| e.to_string())?;
     if !flipped {
-        return match crate::document_parse_status(pool, document_id)
-            .await
-            .map_err(|error| error.to_string())?
-        {
-            Some(crate::ParseStatus::Completed) => {
-                crate::pipeline::schedule_semantic_index_v2_if_ready(pool, version_id).await
-            }
-            // A duplicate delivery does not own the running generation.
-            // Durable conversion obligations are reclaimed with a new attempt
-            // after the bounded processing lease, never by failing this worker.
-            Some(crate::ParseStatus::Processing) => Ok(()),
-            _ => Ok(()),
-        };
+        return Ok(ConvertClaim::Settled(
+            match crate::document_parse_status(pool, document_id)
+                .await
+                .map_err(|error| error.to_string())?
+            {
+                Some(crate::ParseStatus::Completed) => {
+                    crate::pipeline::schedule_semantic_index_v2_if_ready(pool, version_id).await
+                }
+                // A duplicate delivery does not own the running generation.
+                // Durable conversion obligations are reclaimed with a new attempt
+                // after the bounded processing lease, never by failing this worker.
+                Some(crate::ParseStatus::Processing) => Ok(()),
+                _ => Ok(()),
+            },
+        ));
     }
     let _ = crate::open_attempt(pool, document_id, attempt).await;
+    Ok(ConvertClaim::Ready(Box::new(ClaimedConvert {
+        file_name,
+        file_hash,
+        ext,
+        asr_enabled,
+        asr_model_id,
+        parser_engine,
+        overrides,
+        version_id,
+        title,
+        is_url_document,
+    })))
+}
+
+pub async fn run_convert(
+    pool: &PgPool,
+    document_id: Uuid,
+    attempt: i32,
+    passages: &[String],
+    manual: bool,
+    cancel: &CancellationToken,
+) -> Result<(), String> {
+    let ClaimedConvert {
+        file_name,
+        file_hash,
+        ext,
+        asr_enabled,
+        asr_model_id,
+        parser_engine,
+        overrides,
+        version_id,
+        title,
+        is_url_document,
+    } = match claim_convert_document(pool, document_id, attempt).await? {
+        ConvertClaim::Settled(result) => return result,
+        ConvertClaim::Ready(claimed) => *claimed,
+    };
     tracing::info!(
         document_id = %document_id,
         file = %file_name,
@@ -191,7 +252,7 @@ pub async fn run_convert(
             attempt,
             file_hash: &file_hash,
             file_name: &file_name,
-            ext,
+            ext: &ext,
             parser_engine: &parser_engine,
             asr_enabled,
             asr_model_id: &asr_model_id,
