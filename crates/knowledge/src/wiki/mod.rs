@@ -442,6 +442,81 @@ struct SlugUpdate {
     doc_summary: String,
 }
 
+/// Document fields copied onto every slug update from one mapping pass.
+#[derive(Clone, Copy)]
+struct SlugSubject<'a> {
+    document_id: Uuid,
+    doc_title: &'a str,
+    language: &'a str,
+    doc_summary: &'a str,
+}
+
+impl SlugUpdate {
+    fn from_subject(
+        subject: SlugSubject<'_>,
+        slug: String,
+        update_type: &str,
+        title: &str,
+    ) -> Self {
+        Self {
+            slug,
+            update_type: update_type.into(),
+            document_id: subject.document_id,
+            doc_title: subject.doc_title.to_string(),
+            language: subject.language.to_string(),
+            title: title.to_string(),
+            about: String::new(),
+            details: String::new(),
+            aliases: Vec::new(),
+            chunk_ids: Vec::new(),
+            summary_line: String::new(),
+            summary_body: String::new(),
+            retract_content: String::new(),
+            doc_summary: subject.doc_summary.to_string(),
+        }
+    }
+
+    fn summary_page(
+        subject: SlugSubject<'_>,
+        slug: String,
+        title: &str,
+        lede: String,
+        body: String,
+    ) -> Self {
+        let mut update = Self::from_subject(subject, slug, PAGE_SUMMARY, title);
+        update.about = lede.clone();
+        update.summary_line = lede;
+        update.summary_body = body;
+        update
+    }
+
+    fn mapped_page(subject: SlugSubject<'_>, candidate: Candidate) -> Self {
+        let mut update = Self::from_subject(
+            subject,
+            candidate.slug,
+            &candidate.page_type,
+            &candidate.title,
+        );
+        update.about = candidate.about;
+        update.details = candidate.details;
+        update.aliases = candidate.aliases;
+        update.chunk_ids = candidate.source_refs;
+        update
+    }
+
+    fn retraction(
+        subject: SlugSubject<'_>,
+        slug: String,
+        update_type: &str,
+        title: &str,
+        content: String,
+    ) -> Self {
+        let mut update = Self::from_subject(subject, slug, update_type, title);
+        update.retract_content = content;
+        update
+    }
+}
+
 fn slugs_for_document(store: &WikiJob, version_id: Uuid, document_id: Uuid) -> Vec<String> {
     store
         .wiki
@@ -506,22 +581,19 @@ fn map_document(
         summary_lede.clone()
     };
     let sum_slug = summary_slug(document_id);
-    let mut updates = vec![SlugUpdate {
-        slug: sum_slug.clone(),
-        update_type: PAGE_SUMMARY.into(),
+    let subject = SlugSubject {
         document_id,
-        doc_title: title.clone(),
-        language: language.clone(),
-        title: title.clone(),
-        about: summary_lede.clone(),
-        details: String::new(),
-        aliases: Vec::new(),
-        chunk_ids: Vec::new(),
-        summary_line: summary_lede.clone(),
+        doc_title: &title,
+        language: &language,
+        doc_summary: &doc_summary,
+    };
+    let mut updates = vec![SlugUpdate::summary_page(
+        subject,
+        sum_slug.clone(),
+        &title,
+        summary_lede,
         summary_body,
-        retract_content: String::new(),
-        doc_summary: doc_summary.clone(),
-    }];
+    )];
     let mut new_slugs: std::collections::HashSet<String> = std::collections::HashSet::new();
     new_slugs.insert(sum_slug);
     for cand in candidates {
@@ -529,22 +601,7 @@ fn map_document(
             continue;
         }
         new_slugs.insert(cand.slug.clone());
-        updates.push(SlugUpdate {
-            slug: cand.slug,
-            update_type: cand.page_type,
-            document_id,
-            doc_title: title.clone(),
-            language: language.clone(),
-            title: cand.title,
-            about: cand.about,
-            details: cand.details,
-            aliases: cand.aliases,
-            chunk_ids: cand.source_refs,
-            summary_line: String::new(),
-            summary_body: String::new(),
-            retract_content: String::new(),
-            doc_summary: doc_summary.clone(),
-        });
+        updates.push(SlugUpdate::mapped_page(subject, cand));
     }
     let prior = store
         .wiki
@@ -556,39 +613,21 @@ fn map_document(
             if old.starts_with("summary/") {
                 continue;
             }
-            updates.push(SlugUpdate {
-                slug: old,
-                update_type: "retract".into(),
-                document_id,
-                doc_title: title.clone(),
-                language: language.clone(),
-                title: String::new(),
-                about: String::new(),
-                details: String::new(),
-                aliases: Vec::new(),
-                chunk_ids: Vec::new(),
-                summary_line: String::new(),
-                summary_body: String::new(),
-                retract_content: prior.clone(),
-                doc_summary: doc_summary.clone(),
-            });
+            updates.push(SlugUpdate::retraction(
+                subject,
+                old,
+                "retract",
+                "",
+                prior.clone(),
+            ));
         } else {
-            updates.push(SlugUpdate {
-                slug: old,
-                update_type: "retractStale".into(),
-                document_id,
-                doc_title: title.clone(),
-                language: language.clone(),
-                title: String::new(),
-                about: String::new(),
-                details: String::new(),
-                aliases: Vec::new(),
-                chunk_ids: Vec::new(),
-                summary_line: String::new(),
-                summary_body: String::new(),
-                retract_content: body.clone(),
-                doc_summary: doc_summary.clone(),
-            });
+            updates.push(SlugUpdate::retraction(
+                subject,
+                old,
+                "retractStale",
+                "",
+                body.clone(),
+            ));
         }
     }
     Ok(updates)
@@ -1375,23 +1414,22 @@ fn retract_document_updates(
         .map(|page| page.content.clone())
         .next()
         .unwrap_or_default();
+    let subject = SlugSubject {
+        document_id,
+        doc_title: &deleted_title,
+        language: "",
+        doc_summary: "",
+    };
     let mut updates = affected_pages
         .iter()
-        .map(|page| SlugUpdate {
-            slug: page.slug.clone(),
-            update_type: "retractStale".into(),
-            document_id,
-            doc_title: deleted_title.clone(),
-            language: String::new(),
-            title: page.title.clone(),
-            about: String::new(),
-            details: String::new(),
-            aliases: Vec::new(),
-            chunk_ids: Vec::new(),
-            summary_line: String::new(),
-            summary_body: String::new(),
-            retract_content: deleted_content.clone(),
-            doc_summary: String::new(),
+        .map(|page| {
+            SlugUpdate::retraction(
+                subject,
+                page.slug.clone(),
+                "retractStale",
+                &page.title,
+                deleted_content.clone(),
+            )
         })
         .collect::<Vec<_>>();
     for survivor in survivor_documents {
