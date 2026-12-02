@@ -121,59 +121,84 @@ impl Plan {
         (left.top.max(right.top), left.bottom.min(right.bottom))
     }
     fn finish(mut self, boundaries: Vec<Fragment>) -> Recognition {
-        let mut text = self
-            .fragments
-            .first()
-            .filter(|f| f.complete)
-            .map(|f| f.text.clone())
-            .unwrap_or_default();
+        let mut text = opening_crop_text(&self.fragments);
         for index in 1..self.fragments.len() {
             let (previous, current) = self.fragments.split_at_mut(index);
-            let previous = &previous[index - 1];
-            let current = &mut current[0];
-            let boundary = &boundaries[index - 1];
-            if !previous.complete || !current.complete || !boundary.complete {
-                current.complete = false;
-                current.reason = Some("incomplete spatial boundary evidence".into());
-                continue;
-            }
-            let shared = &boundary.text;
-            if shared.is_empty() {
-                // Blank physical overlap proves equal strings elsewhere are
-                // separate source occurrences and both must be retained.
-                if !text.is_empty()
-                    && !current.text.is_empty()
-                    && !text.ends_with('\n')
-                    && !current.text.starts_with('\n')
-                {
-                    text.push('\n');
-                }
-                text.push_str(&current.text);
-                continue;
-            }
-            // No trimming, punctuation normalization or semantic stitching.
-            let unique_previous = previous.text.matches(shared).count() == 1;
-            let unique_current = current.text.matches(shared).count() == 1;
-            if !unique_previous
-                || !unique_current
-                || !previous.text.ends_with(shared)
-                || !current.text.starts_with(shared)
-            {
-                current.complete = false;
-                current.reason=Some("ambiguous OCR overlap: physical boundary does not uniquely match crop edges; manual review required".into());
-                continue;
-            }
-            text.push_str(&current.text[shared.len()..]);
+            append_overlap_crop(
+                &mut text,
+                &previous[index - 1],
+                &mut current[0],
+                &boundaries[index - 1],
+            );
         }
         Recognition {
             text,
-            complete: self.fragments.iter().all(|f| f.complete)
-                && boundaries.iter().all(|f| f.complete),
+            complete: self.fragments.iter().all(|fragment| fragment.complete)
+                && boundaries.iter().all(|fragment| fragment.complete),
             physical_calls: self.calls,
             fragments: self.fragments,
             overlap_fragments: boundaries,
         }
     }
+}
+
+fn opening_crop_text(fragments: &[Fragment]) -> String {
+    fragments
+        .first()
+        .filter(|fragment| fragment.complete)
+        .map(|fragment| fragment.text.clone())
+        .unwrap_or_default()
+}
+
+/// Join the next crop when the overlap strip is blank or a unique shared edge.
+/// Incomplete or ambiguous edges mark that crop and leave text already joined.
+fn append_overlap_crop(
+    text: &mut String,
+    previous: &Fragment,
+    current: &mut Fragment,
+    boundary: &Fragment,
+) {
+    if !previous.complete || !current.complete || !boundary.complete {
+        mark_incomplete_crop(current, "incomplete spatial boundary evidence");
+        return;
+    }
+    let shared = &boundary.text;
+    if shared.is_empty() {
+        // Blank physical overlap proves equal strings elsewhere are
+        // separate source occurrences and both must be retained.
+        append_separate_occurrence(text, &current.text);
+        return;
+    }
+    // No trimming, punctuation normalization or semantic stitching.
+    if !unique_shared_suffix(&previous.text, shared) || !unique_shared_prefix(&current.text, shared)
+    {
+        mark_incomplete_crop(
+            current,
+            "ambiguous OCR overlap: physical boundary does not uniquely match crop edges; manual review required",
+        );
+        return;
+    }
+    text.push_str(&current.text[shared.len()..]);
+}
+
+fn append_separate_occurrence(text: &mut String, next: &str) {
+    if !text.is_empty() && !next.is_empty() && !text.ends_with('\n') && !next.starts_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(next);
+}
+
+fn unique_shared_suffix(crop: &str, shared: &str) -> bool {
+    crop.matches(shared).count() == 1 && crop.ends_with(shared)
+}
+
+fn unique_shared_prefix(crop: &str, shared: &str) -> bool {
+    crop.matches(shared).count() == 1 && crop.starts_with(shared)
+}
+
+fn mark_incomplete_crop(current: &mut Fragment, reason: &str) {
+    current.complete = false;
+    current.reason = Some(reason.to_string());
 }
 pub fn recognize(
     image: &DynamicImage,
