@@ -787,67 +787,81 @@ fn validate_endpoint_identity(value: &str) -> Result<(), EmbeddingRevisionV2Erro
         Some((host, port)) => (host, Some(port)),
         None => (authority, None),
     };
-
-    let valid_dns_label = |label: &str| {
-        let bytes = label.as_bytes();
-        !bytes.is_empty()
-            && bytes
-                .first()
-                .is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
-            && bytes
-                .last()
-                .is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
-            && bytes
-                .iter()
-                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
-    };
-    if host.is_empty()
-        || authority.bytes().filter(|byte| *byte == b':').count() > 1
-        || !host.split('.').all(valid_dns_label)
-    {
-        return Err(invalid_embedding_revision(
-            "endpoint_identity must use a canonical lowercase DNS host",
-        ));
-    }
-
+    canonical_endpoint_host(authority, host)?;
     if let Some(port) = port {
-        if port.is_empty()
-            || port.starts_with('0')
-            || !port.bytes().all(|byte| byte.is_ascii_digit())
-        {
-            return Err(invalid_embedding_revision(
-                "endpoint_identity has an invalid port",
-            ));
-        }
-        let parsed = port
-            .parse::<u16>()
-            .map_err(|_| invalid_embedding_revision("endpoint_identity has an invalid port"))?;
-        if parsed == 443 {
-            return Err(invalid_embedding_revision(
-                "endpoint_identity has a noncanonical port",
-            ));
-        }
+        canonical_endpoint_port(port)?;
     }
-
-    if !path.is_empty()
-        && path.split('/').any(|segment| {
-            segment.is_empty()
-                || matches!(segment, "." | "..")
-                || !segment.bytes().all(|byte| {
-                    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'~' | b'-')
-                })
-        })
-    {
-        return Err(invalid_embedding_revision(
-            "endpoint_identity has a noncanonical path",
-        ));
-    }
+    canonical_endpoint_path(path)?;
     if remainder.ends_with('/') {
         return Err(invalid_embedding_revision(
             "endpoint_identity must not have a trailing slash",
         ));
     }
     Ok(())
+}
+
+fn canonical_dns_label(label: &str) -> bool {
+    let bytes = label.as_bytes();
+    !bytes.is_empty()
+        && bytes
+            .first()
+            .is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+        && bytes
+            .last()
+            .is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
+}
+
+fn canonical_endpoint_host(authority: &str, host: &str) -> Result<(), EmbeddingRevisionV2Error> {
+    if host.is_empty()
+        || authority.bytes().filter(|byte| *byte == b':').count() > 1
+        || !host.split('.').all(canonical_dns_label)
+    {
+        return Err(invalid_embedding_revision(
+            "endpoint_identity must use a canonical lowercase DNS host",
+        ));
+    }
+    Ok(())
+}
+
+fn canonical_endpoint_port(port: &str) -> Result<(), EmbeddingRevisionV2Error> {
+    if port.is_empty() || port.starts_with('0') || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(invalid_embedding_revision(
+            "endpoint_identity has an invalid port",
+        ));
+    }
+    let parsed = port
+        .parse::<u16>()
+        .map_err(|_| invalid_embedding_revision("endpoint_identity has an invalid port"))?;
+    if parsed == 443 {
+        return Err(invalid_embedding_revision(
+            "endpoint_identity has a noncanonical port",
+        ));
+    }
+    Ok(())
+}
+
+fn canonical_endpoint_path(path: &str) -> Result<(), EmbeddingRevisionV2Error> {
+    if !path.is_empty()
+        && path
+            .split('/')
+            .any(|segment| !canonical_path_segment(segment))
+    {
+        return Err(invalid_embedding_revision(
+            "endpoint_identity has a noncanonical path",
+        ));
+    }
+    Ok(())
+}
+
+fn canonical_path_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && !matches!(segment, "." | "..")
+        && segment
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'~' | b'-'))
 }
 
 fn invalid_policy(message: impl Into<String>) -> RetrievalPolicyV2Error {
