@@ -98,56 +98,69 @@ fn pack_heuristic_chunks(
     out
 }
 
+/// Form feeds, then line markers, then blank blocks. One rune keeps one boundary.
 pub fn find_heuristic_boundaries(text: &str, langs: &[String]) -> Vec<Boundary> {
-    let mut bounds = Vec::new();
-    for (idx, r) in text.chars().enumerate() {
-        if r == '\u{000C}' {
-            bounds.push(Boundary {
-                rune_start: idx,
-                priority: PRIO_FORM_FEED,
-            });
-        }
-    }
+    let mut bounds = form_feed_boundaries(text);
+    bounds.extend(line_marker_boundaries(text, langs));
+    bounds.extend(blank_block_boundaries(text));
+    prefer_higher_priority(bounds)
+}
 
+fn form_feed_boundaries(text: &str) -> Vec<Boundary> {
+    text.chars()
+        .enumerate()
+        .filter(|(_, rune)| *rune == '\u{000C}')
+        .map(|(idx, _)| Boundary {
+            rune_start: idx,
+            priority: PRIO_FORM_FEED,
+        })
+        .collect()
+}
+
+fn line_marker_boundaries(text: &str, langs: &[String]) -> Vec<Boundary> {
     let chapter_pats = chapter_patterns_for_langs(langs);
-    for line in markdown_lines(text) {
-        if line.is_fence || line.inside_fence {
-            continue;
-        }
-        let Some(priority) = line_boundary_priority(line.line, &chapter_pats) else {
-            continue;
-        };
-        bounds.push(Boundary {
-            rune_start: line.rune_start,
-            priority,
-        });
-    }
+    markdown_lines(text)
+        .into_iter()
+        .filter(|line| !line.is_fence && !line.inside_fence)
+        .filter_map(|line| {
+            line_boundary_priority(line.line, &chapter_pats).map(|priority| Boundary {
+                rune_start: line.rune_start,
+                priority,
+            })
+        })
+        .collect()
+}
 
-    for m in EXCESSIVE_BLANKS.find_iter(text) {
-        let rune_start = text[..m.end()].chars().count();
-        bounds.push(Boundary {
-            rune_start,
+/// The rune is the end of the blank run, matching the regex match end.
+fn blank_block_boundaries(text: &str) -> Vec<Boundary> {
+    EXCESSIVE_BLANKS
+        .find_iter(text)
+        .map(|matched| Boundary {
+            rune_start: text[..matched.end()].chars().count(),
             priority: PRIO_BLANK_BLOCK,
-        });
-    }
+        })
+        .collect()
+}
 
+/// Higher priority wins at one rune. Equal priority keeps the earlier source.
+fn prefer_higher_priority(mut bounds: Vec<Boundary>) -> Vec<Boundary> {
     if bounds.is_empty() {
         return Vec::new();
     }
-    bounds.sort_by(|a, b| {
-        a.rune_start
-            .cmp(&b.rune_start)
-            .then_with(|| b.priority.cmp(&a.priority))
+    bounds.sort_by(|left, right| {
+        left.rune_start
+            .cmp(&right.rune_start)
+            .then_with(|| right.priority.cmp(&left.priority))
     });
-    let mut deduped = Vec::new();
-    let mut prev = usize::MAX;
-    for b in bounds {
-        if b.rune_start != prev {
-            prev = b.rune_start;
-            deduped.push(b);
+    let mut kept = Vec::new();
+    let mut previous = usize::MAX;
+    for bound in bounds {
+        if bound.rune_start != previous {
+            previous = bound.rune_start;
+            kept.push(bound);
         }
     }
-    deduped
+    kept
 }
 
 /// Chapter markers outrank the fixed markers. The first hit is the line's only boundary.
