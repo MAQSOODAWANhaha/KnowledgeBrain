@@ -316,6 +316,39 @@ pub async fn finalize_multimodal(pool: &PgPool, document_id: Uuid, attempt: i32)
     .await;
 }
 
+/// Hold the version Wiki advisory lock for `work`. A business error is returned
+/// as-is; the session lock is still released, and an unlock failure is reported
+/// only when the work itself succeeded.
+async fn with_wiki_version_lock<F, Fut>(
+    pool: &PgPool,
+    version_id: Uuid,
+    work: F,
+) -> Result<(), String>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    let mut lock = pool.acquire().await.map_err(|error| error.to_string())?;
+    let key = format!("knowledge-wiki:{version_id}");
+    sqlx::query("SELECT pg_catalog.pg_advisory_lock(pg_catalog.hashtextextended($1,0))")
+        .bind(&key)
+        .execute(&mut *lock)
+        .await
+        .map_err(|error| error.to_string())?;
+    let result = work().await;
+    let unlock =
+        sqlx::query("SELECT pg_catalog.pg_advisory_unlock(pg_catalog.hashtextextended($1,0))")
+            .bind(&key)
+            .execute(&mut *lock)
+            .await
+            .map_err(|error| error.to_string());
+    match (result, unlock) {
+        (Err(error), _) => Err(error),
+        (Ok(()), Err(error)) => Err(error),
+        (Ok(()), Ok(_)) => Ok(()),
+    }
+}
+
 /// Execute one closed Wiki ingest/retract job. Oxana owns retries and dead jobs;
 /// PostgreSQL stores only the resulting Wiki business artifacts.
 pub async fn run_wiki_ingest(
@@ -330,24 +363,10 @@ pub async fn run_wiki_ingest(
     {
         return Ok(());
     }
-    let mut lock = pool.acquire().await.map_err(|error| error.to_string())?;
-    sqlx::query("SELECT pg_catalog.pg_advisory_lock(pg_catalog.hashtextextended($1,0))")
-        .bind(format!("knowledge-wiki:{version_id}"))
-        .execute(&mut *lock)
-        .await
-        .map_err(|error| error.to_string())?;
-    let result = run_wiki_ingest_locked(pool, version_id, document_id, operation, attempt).await;
-    let unlock =
-        sqlx::query("SELECT pg_catalog.pg_advisory_unlock(pg_catalog.hashtextextended($1,0))")
-            .bind(format!("knowledge-wiki:{version_id}"))
-            .execute(&mut *lock)
-            .await
-            .map_err(|error| error.to_string());
-    match (result, unlock) {
-        (Err(error), _) => Err(error),
-        (Ok(()), Err(error)) => Err(error),
-        (Ok(()), Ok(_)) => Ok(()),
-    }
+    with_wiki_version_lock(pool, version_id, || {
+        run_wiki_ingest_locked(pool, version_id, document_id, operation, attempt)
+    })
+    .await
 }
 
 async fn run_wiki_ingest_locked(
@@ -438,24 +457,10 @@ pub async fn run_wiki_finalize(
     document_id: Uuid,
     attempt: i32,
 ) -> Result<(), String> {
-    let mut lock = pool.acquire().await.map_err(|error| error.to_string())?;
-    sqlx::query("SELECT pg_catalog.pg_advisory_lock(pg_catalog.hashtextextended($1,0))")
-        .bind(format!("knowledge-wiki:{version_id}"))
-        .execute(&mut *lock)
-        .await
-        .map_err(|error| error.to_string())?;
-    let result = run_wiki_finalize_locked(pool, version_id, document_id, attempt).await;
-    let unlock =
-        sqlx::query("SELECT pg_catalog.pg_advisory_unlock(pg_catalog.hashtextextended($1,0))")
-            .bind(format!("knowledge-wiki:{version_id}"))
-            .execute(&mut *lock)
-            .await
-            .map_err(|error| error.to_string());
-    match (result, unlock) {
-        (Err(error), _) => Err(error),
-        (Ok(()), Err(error)) => Err(error),
-        (Ok(()), Ok(_)) => Ok(()),
-    }
+    with_wiki_version_lock(pool, version_id, || {
+        run_wiki_finalize_locked(pool, version_id, document_id, attempt)
+    })
+    .await
 }
 
 async fn run_wiki_finalize_locked(
