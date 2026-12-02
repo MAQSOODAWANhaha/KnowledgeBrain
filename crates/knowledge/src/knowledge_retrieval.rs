@@ -1116,6 +1116,27 @@ pub fn validate_evidence_hit_batch(
     Ok(())
 }
 
+/// Product/version pairs a hit may cite. A nil id, the wrong workspace kind,
+/// a blank frozen name, or a repeated pair is rejected with `invalid_message`.
+fn collect_eligible_versions(
+    expected_workspace_kind: &str,
+    versions: &[EligibleEvidenceVersionV1],
+    invalid_message: &str,
+) -> Result<HashSet<(Uuid, Uuid)>, KnowledgeRetrievalError> {
+    let mut eligible = HashSet::new();
+    for version in versions {
+        if version.product_id.is_nil()
+            || version.product_version_id.is_nil()
+            || version.workspace_kind != expected_workspace_kind
+            || version.frozen_display_name.is_empty()
+            || !eligible.insert((version.product_id, version.product_version_id))
+        {
+            return Err(KnowledgeRetrievalError::InvalidHit(invalid_message.into()));
+        }
+    }
+    Ok(eligible)
+}
+
 pub fn validate_evidence_batch(
     expected_workspace_kind: &str,
     batch: &KnowledgeEvidenceBatchV1,
@@ -1126,19 +1147,11 @@ pub fn validate_evidence_batch(
             "invalid evidence batch schema".into(),
         ));
     }
-    let mut eligible = HashSet::new();
-    for version in &batch.eligible_versions {
-        if version.product_id.is_nil()
-            || version.product_version_id.is_nil()
-            || version.workspace_kind != expected_workspace_kind
-            || version.frozen_display_name.is_empty()
-            || !eligible.insert((version.product_id, version.product_version_id))
-        {
-            return Err(KnowledgeRetrievalError::InvalidHit(
-                "invalid or duplicate eligible evidence version".into(),
-            ));
-        }
-    }
+    let eligible = collect_eligible_versions(
+        expected_workspace_kind,
+        &batch.eligible_versions,
+        "invalid or duplicate eligible evidence version",
+    )?;
     validate_evidence_hit_batch(expected_workspace_kind, &batch.hits, policy)?;
     if batch
         .hits
@@ -1178,19 +1191,11 @@ pub fn validate_evidence_batch_v3(
         ));
     }
 
-    let mut eligible = HashSet::new();
-    for version in &batch.eligible_versions {
-        if version.product_id.is_nil()
-            || version.product_version_id.is_nil()
-            || version.workspace_kind != expected_workspace_kind
-            || version.frozen_display_name.is_empty()
-            || !eligible.insert((version.product_id, version.product_version_id))
-        {
-            return Err(KnowledgeRetrievalError::InvalidHit(
-                "invalid or duplicate eligible v2 evidence version".into(),
-            ));
-        }
-    }
+    let eligible = collect_eligible_versions(
+        expected_workspace_kind,
+        &batch.eligible_versions,
+        "invalid or duplicate eligible v2 evidence version",
+    )?;
     let exact_versions_truncated =
         usize::try_from(batch.exact_versions_truncated).map_err(|_| {
             KnowledgeRetrievalError::InvalidHit(
