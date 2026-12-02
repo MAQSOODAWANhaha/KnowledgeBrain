@@ -216,19 +216,8 @@ pub async fn run_convert(
         token_limit: opts.token_limit,
         languages: opts.languages.clone(),
     };
-    let budget = cfg.character_budget();
     let title = title.trim();
-    // The title is optional retrieval context. Always leave room for source text.
-    let title = if budget > 0 && title.chars().count() + 1 >= budget {
-        ""
-    } else {
-        title
-    };
-    let room = if budget > 0 && !title.is_empty() {
-        budget - title.chars().count() - 1
-    } else {
-        budget
-    };
+    let (title, room) = retrieval_title_room(title, cfg.character_budget());
     if !passages.is_empty() {
         return index_supplied_passages(
             pool,
@@ -272,16 +261,7 @@ pub async fn run_convert(
         source_contract,
         image_source: convert_image_source,
     } = resolved;
-    if !manual
-        && markdown.trim().is_empty()
-        && source_contract.as_ref().is_none_or(|contract| {
-            contract.page_manifest.is_empty()
-                || contract
-                    .page_manifest
-                    .iter()
-                    .any(|page| page.classification != "blank")
-        })
-    {
+    if convert_lacks_readable_content(manual, &markdown, &source_contract) {
         return fail_stage_retryable(
             pool,
             document_id,
@@ -358,34 +338,78 @@ pub async fn run_convert(
         chunks = chunks.len(),
         "parse embedding done"
     );
-    let images = crate::enrichment::markdown_image_keys(&markdown);
-    let mut mm = crate::version_multimodal_enabled(pool, version_id)
-        .await
-        .unwrap_or(false);
-    if let Some(v) = overrides.as_ref().and_then(|o| o.enable_multimodel) {
-        mm = v;
-    }
+    let images = multimodal_convert_images(pool, version_id, overrides.as_ref(), &markdown).await;
     match indexed {
         PersistIndexResult::Aborted => {}
         PersistIndexResult::Written { text_count } => {
-            let mm_images: Vec<String> = if mm { images } else { Vec::new() };
+            let image_source = if convert_image_source.is_empty() {
+                crate::enrichment::image_source_type(&file_name, &markdown)
+            } else {
+                convert_image_source.as_str()
+            };
             after_index_fanout(
                 pool,
                 document_id,
                 version_id,
                 attempt,
                 text_count,
-                &mm_images,
-                if convert_image_source.is_empty() {
-                    crate::enrichment::image_source_type(&file_name, &markdown)
-                } else {
-                    convert_image_source.as_str()
-                },
+                &images,
+                image_source,
             )
             .await?;
         }
     }
     Ok(())
+}
+
+/// The title is optional retrieval context. Always leave room for source text.
+fn retrieval_title_room(title: &str, budget: usize) -> (&str, usize) {
+    let title_len = title.chars().count();
+    if budget > 0 && title_len + 1 >= budget {
+        return ("", budget);
+    }
+    let room = if budget > 0 && !title.is_empty() {
+        budget - title_len - 1
+    } else {
+        budget
+    };
+    (title, room)
+}
+
+/// Manual converts may be empty. An all-blank page manifest is enough to
+/// continue; any other empty markdown is a retryable parser miss.
+fn convert_lacks_readable_content(
+    manual: bool,
+    markdown: &str,
+    source_contract: &Option<docparser::SourceContract>,
+) -> bool {
+    !manual
+        && markdown.trim().is_empty()
+        && source_contract.as_ref().is_none_or(|contract| {
+            contract.page_manifest.is_empty()
+                || contract
+                    .page_manifest
+                    .iter()
+                    .any(|page| page.classification != "blank")
+        })
+}
+
+/// A process override replaces the version flag. A failed version read stays off,
+/// and that lookup still runs before the override is applied.
+async fn multimodal_convert_images(
+    pool: &PgPool,
+    version_id: Uuid,
+    overrides: Option<&crate::ProcessOverrides>,
+    markdown: &str,
+) -> Vec<String> {
+    let images = crate::enrichment::markdown_image_keys(markdown);
+    let mut enabled = crate::version_multimodal_enabled(pool, version_id)
+        .await
+        .unwrap_or(false);
+    if let Some(enabled_override) = overrides.and_then(|item| item.enable_multimodel) {
+        enabled = enabled_override;
+    }
+    if enabled { images } else { Vec::new() }
 }
 
 pub enum PersistIndexResult {
