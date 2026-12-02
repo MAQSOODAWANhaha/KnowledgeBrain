@@ -234,199 +234,29 @@ pub async fn run_convert(
         );
         md
     } else {
-        let bytes = platform::read_blob(&file_hash).map_err(|e| e.to_string())?;
-        let (is_url, url) = parse_stored_url(&bytes);
-        let engine = docparser::resolve_engine(&parser_engine, ext, is_url);
-        let _ = crate::start_span(
+        let Some(ready) = convert_stored_document(
             pool,
-            document_id,
-            attempt,
-            crate::obs::SPAN_DOCREADER,
-            Some(crate::obs::ROOT_NAME),
-            Some(serde_json::json!({"engine": engine, "file": file_name})),
-        )
-        .await;
-        if engine == "docreader" && docparser::reader_addr().is_none() {
-            fail_pipeline(
-                pool,
+            StoredDocument {
                 document_id,
                 attempt,
-                crate::obs::SPAN_DOCREADER,
-                docparser::NOT_CONFIGURED,
-            )
-            .await?;
-            return Ok(());
-        }
-        let engine_overrides = overrides
-            .as_ref()
-            .map(|o| o.parser_engine_overrides.clone())
-            .unwrap_or_default();
-        let mut result = match docparser::convert_with_cancel(
-            docparser::ConvertInput {
-                engine: &parser_engine,
+                file_hash: &file_hash,
                 file_name: &file_name,
-                file_type: ext,
-                is_url,
-                bytes: if is_url { Vec::new() } else { bytes },
-                url: &url,
-                title: &file_name,
-                overrides: &engine_overrides,
+                ext,
+                parser_engine: &parser_engine,
+                asr_enabled,
+                asr_model_id: &asr_model_id,
+                overrides: overrides.as_ref(),
+                cancel,
             },
-            cancel,
         )
-        .await
-        {
-            Ok(r) => r,
-            Err(e) => {
-                return fail_stage_retryable(
-                    pool,
-                    document_id,
-                    attempt,
-                    crate::obs::SPAN_DOCREADER,
-                    &e.0,
-                )
-                .await;
-            }
+        .await?
+        else {
+            return Ok(());
         };
-        if !result.error.is_empty() {
-            if result.error == docparser::ASR_NOT_CONFIGURED
-                || result.error == docparser::NOT_CONFIGURED
-            {
-                fail_pipeline(
-                    pool,
-                    document_id,
-                    attempt,
-                    crate::obs::SPAN_DOCREADER,
-                    &result.error,
-                )
-                .await?;
-                return Ok(());
-            }
-            return fail_stage_retryable(
-                pool,
-                document_id,
-                attempt,
-                crate::obs::SPAN_DOCREADER,
-                &result.error,
-            )
-            .await;
-        }
-        if result.is_audio {
-            let cfg = docparser::AsrSettings::from_version(asr_enabled, &asr_model_id);
-            result = match docparser::apply_asr(result, &file_name, &cfg).await {
-                Ok(r) => r,
-                Err(e) => {
-                    return fail_stage_retryable(
-                        pool,
-                        document_id,
-                        attempt,
-                        crate::obs::SPAN_DOCREADER,
-                        &e,
-                    )
-                    .await;
-                }
-            };
-            if !result.error.is_empty() {
-                if result.error == docparser::ASR_NOT_CONFIGURED
-                    || result.error == docparser::NOT_CONFIGURED
-                {
-                    fail_pipeline(
-                        pool,
-                        document_id,
-                        attempt,
-                        crate::obs::SPAN_DOCREADER,
-                        &result.error,
-                    )
-                    .await?;
-                    return Ok(());
-                }
-                return fail_stage_retryable(
-                    pool,
-                    document_id,
-                    attempt,
-                    crate::obs::SPAN_DOCREADER,
-                    &result.error,
-                )
-                .await;
-            }
-        }
-        tracing::info!(
-            document_id = %document_id,
-            parser = result.metadata.get("parser").map(String::as_str).unwrap_or(engine),
-            md_bytes = result.markdown.len(),
-            images = result.images.len(),
-            anydoc_fallback = result.metadata.get("anydoc_fallback").map(String::as_str).unwrap_or("-"),
-            "parse convert done"
-        );
-        // D3: keep structured units before markdown is rewritten/consumed.
-        let (rewritten, contract) = match persist_and_rewrite_images(&result).await {
-            Ok(output) => output,
-            Err(error) => {
-                return fail_stage_retryable(
-                    pool,
-                    document_id,
-                    attempt,
-                    crate::obs::SPAN_DOCREADER,
-                    &error,
-                )
-                .await;
-            }
-        };
-        if !is_url
-            && contract
-                .as_ref()
-                .is_some_and(|c| c.document_revision != file_hash)
-        {
-            return fail_stage_retryable(
-                pool,
-                document_id,
-                attempt,
-                crate::obs::SPAN_DOCREADER,
-                "source digest differs from original document",
-            )
-            .await;
-        }
-        let persisted = ParseManifest {
-            source_units: std::mem::take(&mut result.structured_source_units),
-            source_contract: contract,
-        };
-        let manifest = serde_json::to_vec(&persisted).map_err(|e| e.to_string())?;
-        source_units = persisted.source_units;
-        source_contract = persisted.source_contract;
-        result.markdown = rewritten;
-        platform::write_blob_async(
-            &format!("{file_hash}.{document_id}.{attempt}.manifest.json"),
-            &manifest,
-        )
-        .await
-        .map_err(|e| format!("persist parse manifest: {e}"))?;
-        platform::write_blob_async(
-            &format!("{file_hash}.{document_id}.{attempt}.md"),
-            result.markdown.as_bytes(),
-        )
-        .await
-        .map_err(|e| format!("persist converted markdown: {e}"))?;
-        let _ = crate::finish_span(
-            pool,
-            document_id,
-            attempt,
-            crate::obs::SPAN_DOCREADER,
-            crate::obs::STATUS_DONE,
-            Some(serde_json::json!({
-                "engine": engine,
-                "markdown_bytes": result.markdown.len(),
-                "parser": result.metadata.get("parser"),
-                "anydoc_version": result.metadata.get("anydoc_version"),
-                "source_format": result.metadata.get("source_format"),
-                "anydoc_fallback": result.metadata.get("anydoc_fallback"),
-                "image_source_type": result.metadata.get("image_source_type"),
-            })),
-        )
-        .await;
-        if let Some(src) = result.metadata.get("image_source_type") {
-            convert_image_source = src.clone();
-        }
-        result.markdown
+        source_units = ready.source_units;
+        source_contract = ready.source_contract;
+        convert_image_source = ready.image_source;
+        ready.markdown
     };
     if !manual
         && markdown.trim().is_empty()
@@ -948,6 +778,243 @@ async fn index_supplied_passages(pool: &PgPool, job: SuppliedPassages<'_>) -> Re
         }
     }
     Ok(())
+}
+
+struct StoredDocument<'a> {
+    document_id: Uuid,
+    attempt: i32,
+    file_hash: &'a str,
+    file_name: &'a str,
+    ext: &'a str,
+    parser_engine: &'a str,
+    asr_enabled: bool,
+    asr_model_id: &'a str,
+    overrides: Option<&'a crate::ProcessOverrides>,
+    cancel: &'a CancellationToken,
+}
+
+struct ConvertedDocument {
+    markdown: String,
+    source_units: Vec<docparser::StructuredSourceUnit>,
+    source_contract: Option<docparser::SourceContract>,
+    image_source: String,
+}
+
+/// Missing parser or ASR configuration is recorded and not retried. Any other
+/// docreader error stays retryable.
+async fn finish_docreader_error(
+    pool: &PgPool,
+    document_id: Uuid,
+    attempt: i32,
+    error: &str,
+) -> Result<Option<ConvertedDocument>, String> {
+    if error == docparser::ASR_NOT_CONFIGURED || error == docparser::NOT_CONFIGURED {
+        fail_pipeline(
+            pool,
+            document_id,
+            attempt,
+            crate::obs::SPAN_DOCREADER,
+            error,
+        )
+        .await?;
+        return Ok(None);
+    }
+    fail_stage_retryable(
+        pool,
+        document_id,
+        attempt,
+        crate::obs::SPAN_DOCREADER,
+        error,
+    )
+    .await
+    .map(|()| None)
+}
+
+/// Parse stored bytes through docreader. Manual and reused markdown never reach here.
+///
+/// `Ok(None)` means a terminal configuration failure was recorded and the worker
+/// must not retry. Retryable failures stay `Err`.
+async fn convert_stored_document(
+    pool: &PgPool,
+    job: StoredDocument<'_>,
+) -> Result<Option<ConvertedDocument>, String> {
+    let StoredDocument {
+        document_id,
+        attempt,
+        file_hash,
+        file_name,
+        ext,
+        parser_engine,
+        asr_enabled,
+        asr_model_id,
+        overrides,
+        cancel,
+    } = job;
+    let bytes = platform::read_blob(file_hash).map_err(|e| e.to_string())?;
+    let (is_url, url) = parse_stored_url(&bytes);
+    let engine = docparser::resolve_engine(parser_engine, ext, is_url);
+    let _ = crate::start_span(
+        pool,
+        document_id,
+        attempt,
+        crate::obs::SPAN_DOCREADER,
+        Some(crate::obs::ROOT_NAME),
+        Some(serde_json::json!({"engine": engine, "file": file_name})),
+    )
+    .await;
+    if engine == "docreader" && docparser::reader_addr().is_none() {
+        fail_pipeline(
+            pool,
+            document_id,
+            attempt,
+            crate::obs::SPAN_DOCREADER,
+            docparser::NOT_CONFIGURED,
+        )
+        .await?;
+        return Ok(None);
+    }
+    let engine_overrides = overrides
+        .map(|o| o.parser_engine_overrides.clone())
+        .unwrap_or_default();
+    let mut result = match docparser::convert_with_cancel(
+        docparser::ConvertInput {
+            engine: parser_engine,
+            file_name,
+            file_type: ext,
+            is_url,
+            bytes: if is_url { Vec::new() } else { bytes },
+            url: &url,
+            title: file_name,
+            overrides: &engine_overrides,
+        },
+        cancel,
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return fail_stage_retryable(
+                pool,
+                document_id,
+                attempt,
+                crate::obs::SPAN_DOCREADER,
+                &e.0,
+            )
+            .await
+            .map(|()| None);
+        }
+    };
+    if !result.error.is_empty() {
+        return finish_docreader_error(pool, document_id, attempt, &result.error).await;
+    }
+    if result.is_audio {
+        let cfg = docparser::AsrSettings::from_version(asr_enabled, asr_model_id);
+        result = match docparser::apply_asr(result, file_name, &cfg).await {
+            Ok(r) => r,
+            Err(e) => {
+                return fail_stage_retryable(
+                    pool,
+                    document_id,
+                    attempt,
+                    crate::obs::SPAN_DOCREADER,
+                    &e,
+                )
+                .await
+                .map(|()| None);
+            }
+        };
+        if !result.error.is_empty() {
+            return finish_docreader_error(pool, document_id, attempt, &result.error).await;
+        }
+    }
+    tracing::info!(
+        document_id = %document_id,
+        parser = result.metadata.get("parser").map(String::as_str).unwrap_or(engine),
+        md_bytes = result.markdown.len(),
+        images = result.images.len(),
+        anydoc_fallback = result.metadata.get("anydoc_fallback").map(String::as_str).unwrap_or("-"),
+        "parse convert done"
+    );
+    // D3: keep structured units before markdown is rewritten/consumed.
+    let (rewritten, contract) = match persist_and_rewrite_images(&result).await {
+        Ok(output) => output,
+        Err(error) => {
+            return fail_stage_retryable(
+                pool,
+                document_id,
+                attempt,
+                crate::obs::SPAN_DOCREADER,
+                &error,
+            )
+            .await
+            .map(|()| None);
+        }
+    };
+    if !is_url
+        && contract
+            .as_ref()
+            .is_some_and(|c| c.document_revision != file_hash)
+    {
+        return fail_stage_retryable(
+            pool,
+            document_id,
+            attempt,
+            crate::obs::SPAN_DOCREADER,
+            "source digest differs from original document",
+        )
+        .await
+        .map(|()| None);
+    }
+    let persisted = ParseManifest {
+        source_units: std::mem::take(&mut result.structured_source_units),
+        source_contract: contract,
+    };
+    let manifest = serde_json::to_vec(&persisted).map_err(|e| e.to_string())?;
+    let ParseManifest {
+        source_units,
+        source_contract,
+    } = persisted;
+    result.markdown = rewritten;
+    platform::write_blob_async(
+        &format!("{file_hash}.{document_id}.{attempt}.manifest.json"),
+        &manifest,
+    )
+    .await
+    .map_err(|e| format!("persist parse manifest: {e}"))?;
+    platform::write_blob_async(
+        &format!("{file_hash}.{document_id}.{attempt}.md"),
+        result.markdown.as_bytes(),
+    )
+    .await
+    .map_err(|e| format!("persist converted markdown: {e}"))?;
+    let _ = crate::finish_span(
+        pool,
+        document_id,
+        attempt,
+        crate::obs::SPAN_DOCREADER,
+        crate::obs::STATUS_DONE,
+        Some(serde_json::json!({
+            "engine": engine,
+            "markdown_bytes": result.markdown.len(),
+            "parser": result.metadata.get("parser"),
+            "anydoc_version": result.metadata.get("anydoc_version"),
+            "source_format": result.metadata.get("source_format"),
+            "anydoc_fallback": result.metadata.get("anydoc_fallback"),
+            "image_source_type": result.metadata.get("image_source_type"),
+        })),
+    )
+    .await;
+    let image_source = result
+        .metadata
+        .get("image_source_type")
+        .cloned()
+        .unwrap_or_default();
+    Ok(Some(ConvertedDocument {
+        markdown: result.markdown,
+        source_units,
+        source_contract,
+        image_source,
+    }))
 }
 
 async fn stage_and_embed(
