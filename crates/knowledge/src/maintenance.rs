@@ -635,39 +635,53 @@ pub async fn create_faq_entry(
     })
 }
 
+/// Columns decoded by `faq_entry_from_row`. List and update share this
+/// projection so a field cannot be added to only one of them.
+macro_rules! faq_entry_sql {
+    ($tail:literal) => {
+        concat!(
+            "SELECT id, product_version_id, document_id, chunk_id, question, answer,
+                    standard_citations, enabled, created_by, created_at, updated_at
+             FROM knowledge_faq_entries ",
+            $tail
+        )
+    };
+}
+
+fn faq_entry_from_row(row: PgRow) -> Result<FaqEntry, sqlx::Error> {
+    Ok(FaqEntry {
+        id: row.try_get("id")?,
+        product_version_id: row.try_get("product_version_id")?,
+        document_id: row.try_get("document_id")?,
+        chunk_id: row.try_get("chunk_id")?,
+        question: row.try_get("question")?,
+        answer: row.try_get("answer")?,
+        standard_citations: serde_json::from_value(row.try_get("standard_citations")?)
+            .unwrap_or_default(),
+        enabled: row.try_get("enabled")?,
+        created_by: row.try_get("created_by")?,
+        created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
+    })
+}
+
 pub async fn list_faq_entries(
     pool: &PgPool,
     scope: VersionScope,
 ) -> Result<Vec<FaqEntry>, MaintenanceError> {
     require_owned_version(pool, scope).await?;
-    let rows = sqlx::query(
-        "SELECT id, product_version_id, document_id, chunk_id, question, answer,
-                standard_citations, enabled, created_by, created_at, updated_at
-         FROM knowledge_faq_entries
-         WHERE product_version_id = $1
-         ORDER BY created_at ASC",
-    )
+    let rows = sqlx::query(faq_entry_sql!(
+        "WHERE product_version_id = $1
+         ORDER BY created_at ASC"
+    ))
     .bind(scope.version_id)
     .fetch_all(pool)
     .await?;
-    let mut out = Vec::with_capacity(rows.len());
-    for r in rows {
-        out.push(FaqEntry {
-            id: r.try_get("id")?,
-            product_version_id: r.try_get("product_version_id")?,
-            document_id: r.try_get("document_id")?,
-            chunk_id: r.try_get("chunk_id")?,
-            question: r.try_get("question")?,
-            answer: r.try_get("answer")?,
-            standard_citations: serde_json::from_value(r.try_get("standard_citations")?)
-                .unwrap_or_default(),
-            enabled: r.try_get("enabled")?,
-            created_by: r.try_get("created_by")?,
-            created_at: r.try_get("created_at")?,
-            updated_at: r.try_get("updated_at")?,
-        });
+    let mut entries = Vec::with_capacity(rows.len());
+    for row in rows {
+        entries.push(faq_entry_from_row(row)?);
     }
-    Ok(out)
+    Ok(entries)
 }
 
 pub async fn update_faq_entry(
@@ -681,28 +695,25 @@ pub async fn update_faq_entry(
 ) -> Result<FaqEntry, MaintenanceError> {
     require_owned_version(pool, scope).await?;
     let version_id = scope.version_id;
-    let row = sqlx::query(
-        "SELECT id, product_version_id, document_id, chunk_id, question, answer,
-                standard_citations, enabled, created_by, created_at, updated_at
-         FROM knowledge_faq_entries
-         WHERE id = $1 AND product_version_id = $2",
-    )
-    .bind(faq_id)
-    .bind(version_id)
-    .fetch_optional(pool)
-    .await?
-    .ok_or_else(|| MaintenanceError::not_found("FAQ entry not found"))?;
+    let row = sqlx::query(faq_entry_sql!("WHERE id = $1 AND product_version_id = $2"))
+        .bind(faq_id)
+        .bind(version_id)
+        .fetch_optional(pool)
+        .await?
+        .ok_or_else(|| MaintenanceError::not_found("FAQ entry not found"))?;
+    let entry = faq_entry_from_row(row)?;
+    let doc_id = entry.document_id;
+    let chunk_id = entry.chunk_id;
+    let old_q = entry.question;
+    let old_a = entry.answer;
+    let old_citations = entry.standard_citations;
+    let old_enabled = entry.enabled;
+    let created_by = entry.created_by;
+    let created_at = entry.created_at;
+    let previous_update = entry.updated_at;
 
-    let doc_id: Uuid = row.try_get("document_id")?;
-    let chunk_id: Uuid = row.try_get("chunk_id")?;
-    let old_q: String = row.try_get("question")?;
-    let old_a: String = row.try_get("answer")?;
-    let old_citations: Vec<String> =
-        serde_json::from_value(row.try_get("standard_citations")?).unwrap_or_default();
-    let old_enabled: bool = row.try_get("enabled")?;
-
-    let new_q = question.map(str::trim).unwrap_or(&old_q);
-    let new_a = answer.map(str::trim).unwrap_or(&old_a);
+    let new_q = question.map(str::trim).unwrap_or(old_q.as_str());
+    let new_a = answer.map(str::trim).unwrap_or(old_a.as_str());
     if new_q.is_empty() || new_a.is_empty() {
         return Err(MaintenanceError::validation(
             "FAQ question and answer must be non-empty",
@@ -741,7 +752,6 @@ pub async fn update_faq_entry(
     };
 
     let mut tx = pool.begin().await?;
-    let previous_update: DateTime<Utc> = row.try_get("updated_at")?;
     let updated_at: DateTime<Utc> = sqlx::query_scalar(
         "UPDATE knowledge_faq_entries
          SET question = $2, answer = $3, standard_citations = $4, enabled = $5, updated_at = clock_timestamp()
@@ -787,8 +797,8 @@ pub async fn update_faq_entry(
         answer: new_a.to_string(),
         standard_citations: new_citations,
         enabled: new_enabled,
-        created_by: row.try_get("created_by")?,
-        created_at: row.try_get("created_at")?,
+        created_by,
+        created_at,
         updated_at,
     })
 }
