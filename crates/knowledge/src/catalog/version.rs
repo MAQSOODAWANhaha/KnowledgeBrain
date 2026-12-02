@@ -3,44 +3,44 @@ use crate::load_product;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
+/// Columns decoded by `product_version_from_row`. List and single-version loads
+/// share this projection so a stored config field cannot be added to only one of them.
+macro_rules! version_row_sql {
+    ($where:literal) => {
+        concat!(
+            "SELECT id, product_id, label, status, cloned_from_version_id, indexing_strategy,
+                image_processing_config, chunking_config,
+                embedding_model_id, summary_model_id, vlm_model_id, asr_model_id,
+                vlm_config, asr_config, extract_config, wiki_config, question_generation_config
+         FROM knowledge_product_versions
+         ",
+            $where
+        )
+    };
+}
+
 pub async fn list_versions_for_product(
     pool: &PgPool,
     product_id: Uuid,
 ) -> Result<Vec<crate::ProductVersion>, sqlx::Error> {
-    let rows = sqlx::query(
-        "SELECT id, label, status, cloned_from_version_id, indexing_strategy,
-                image_processing_config, chunking_config,
-                embedding_model_id, summary_model_id, vlm_model_id, asr_model_id,
-                vlm_config, asr_config, extract_config, wiki_config, question_generation_config
-         FROM knowledge_product_versions WHERE product_id = $1 AND deleted_at IS NULL",
-    )
+    let rows = sqlx::query(version_row_sql!(
+        "WHERE product_id = $1 AND deleted_at IS NULL"
+    ))
     .bind(product_id)
     .fetch_all(pool)
     .await?;
-    rows.iter()
-        .map(|row| product_version_from_row(product_id, row))
-        .collect()
+    rows.into_iter().map(product_version_from_row).collect()
 }
 
 pub async fn load_version(
     pool: &PgPool,
     version_id: Uuid,
 ) -> Result<Option<crate::ProductVersion>, sqlx::Error> {
-    let row = sqlx::query(
-        "SELECT id, product_id, label, status, cloned_from_version_id, indexing_strategy,
-                image_processing_config, chunking_config,
-                embedding_model_id, summary_model_id, vlm_model_id, asr_model_id,
-                vlm_config, asr_config, extract_config, wiki_config, question_generation_config
-         FROM knowledge_product_versions WHERE id = $1 AND deleted_at IS NULL",
-    )
-    .bind(version_id)
-    .fetch_optional(pool)
-    .await?;
-    let Some(row) = row else {
-        return Ok(None);
-    };
-    let product_id: Uuid = row.try_get("product_id")?;
-    Ok(Some(product_version_from_row(product_id, &row)?))
+    let row = sqlx::query(version_row_sql!("WHERE id = $1 AND deleted_at IS NULL"))
+        .bind(version_id)
+        .fetch_optional(pool)
+        .await?;
+    row.map(product_version_from_row).transpose()
 }
 
 pub async fn resolve_product_version_id(
@@ -201,15 +201,15 @@ pub(crate) fn parse_kind(s: &str) -> crate::ProductKind {
 }
 
 pub(crate) fn product_version_from_row(
-    product_id: Uuid,
-    row: &sqlx::postgres::PgRow,
+    row: sqlx::postgres::PgRow,
 ) -> Result<crate::ProductVersion, sqlx::Error> {
+    let product_id = row.try_get("product_id")?;
     let id = row.try_get("id")?;
     let mut version = crate::ProductVersion::new(product_id, row.try_get("label")?);
     version.id = id;
     version.status = row.try_get("status")?;
     version.cloned_from = row.try_get("cloned_from_version_id")?;
-    apply_stored_version_config(&mut version, &StoredVersionConfig::from_row(row));
+    apply_stored_version_config(&mut version, &StoredVersionConfig::from_row(&row));
     Ok(version)
 }
 
