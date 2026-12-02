@@ -357,35 +357,45 @@ pub async fn latest_span_attempt(pool: &PgPool, document_id: Uuid) -> Result<i32
     Ok(n.unwrap_or(0))
 }
 
-pub async fn list_spans(pool: &PgPool, document_id: Uuid) -> Result<Vec<SpanRow>, sqlx::Error> {
-    let rows = sqlx::query(
-        "SELECT document_id, attempt, name, span_id, parent_span_id, kind, status,
+/// Columns decoded by `span_from_row`. Full-document and attempt-scoped loads
+/// share this projection so a field cannot be added to only one of them.
+macro_rules! span_row_sql {
+    ($where:literal) => {
+        concat!(
+            "SELECT document_id, attempt, name, span_id, parent_span_id, kind, status,
                 output, error_message, started_at, finished_at, duration_ms
          FROM knowledge_document_processing_spans
-         WHERE document_id = $1
-         ORDER BY started_at NULLS LAST, name",
-    )
-    .bind(document_id)
-    .fetch_all(pool)
-    .await?;
-    let mut out = Vec::new();
-    for r in rows {
-        out.push(SpanRow {
-            document_id: r.try_get("document_id")?,
-            attempt: r.try_get("attempt")?,
-            name: r.try_get("name")?,
-            span_id: r.try_get("span_id")?,
-            parent_span_id: r.try_get("parent_span_id")?,
-            kind: r.try_get("kind")?,
-            status: r.try_get("status")?,
-            output: r.try_get("output")?,
-            error_message: r.try_get("error_message")?,
-            started_at: r.try_get("started_at")?,
-            finished_at: r.try_get("finished_at")?,
-            duration_ms: r.try_get("duration_ms")?,
-        });
-    }
-    Ok(out)
+         ",
+            $where,
+            "
+         ORDER BY started_at NULLS LAST, name"
+        )
+    };
+}
+
+fn span_from_row(row: sqlx::postgres::PgRow) -> Result<SpanRow, sqlx::Error> {
+    Ok(SpanRow {
+        document_id: row.try_get("document_id")?,
+        attempt: row.try_get("attempt")?,
+        name: row.try_get("name")?,
+        span_id: row.try_get("span_id")?,
+        parent_span_id: row.try_get("parent_span_id")?,
+        kind: row.try_get("kind")?,
+        status: row.try_get("status")?,
+        output: row.try_get("output")?,
+        error_message: row.try_get("error_message")?,
+        started_at: row.try_get("started_at")?,
+        finished_at: row.try_get("finished_at")?,
+        duration_ms: row.try_get("duration_ms")?,
+    })
+}
+
+pub async fn list_spans(pool: &PgPool, document_id: Uuid) -> Result<Vec<SpanRow>, sqlx::Error> {
+    let rows = sqlx::query(span_row_sql!("WHERE document_id = $1"))
+        .bind(document_id)
+        .fetch_all(pool)
+        .await?;
+    rows.into_iter().map(span_from_row).collect()
 }
 
 pub async fn list_spans_attempt(
@@ -393,33 +403,10 @@ pub async fn list_spans_attempt(
     document_id: Uuid,
     attempt: i32,
 ) -> Result<Vec<SpanRow>, sqlx::Error> {
-    let rows = sqlx::query(
-        "SELECT document_id, attempt, name, span_id, parent_span_id, kind, status,
-                output, error_message, started_at, finished_at, duration_ms
-         FROM knowledge_document_processing_spans
-         WHERE document_id = $1 AND attempt = $2
-         ORDER BY started_at NULLS LAST, name",
-    )
-    .bind(document_id)
-    .bind(attempt)
-    .fetch_all(pool)
-    .await?;
-    let mut out = Vec::new();
-    for r in rows {
-        out.push(SpanRow {
-            document_id: r.try_get("document_id")?,
-            attempt: r.try_get("attempt")?,
-            name: r.try_get("name")?,
-            span_id: r.try_get("span_id")?,
-            parent_span_id: r.try_get("parent_span_id")?,
-            kind: r.try_get("kind")?,
-            status: r.try_get("status")?,
-            output: r.try_get("output")?,
-            error_message: r.try_get("error_message")?,
-            started_at: r.try_get("started_at")?,
-            finished_at: r.try_get("finished_at")?,
-            duration_ms: r.try_get("duration_ms")?,
-        });
-    }
-    Ok(out)
+    let rows = sqlx::query(span_row_sql!("WHERE document_id = $1 AND attempt = $2"))
+        .bind(document_id)
+        .bind(attempt)
+        .fetch_all(pool)
+        .await?;
+    rows.into_iter().map(span_from_row).collect()
 }
