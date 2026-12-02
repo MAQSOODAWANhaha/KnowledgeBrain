@@ -168,49 +168,86 @@ pub fn cover_like_text(s: &str) -> bool {
 }
 
 pub fn cite_chunks(chunks: &[Chunk], name: &str, aliases: &[String]) -> Vec<Uuid> {
-    let mut needles = vec![name.to_string()];
-    needles.extend(aliases.iter().cloned());
-    needles.retain(|n| !n.trim().is_empty());
+    let needles = citation_needles(name, aliases);
     if needles.is_empty() {
         return Vec::new();
     }
-    let mut scored: Vec<(i32, bool, Uuid)> = Vec::new();
-    for ch in chunks {
-        if ch.chunk_type != "text" {
+    let mut scored = text_citation_scores(chunks, &needles);
+    // More mentions first. A cover page loses a tie so body text is preferred.
+    scored.sort_by(|left, right| {
+        right
+            .hits
+            .cmp(&left.hits)
+            .then_with(|| left.cover.cmp(&right.cover))
+    });
+    preferred_citation_ids(&scored)
+}
+
+fn citation_needles(name: &str, aliases: &[String]) -> Vec<String> {
+    let mut needles = vec![name.to_string()];
+    needles.extend(aliases.iter().cloned());
+    needles.retain(|needle| !needle.trim().is_empty());
+    needles
+}
+
+struct CitationScore {
+    hits: i32,
+    cover: bool,
+    chunk_id: Uuid,
+}
+
+fn text_citation_scores(chunks: &[Chunk], needles: &[String]) -> Vec<CitationScore> {
+    let mut scored = Vec::new();
+    for chunk in chunks {
+        if chunk.chunk_type != "text" {
             continue;
         }
-        let lower = ch.content.to_ascii_lowercase();
-        let mut hits = 0i32;
-        for n in &needles {
-            let needle = n.to_ascii_lowercase();
-            let mut from = 0;
-            while let Some(at) = lower[from..].find(&needle) {
-                hits += 1;
-                from += at + needle.len();
-                if from >= lower.len() {
-                    break;
-                }
-            }
-        }
+        let hits = needle_occurrences(&chunk.content, needles);
         if hits == 0 {
             continue;
         }
-        scored.push((hits, cover_like_text(&ch.content), ch.id));
+        scored.push(CitationScore {
+            hits,
+            cover: cover_like_text(&chunk.content),
+            chunk_id: chunk.id,
+        });
     }
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored
+}
+
+/// Non-overlapping, ASCII-case-insensitive matches of every needle.
+fn needle_occurrences(content: &str, needles: &[String]) -> i32 {
+    let lower = content.to_ascii_lowercase();
+    let mut hits = 0i32;
+    for needle in needles {
+        let needle = needle.to_ascii_lowercase();
+        let mut from = 0;
+        while let Some(at) = lower[from..].find(&needle) {
+            hits += 1;
+            from += at + needle.len();
+            if from >= lower.len() {
+                break;
+            }
+        }
+    }
+    hits
+}
+
+/// Body citations win. Cover pages are used only when nothing else matched.
+fn preferred_citation_ids(scored: &[CitationScore]) -> Vec<Uuid> {
     let preferred: Vec<Uuid> = scored
         .iter()
-        .filter(|(_, cover, _)| !*cover)
+        .filter(|score| !score.cover)
         .take(CITE_SNIPPETS_MAX)
-        .map(|(_, _, id)| *id)
+        .map(|score| score.chunk_id)
         .collect();
     if !preferred.is_empty() {
         return preferred;
     }
     scored
-        .into_iter()
+        .iter()
         .take(CITE_SNIPPETS_MAX)
-        .map(|(_, _, id)| id)
+        .map(|score| score.chunk_id)
         .collect()
 }
 
