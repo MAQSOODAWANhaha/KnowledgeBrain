@@ -130,7 +130,55 @@ pub(crate) async fn prepare(
     if pending_derived(conn, version).await? {
         return Ok(SemanticIndexPreparationV2::PendingDerived);
     }
-    let (snapshot, count) = source_snapshot_v2(conn, version, &revision).await?;
+    let (snapshot, chunk_count) = source_snapshot_v2(conn, version, &revision).await?;
+    settle_snapshot_intent(
+        conn,
+        &SettledSnapshot {
+            version,
+            revision: &revision,
+            state,
+            snapshot: &snapshot,
+            chunk_count,
+        },
+    )
+    .await
+}
+
+/// One settled source snapshot and the support of its embedding binding.
+struct SettledSnapshot<'a> {
+    version: Uuid,
+    revision: &'a str,
+    state: crate::SupportState,
+    snapshot: &'a str,
+    chunk_count: i64,
+}
+
+/// Pending for this revision and snapshot is enqueued only while support stays `supported`.
+/// A supported binding reuses Completed when keyword and vector generations still match.
+/// A revoked binding skips that check and reuses Terminal, or inserts one.
+async fn settle_snapshot_intent(
+    conn: &mut PgConnection,
+    settled: &SettledSnapshot<'_>,
+) -> Result<SemanticIndexPreparationV2, sqlx::Error> {
+    supersede_mismatched_pending(conn, settled).await?;
+    let intents = intents_for_snapshot(conn, settled).await?;
+    if let Some(value) = intents
+        .iter()
+        .find(|value| value.status == crate::SemanticIndexIntentStatus::Pending)
+    {
+        return Ok(SemanticIndexPreparationV2::Enqueue(value.clone()));
+    }
+    if let Some(reused) = reuse_settled_snapshot(conn, settled, &intents).await? {
+        return Ok(reused);
+    }
+    insert_snapshot_intent(conn, settled).await
+}
+
+/// `$4<>'supported'` retires every pending intent, including this snapshot, when the binding is revoked.
+async fn supersede_mismatched_pending(
+    conn: &mut PgConnection,
+    settled: &SettledSnapshot<'_>,
+) -> Result<(), sqlx::Error> {
     sqlx::query(
         "UPDATE knowledge_semantic_index_intents
         SET status='superseded',last_error_code='SOURCE_GENERATION_SUPERSEDED',
@@ -138,54 +186,87 @@ pub(crate) async fn prepare(
         WHERE product_version_id=$1 AND status='pending'
           AND (embedding_revision_sha256<>$2 OR source_snapshot_sha256<>$3 OR $4<>'supported')",
     )
-    .bind(version)
-    .bind(&revision)
-    .bind(&snapshot)
-    .bind(state)
+    .bind(settled.version)
+    .bind(settled.revision)
+    .bind(settled.snapshot)
+    .bind(settled.state)
     .execute(&mut *conn)
     .await?;
+    Ok(())
+}
+
+async fn intents_for_snapshot(
+    conn: &mut PgConnection,
+    settled: &SettledSnapshot<'_>,
+) -> Result<Vec<SemanticIndexIntentV2>, sqlx::Error> {
     let rows = sqlx::query(
         "SELECT * FROM knowledge_semantic_index_intents
         WHERE product_version_id=$1 AND embedding_revision_sha256=$2 AND source_snapshot_sha256=$3
         ORDER BY target_revision DESC",
     )
-    .bind(version)
-    .bind(&revision)
-    .bind(&snapshot)
+    .bind(settled.version)
+    .bind(settled.revision)
+    .bind(settled.snapshot)
     .fetch_all(&mut *conn)
     .await?;
-    let intents: Vec<_> = rows.into_iter().map(intent).collect::<Result<_, _>>()?;
-    if let Some(value) = intents
-        .iter()
-        .find(|value| value.status == crate::SemanticIndexIntentStatus::Pending)
-    {
-        return Ok(SemanticIndexPreparationV2::Enqueue(value.clone()));
-    }
-    if state == crate::SupportState::Supported
-        && generations_match(conn, version, &revision, &snapshot, count).await?
-    {
-        if let Some(value) = intents
-            .iter()
-            .find(|value| value.status == crate::SemanticIndexIntentStatus::Completed)
+    rows.into_iter().map(intent).collect()
+}
+
+/// Supported bindings consult generations before reusing Completed.
+/// Revoked bindings skip that check and reuse Terminal only.
+async fn reuse_settled_snapshot(
+    conn: &mut PgConnection,
+    settled: &SettledSnapshot<'_>,
+    intents: &[SemanticIndexIntentV2],
+) -> Result<Option<SemanticIndexPreparationV2>, sqlx::Error> {
+    if settled.state == crate::SupportState::Supported {
+        if generations_match(
+            conn,
+            settled.version,
+            settled.revision,
+            settled.snapshot,
+            settled.chunk_count,
+        )
+        .await?
+            && let Some(value) = intents
+                .iter()
+                .find(|value| value.status == crate::SemanticIndexIntentStatus::Completed)
         {
-            return Ok(SemanticIndexPreparationV2::Ready(value.clone()));
+            return Ok(Some(SemanticIndexPreparationV2::Ready(value.clone())));
         }
-    } else if state != crate::SupportState::Supported
-        && let Some(value) = intents
-            .iter()
-            .find(|value| value.status == crate::SemanticIndexIntentStatus::Terminal)
-    {
-        return Ok(SemanticIndexPreparationV2::Terminal(value.clone()));
+        return Ok(None);
     }
-    let supported = state == crate::SupportState::Supported;
-    let row=sqlx::query("INSERT INTO knowledge_semantic_index_intents(
+    Ok(intents
+        .iter()
+        .find(|value| value.status == crate::SemanticIndexIntentStatus::Terminal)
+        .cloned()
+        .map(SemanticIndexPreparationV2::Terminal))
+}
+
+/// The next target revision is pending while supported, otherwise terminal with the revoked detail.
+async fn insert_snapshot_intent(
+    conn: &mut PgConnection,
+    settled: &SettledSnapshot<'_>,
+) -> Result<SemanticIndexPreparationV2, sqlx::Error> {
+    let supported = settled.state == crate::SupportState::Supported;
+    let row = sqlx::query(
+        "INSERT INTO knowledge_semantic_index_intents(
         product_version_id,embedding_revision_sha256,source_snapshot_sha256,target_revision,status,last_error_code,last_error_detail)
         SELECT $1,$2,$3,COALESCE(max(target_revision),0)+1,$4,$5,$6
-        FROM knowledge_semantic_index_intents WHERE product_version_id=$1 RETURNING *")
-        .bind(version).bind(revision).bind(snapshot).bind(if supported {crate::SemanticIndexIntentStatus::Pending}else{crate::SemanticIndexIntentStatus::Terminal})
-        .bind((!supported).then_some("EMBEDDING_REVISION_REVOKED"))
-        .bind((!supported).then_some("embedding revision is revoked"))
-        .fetch_one(conn).await?;
+        FROM knowledge_semantic_index_intents WHERE product_version_id=$1 RETURNING *",
+    )
+    .bind(settled.version)
+    .bind(settled.revision)
+    .bind(settled.snapshot)
+    .bind(if supported {
+        crate::SemanticIndexIntentStatus::Pending
+    } else {
+        crate::SemanticIndexIntentStatus::Terminal
+    })
+    .bind((!supported).then_some("EMBEDDING_REVISION_REVOKED"))
+    .bind((!supported).then_some("embedding revision is revoked"))
+    .fetch_one(conn)
+    .await?;
     Ok(if supported {
         SemanticIndexPreparationV2::Enqueue(intent(row)?)
     } else {
