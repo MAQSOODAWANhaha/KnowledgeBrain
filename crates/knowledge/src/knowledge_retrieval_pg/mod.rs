@@ -6,13 +6,13 @@
 
 use crate::knowledge_retrieval::{
     CompanyEvidenceRequestV1, EligibleEvidenceVersionV1, EmbeddingRevisionV2,
-    KNOWLEDGE_EVIDENCE_CONTRACT_V1, KNOWLEDGE_EVIDENCE_CONTRACT_V2, KNOWLEDGE_EVIDENCE_SCHEMA_V1,
-    KNOWLEDGE_EVIDENCE_SCHEMA_V3, KnowledgeEvidenceBatchV1, KnowledgeEvidenceBatchV3,
-    KnowledgeEvidenceHitV1, KnowledgeEvidenceHitV3, KnowledgeEvidenceMediaV1,
-    KnowledgeEvidenceScopeV2, KnowledgeRetrievalError, KnowledgeRetrievalPort,
-    KnowledgeRetrievalPortV3, KnowledgeSourceTypeV2, ProductEvidenceRequestV1, RerankRevisionV2,
-    RetrievalPolicyIdentityV1, RetrievalPolicyV2, UTF8_BYTE_OFFSET_UNIT, validate_evidence_batch,
-    validate_evidence_batch_v3,
+    FrozenRetrievalPolicyIdentityV1, KNOWLEDGE_EVIDENCE_CONTRACT_V1,
+    KNOWLEDGE_EVIDENCE_CONTRACT_V2, KNOWLEDGE_EVIDENCE_SCHEMA_V1, KNOWLEDGE_EVIDENCE_SCHEMA_V3,
+    KnowledgeEvidenceBatchV1, KnowledgeEvidenceBatchV3, KnowledgeEvidenceHitV1,
+    KnowledgeEvidenceHitV3, KnowledgeEvidenceMediaV1, KnowledgeEvidenceScopeV2,
+    KnowledgeRetrievalError, KnowledgeRetrievalPort, KnowledgeRetrievalPortV3,
+    KnowledgeSourceTypeV2, ProductEvidenceRequestV1, RerankRevisionV2, RetrievalPolicyIdentityV1,
+    RetrievalPolicyV2, UTF8_BYTE_OFFSET_UNIT, validate_evidence_batch, validate_evidence_batch_v3,
 };
 use async_trait::async_trait;
 use rust_decimal::{Decimal, RoundingStrategy};
@@ -493,37 +493,83 @@ impl PostgresKnowledgeRetrievalAdapter {
             policy,
         )?;
         let validated_policy = self.validate_supported_policy_v2(policy).await?;
-        if let Some(frozen) = frozen
-            && (validated_policy.policy.canonical_bytes().ok().as_deref()
-                != Some(frozen.canonical_policy_utf8.as_bytes())
-                || validated_policy.revision.canonical_bytes().ok().as_deref()
-                    != Some(frozen.canonical_embedding_revision_utf8.as_bytes())
-                || validated_policy.credential_ref != frozen.embedding_credential_ref)
-        {
-            return Err(KnowledgeRetrievalError::DigestMismatch(
-                "frozen policy/embedding registry bytes or credential sidecar differ".into(),
-            ));
+        if let Some(frozen) = frozen {
+            reject_frozen_policy_embedding(&validated_policy, frozen)?;
         }
-        let mut tx = self.pool.begin().await.map_err(database_unavailable)?;
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-            .execute(&mut *tx)
-            .await
-            .map_err(database_unavailable)?;
+        let mut tx = begin_repeatable_read(&self.pool).await?;
         semantic_v2::lock_supported_policy_in_snapshot(&mut tx, policy, &validated_policy).await?;
         // Lock and validate the canonical rerank identity even when C is empty.
         // Empty C still performs no credential lookup and no provider request.
         let (rerank_revision, rerank_credential_ref) =
             lock_rerank_revision_v2(&mut tx, &validated_policy.policy).await?;
-        if let Some(frozen) = frozen
-            && (rerank_revision.canonical_bytes().ok().as_deref()
-                != Some(frozen.canonical_rerank_revision_utf8.as_bytes())
-                || rerank_credential_ref != frozen.rerank_credential_ref)
-        {
-            return Err(KnowledgeRetrievalError::DigestMismatch(
-                "frozen rerank registry bytes or credential sidecar differ".into(),
-            ));
+        if let Some(frozen) = frozen {
+            reject_frozen_rerank(&rerank_revision, &rerank_credential_ref, frozen)?;
         }
 
+        let scope = Self::load_exact_scope(
+            &mut tx,
+            ExactScope {
+                workspace_kind,
+                selected_versions,
+                requirement_text,
+            },
+        )
+        .await?;
+        let selection = select_exact_prefix_v2(scope.candidates, policy)?;
+        let exact_versions_truncated = selection.exact_versions_truncated;
+        let exact_hits_truncated = selection.exact_hits_truncated;
+        let mut hits: Vec<KnowledgeEvidenceHitV3> = selection
+            .hits
+            .into_iter()
+            .enumerate()
+            .map(|(index, candidate)| exact_candidate_hit_v2(candidate, workspace_kind, index))
+            .collect();
+        let exact_prefix_hit_count = u32::try_from(hits.len()).map_err(|_| {
+            KnowledgeRetrievalError::InvalidHit(
+                "v2 exact prefix length cannot be represented".into(),
+            )
+        })?;
+        let semantic_hits_truncated = self
+            .recall_semantic_tail(
+                &mut tx,
+                SemanticRecall {
+                    workspace_kind,
+                    requirement_text,
+                    selected_versions,
+                    policy,
+                    validated_policy: &validated_policy,
+                    rerank_revision: &rerank_revision,
+                    rerank_credential_ref: &rerank_credential_ref,
+                    has_eligible_versions: !scope.eligible_versions.is_empty(),
+                },
+                &mut hits,
+            )
+            .await?;
+
+        hydrate_evidence_media_v3(&mut tx, &mut hits).await?;
+        let batch = KnowledgeEvidenceBatchV3 {
+            schema_version: KNOWLEDGE_EVIDENCE_SCHEMA_V3,
+            eligible_versions: scope.eligible_versions.into_values().collect(),
+            hits,
+            exact_prefix_hit_count,
+            exact_versions_truncated,
+            exact_hits_truncated,
+            semantic_hits_truncated,
+        };
+        validate_evidence_batch_v3(workspace_kind, &batch, policy)?;
+        tx.commit().await.map_err(database_unavailable)?;
+        Ok(batch)
+    }
+
+    async fn load_exact_scope(
+        tx: &mut Transaction<'_, Postgres>,
+        scope: ExactScope<'_>,
+    ) -> Result<ExactScopeRows, KnowledgeRetrievalError> {
+        let ExactScope {
+            workspace_kind,
+            selected_versions,
+            requirement_text,
+        } = scope;
         let selected_version_ids = selected_versions.iter().copied().collect::<HashSet<_>>();
         let trusted_types = ["text", "parent_text", "image_ocr"];
         let rows = sqlx::query(
@@ -546,7 +592,7 @@ impl PostgresKnowledgeRetrievalAdapter {
         .bind(workspace_kind)
         .bind(selected_versions)
         .bind(trusted_types)
-        .fetch_all(&mut *tx)
+        .fetch_all(&mut **tx)
         .await
         .map_err(database_unavailable)?;
 
@@ -611,80 +657,10 @@ impl PostgresKnowledgeRetrievalAdapter {
                 "selected versions are not the exact current eligible workspace scope".into(),
             ));
         }
-
-        let selection = select_exact_prefix_v2(candidates, policy)?;
-        let exact_versions_truncated = selection.exact_versions_truncated;
-        let exact_hits_truncated = selection.exact_hits_truncated;
-        let mut hits: Vec<KnowledgeEvidenceHitV3> = selection
-            .hits
-            .into_iter()
-            .enumerate()
-            .map(|(index, candidate)| exact_candidate_hit_v2(candidate, workspace_kind, index))
-            .collect();
-        let exact_prefix_hit_count = u32::try_from(hits.len()).map_err(|_| {
-            KnowledgeRetrievalError::InvalidHit(
-                "v2 exact prefix length cannot be represented".into(),
-            )
-        })?;
-        let mut semantic_hits_truncated = 0u64;
-
-        if !eligible_versions.is_empty()
-            && hits.len() < policy.max_hits as usize
-            && self.semantic_runtime_v2.is_none()
-            && !self.allow_exact_only_v2_contract_tests
-        {
-            return Err(KnowledgeRetrievalError::InvalidRequest(
-                "complete knowledge-evidence-v2 semantic runtime is not configured".into(),
-            ));
-        }
-        if !eligible_versions.is_empty()
-            && hits.len() < policy.max_hits as usize
-            && let Some(runtime) = &self.semantic_runtime_v2
-        {
-            let query_embedding = runtime
-                .embedding
-                .embed(requirement_text, &validated_policy)
-                .await?;
-            semantic_v2::validate_query_embedding(&query_embedding, &validated_policy.policy)?;
-            let candidates = semantic_v2::recall_in_snapshot(
-                &mut tx,
-                workspace_kind,
-                selected_versions,
-                requirement_text,
-                &validated_policy.policy,
-                &query_embedding,
-            )
-            .await?;
-            if !candidates.is_empty() {
-                let reranked = runtime
-                    .rerank
-                    .rerank(
-                        requirement_text,
-                        candidates,
-                        &validated_policy.policy,
-                        &rerank_revision,
-                        &rerank_credential_ref,
-                    )
-                    .await?;
-                semantic_hits_truncated = semantic_hits_truncated.saturating_add(
-                    append_semantic_tail_v2(&mut hits, reranked, workspace_kind, policy),
-                );
-            }
-        }
-
-        hydrate_evidence_media_v3(&mut tx, &mut hits).await?;
-        let batch = KnowledgeEvidenceBatchV3 {
-            schema_version: KNOWLEDGE_EVIDENCE_SCHEMA_V3,
-            eligible_versions: eligible_versions.into_values().collect(),
-            hits,
-            exact_prefix_hit_count,
-            exact_versions_truncated,
-            exact_hits_truncated,
-            semantic_hits_truncated,
-        };
-        validate_evidence_batch_v3(workspace_kind, &batch, policy)?;
-        tx.commit().await.map_err(database_unavailable)?;
-        Ok(batch)
+        Ok(ExactScopeRows {
+            eligible_versions,
+            candidates,
+        })
     }
 
     async fn validate_supported_policy_v2(
@@ -731,6 +707,125 @@ impl PostgresKnowledgeRetrievalAdapter {
             credential_ref: row.get("credential_ref"),
         })
     }
+
+    async fn recall_semantic_tail(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        recall: SemanticRecall<'_>,
+        hits: &mut Vec<KnowledgeEvidenceHitV3>,
+    ) -> Result<u64, KnowledgeRetrievalError> {
+        if !recall.has_eligible_versions || hits.len() >= recall.policy.max_hits as usize {
+            return Ok(0);
+        }
+        let Some(runtime) = &self.semantic_runtime_v2 else {
+            if self.allow_exact_only_v2_contract_tests {
+                return Ok(0);
+            }
+            return Err(KnowledgeRetrievalError::InvalidRequest(
+                "complete knowledge-evidence-v2 semantic runtime is not configured".into(),
+            ));
+        };
+        let query_embedding = runtime
+            .embedding
+            .embed(recall.requirement_text, recall.validated_policy)
+            .await?;
+        semantic_v2::validate_query_embedding(&query_embedding, &recall.validated_policy.policy)?;
+        let candidates = semantic_v2::recall_in_snapshot(
+            tx,
+            recall.workspace_kind,
+            recall.selected_versions,
+            recall.requirement_text,
+            &recall.validated_policy.policy,
+            &query_embedding,
+        )
+        .await?;
+        if candidates.is_empty() {
+            return Ok(0);
+        }
+        let reranked = runtime
+            .rerank
+            .rerank(
+                recall.requirement_text,
+                candidates,
+                &recall.validated_policy.policy,
+                recall.rerank_revision,
+                recall.rerank_credential_ref,
+            )
+            .await?;
+        Ok(append_semantic_tail_v2(
+            hits,
+            reranked,
+            recall.workspace_kind,
+            recall.policy,
+        ))
+    }
+}
+
+fn reject_frozen_policy_embedding(
+    validated: &ValidatedSemanticPolicyV2,
+    frozen: &FrozenRetrievalPolicyIdentityV1,
+) -> Result<(), KnowledgeRetrievalError> {
+    if validated.policy.canonical_bytes().ok().as_deref()
+        != Some(frozen.canonical_policy_utf8.as_bytes())
+        || validated.revision.canonical_bytes().ok().as_deref()
+            != Some(frozen.canonical_embedding_revision_utf8.as_bytes())
+        || validated.credential_ref != frozen.embedding_credential_ref
+    {
+        return Err(KnowledgeRetrievalError::DigestMismatch(
+            "frozen policy/embedding registry bytes or credential sidecar differ".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn reject_frozen_rerank(
+    revision: &RerankRevisionV2,
+    credential_ref: &str,
+    frozen: &FrozenRetrievalPolicyIdentityV1,
+) -> Result<(), KnowledgeRetrievalError> {
+    if revision.canonical_bytes().ok().as_deref()
+        != Some(frozen.canonical_rerank_revision_utf8.as_bytes())
+        || credential_ref != frozen.rerank_credential_ref
+    {
+        return Err(KnowledgeRetrievalError::DigestMismatch(
+            "frozen rerank registry bytes or credential sidecar differ".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn begin_repeatable_read(
+    pool: &PgPool,
+) -> Result<Transaction<'_, Postgres>, KnowledgeRetrievalError> {
+    let mut tx = pool.begin().await.map_err(database_unavailable)?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        .execute(&mut *tx)
+        .await
+        .map_err(database_unavailable)?;
+    Ok(tx)
+}
+
+/// Live rows for the exact prefix. Semantic recall reads this same snapshot later.
+struct ExactScope<'a> {
+    workspace_kind: &'a str,
+    selected_versions: &'a [Uuid],
+    requirement_text: &'a str,
+}
+
+struct ExactScopeRows {
+    eligible_versions: BTreeMap<(Uuid, Uuid), EligibleEvidenceVersionV1>,
+    candidates: Vec<ExactCandidateV2>,
+}
+
+struct SemanticRecall<'a> {
+    workspace_kind: &'a str,
+    requirement_text: &'a str,
+    selected_versions: &'a [Uuid],
+    policy: &'a RetrievalPolicyIdentityV1,
+    validated_policy: &'a ValidatedSemanticPolicyV2,
+    rerank_revision: &'a RerankRevisionV2,
+    rerank_credential_ref: &'a str,
+    has_eligible_versions: bool,
 }
 
 fn ensure_policy_support_and_quotas(
