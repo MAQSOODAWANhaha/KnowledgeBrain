@@ -1175,19 +1175,37 @@ async fn check_product_line_thresholds_pg(
     Ok(())
 }
 
+/// Company scope searches the caller's active library versions.
+/// The response has clauses and no product candidates.
 async fn matching_company_pg(
     pool: &sqlx::PgPool,
     req: &SearchRequest,
     owner_user_id: Uuid,
 ) -> Result<MatchingResponse, SearchError> {
+    let requirements = company_matching_requirements(req)?;
+    let versions = company_library_versions(pool, owner_user_id).await?;
+    let mut clauses = Vec::new();
+    for requirement in &requirements {
+        clauses.push(company_requirement_clause(pool, req, requirement, &versions).await?);
+    }
+    Ok(MatchingResponse {
+        candidates: Vec::new(),
+        clauses,
+        warnings: Vec::new(),
+    })
+}
+
+/// Explicit requirements, or one `q0` requirement from a non-empty query.
+/// The count must be 1–30. Blank requirement text is not rejected here.
+fn company_matching_requirements(req: &SearchRequest) -> Result<Vec<Requirement>, SearchError> {
     let mut requirements = req.requirements.clone();
     if requirements.is_empty()
-        && let Some(q) = &req.query
-        && !q.trim().is_empty()
+        && let Some(query) = &req.query
+        && !query.trim().is_empty()
     {
         requirements.push(Requirement {
             id: "q0".into(),
-            text: q.clone(),
+            text: query.clone(),
             weight: 1.0,
             must: false,
             tag_ids: req.tag_ids.clone(),
@@ -1200,7 +1218,22 @@ async fn matching_company_pg(
             message: "requirements must have 1–30 items".into(),
         });
     }
-    let version_rows = sqlx::query(
+    Ok(requirements)
+}
+
+struct CompanyLibraryVersion {
+    version_id: Uuid,
+    embedding_model_id: String,
+}
+
+/// Active library versions in company workspaces owned by this user.
+/// `product_id` is read so a malformed row still fails before search.
+async fn company_library_versions(
+    pool: &sqlx::PgPool,
+    owner_user_id: Uuid,
+) -> Result<Vec<CompanyLibraryVersion>, SearchError> {
+    use sqlx::Row;
+    let rows = sqlx::query(
         "SELECT p.id AS product_id, pv.id AS version_id,
                 COALESCE(pv.embedding_model_id, '') AS emb
          FROM knowledge_products p
@@ -1213,66 +1246,73 @@ async fn matching_company_pg(
     .bind(owner_user_id)
     .fetch_all(pool)
     .await
-    .map_err(|e| SearchError {
+    .map_err(|error| SearchError {
         code: "INTERNAL",
-        message: e.to_string(),
+        message: error.to_string(),
     })?;
     let mut versions = Vec::new();
-    for r in version_rows {
-        use sqlx::Row;
-        versions.push((
-            r.get::<Uuid, _>("product_id"),
-            r.get::<Uuid, _>("version_id"),
-            r.get::<String, _>("emb"),
-        ));
-    }
-    let mut clauses = Vec::new();
-    for r in &requirements {
-        let mut all = Vec::new();
-        for (pid, vid, emb) in &versions {
-            let _ = pid;
-            let mut hits = pg_version_hits(pool, *vid, emb, &r.text, req, &r.tag_ids).await?;
-            hits.retain(|h| h.chunk_type != "wiki_page" && h.match_type != "graph");
-            all.append(&mut hits);
-        }
-        all.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        let best = all.first().cloned();
-        let hit = best.as_ref().is_some_and(|h| h.score > 0.0);
-        let alts = all
-            .iter()
-            .skip(1)
-            .map(|h| ClauseAlt {
-                document_id: h.document_id,
-                file_name: h.document_title.clone(),
-                score: h.score,
-            })
-            .collect();
-        clauses.push(ClauseHit {
-            id: r.id.clone(),
-            outcome: if hit { "hit".into() } else { "miss".into() },
-            document_id: best.as_ref().and_then(|h| hit.then_some(h.document_id)),
-            version_id: best.as_ref().and_then(|h| hit.then_some(h.version_id)),
-            file_name: best
-                .as_ref()
-                .and_then(|h| hit.then(|| h.document_title.clone())),
-            score: best.as_ref().and_then(|h| hit.then_some(h.score)),
-            product_id: best.as_ref().and_then(|h| hit.then_some(h.product_id)),
-            hits: if hit {
-                best.clone().into_iter().collect()
-            } else {
-                Vec::new()
-            },
-            alts,
+    for row in rows {
+        let _: Uuid = row.get("product_id");
+        versions.push(CompanyLibraryVersion {
+            version_id: row.get("version_id"),
+            embedding_model_id: row.get("emb"),
         });
     }
-    Ok(MatchingResponse {
-        candidates: Vec::new(),
-        clauses,
-        warnings: Vec::new(),
+    Ok(versions)
+}
+
+/// Best non-wiki, non-graph hit across the company libraries.
+/// A non-positive score is a miss. Every later hit stays in `alts`.
+async fn company_requirement_clause(
+    pool: &sqlx::PgPool,
+    req: &SearchRequest,
+    requirement: &Requirement,
+    versions: &[CompanyLibraryVersion],
+) -> Result<ClauseHit, SearchError> {
+    let mut hits = Vec::new();
+    for version in versions {
+        let mut version_hits = pg_version_hits(
+            pool,
+            version.version_id,
+            &version.embedding_model_id,
+            &requirement.text,
+            req,
+            &requirement.tag_ids,
+        )
+        .await?;
+        version_hits.retain(|hit| hit.chunk_type != "wiki_page" && hit.match_type != "graph");
+        hits.append(&mut version_hits);
+    }
+    hits.sort_by(|left, right| {
+        right
+            .score
+            .partial_cmp(&left.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let matched = hits.first().cloned().filter(|hit| hit.score > 0.0);
+    let alts = hits
+        .iter()
+        .skip(1)
+        .map(|hit| ClauseAlt {
+            document_id: hit.document_id,
+            file_name: hit.document_title.clone(),
+            score: hit.score,
+        })
+        .collect();
+    Ok(ClauseHit {
+        id: requirement.id.clone(),
+        outcome: if matched.is_some() {
+            "hit".into()
+        } else {
+            "miss".into()
+        },
+        document_id: matched.as_ref().map(|hit| hit.document_id),
+        version_id: matched.as_ref().map(|hit| hit.version_id),
+        file_name: matched.as_ref().map(|hit| hit.document_title.clone()),
+        score: matched.as_ref().map(|hit| hit.score),
+        product_id: matched.as_ref().map(|hit| hit.product_id),
+        hits: matched.into_iter().collect(),
+        alts,
     })
 }
 
