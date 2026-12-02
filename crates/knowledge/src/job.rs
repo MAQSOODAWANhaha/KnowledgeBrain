@@ -131,48 +131,10 @@ pub struct WikiJob {
 
 impl WikiJob {
     pub async fn from_pool(pool: &PgPool, version_id: Uuid) -> Result<Self, sqlx::Error> {
-        let mut versions = HashMap::new();
-        if let Some(version) = crate::load_version(pool, version_id).await? {
-            versions.insert(version_id, version);
-        }
-        let documents_list =
-            crate::list_documents_in_version(pool, version_id, None, None, None).await?;
-        let mut documents = HashMap::new();
-        let mut chunks = HashMap::new();
-        for document in documents_list {
-            for chunk in crate::load_document_chunks(pool, document.id).await? {
-                chunks.insert(chunk.id, chunk);
-            }
-            documents.insert(document.id, document);
-        }
-        let mut wiki = HashMap::new();
-        for page in crate::list_wiki_pages(pool, version_id).await? {
-            wiki.insert((page.product_version_id, page.slug.clone()), page);
-        }
-        let folder_rows = sqlx::query(
-            "SELECT id, product_version_id, parent_folder_id AS parent_id, name, path, depth, sort_order
-             FROM knowledge_wiki_folders
-             WHERE product_version_id = $1 AND deleted_at IS NULL",
-        )
-        .bind(version_id)
-        .fetch_all(pool)
-        .await?;
-        let mut wiki_folders = HashMap::new();
-        for row in folder_rows {
-            let id: Uuid = row.try_get("id")?;
-            wiki_folders.insert(
-                id,
-                crate::WikiFolder {
-                    id,
-                    product_version_id: row.try_get("product_version_id")?,
-                    parent_id: row.try_get("parent_id")?,
-                    name: row.try_get("name")?,
-                    path: row.try_get("path")?,
-                    depth: row.try_get("depth")?,
-                    sort_order: row.try_get("sort_order").unwrap_or(0),
-                },
-            );
-        }
+        let versions = present_version(pool, version_id).await?;
+        let (documents, chunks) = version_documents_and_chunks(pool, version_id).await?;
+        let wiki = wiki_pages_by_slug(crate::list_wiki_pages(pool, version_id).await?);
+        let wiki_folders = wiki_folders_for_version(pool, version_id).await?;
         Ok(Self {
             version_id,
             versions,
@@ -225,4 +187,75 @@ impl WikiJob {
         });
         id
     }
+}
+
+/// A missing version row stays empty. Wiki ingest inserts a placeholder later.
+async fn present_version(
+    pool: &PgPool,
+    version_id: Uuid,
+) -> Result<HashMap<Uuid, ProductVersion>, sqlx::Error> {
+    let mut versions = HashMap::new();
+    if let Some(version) = crate::load_version(pool, version_id).await? {
+        versions.insert(version_id, version);
+    }
+    Ok(versions)
+}
+
+/// Documents in list order, with each document's chunks loaded before the next.
+async fn version_documents_and_chunks(
+    pool: &PgPool,
+    version_id: Uuid,
+) -> Result<(HashMap<Uuid, Document>, HashMap<Uuid, Chunk>), sqlx::Error> {
+    let documents_list =
+        crate::list_documents_in_version(pool, version_id, None, None, None).await?;
+    let mut documents = HashMap::new();
+    let mut chunks = HashMap::new();
+    for document in documents_list {
+        for chunk in crate::load_document_chunks(pool, document.id).await? {
+            chunks.insert(chunk.id, chunk);
+        }
+        documents.insert(document.id, document);
+    }
+    Ok((documents, chunks))
+}
+
+fn wiki_pages_by_slug(pages: Vec<WikiPage>) -> HashMap<(Uuid, String), WikiPage> {
+    pages
+        .into_iter()
+        .map(|page| ((page.product_version_id, page.slug.clone()), page))
+        .collect()
+}
+
+async fn wiki_folders_for_version(
+    pool: &PgPool,
+    version_id: Uuid,
+) -> Result<HashMap<Uuid, WikiFolder>, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT id, product_version_id, parent_folder_id AS parent_id, name, path, depth, sort_order
+         FROM knowledge_wiki_folders
+         WHERE product_version_id = $1 AND deleted_at IS NULL",
+    )
+    .bind(version_id)
+    .fetch_all(pool)
+    .await?;
+    let mut folders = HashMap::new();
+    for row in rows {
+        let folder = wiki_folder_from_row(&row)?;
+        folders.insert(folder.id, folder);
+    }
+    Ok(folders)
+}
+
+/// `sort_order` that cannot be decoded stays 0, the column default.
+fn wiki_folder_from_row(row: &sqlx::postgres::PgRow) -> Result<WikiFolder, sqlx::Error> {
+    let id: Uuid = row.try_get("id")?;
+    Ok(WikiFolder {
+        id,
+        product_version_id: row.try_get("product_version_id")?,
+        parent_id: row.try_get("parent_id")?,
+        name: row.try_get("name")?,
+        path: row.try_get("path")?,
+        depth: row.try_get("depth")?,
+        sort_order: row.try_get("sort_order").unwrap_or(0),
+    })
 }
