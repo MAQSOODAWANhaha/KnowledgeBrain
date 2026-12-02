@@ -1090,13 +1090,7 @@ pub fn validate_evidence_hit_batch(
     hits: &[KnowledgeEvidenceHitV1],
     policy: &RetrievalPolicyIdentityV1,
 ) -> Result<(), KnowledgeRetrievalError> {
-    if !matches!(expected_workspace_kind, "product_line" | "company")
-        || policy.contract_version.is_empty()
-        || policy.max_hits == 0
-        || policy.max_chunk_bytes == 0
-        || policy.max_total_bytes == 0
-        || hits.len() > policy.max_hits as usize
-    {
+    if evidence_batch_quota_invalid(expected_workspace_kind, hits.len(), policy) {
         return Err(KnowledgeRetrievalError::InvalidHit(
             "invalid expected scope or returned-hit quota".into(),
         ));
@@ -1105,34 +1099,16 @@ pub fn validate_evidence_hit_batch(
     let mut total_bytes = 0u64;
     let mut identities = HashSet::new();
     for (index, hit) in hits.iter().enumerate() {
-        let chunk = hit.chunk_utf8.as_bytes();
-        let start = usize::try_from(hit.quote_start_offset).map_err(|_| {
-            KnowledgeRetrievalError::InvalidHit("quote start offset overflow".into())
-        })?;
-        let end = usize::try_from(hit.quote_end_offset)
-            .map_err(|_| KnowledgeRetrievalError::InvalidHit("quote end offset overflow".into()))?;
+        let (start, end) = evidence_quote_byte_range(hit)?;
         total_bytes = total_bytes
-            .checked_add(chunk.len() as u64)
+            .checked_add(hit.chunk_utf8.len() as u64)
             .ok_or_else(|| KnowledgeRetrievalError::InvalidHit("hit byte quota overflow".into()))?;
-
-        if hit.schema_version != KNOWLEDGE_EVIDENCE_SCHEMA_V1
-            || hit.workspace_kind != expected_workspace_kind
-            || hit.document_id.is_nil()
-            || hit.source_chunk_id.is_nil()
-            || hit.product_id.is_nil()
-            || hit.product_version_id.is_nil()
-            || hit.frozen_document_display_name.is_empty()
-            || hit.retrieval_contract_version != policy.contract_version
-            || hit.offset_unit != UTF8_BYTE_OFFSET_UNIT
-            || hit.chunk_byte_length != chunk.len() as u64
-            || hit.chunk_byte_length > u64::from(policy.max_chunk_bytes)
-            || hit.chunk_sha256 != hex::encode(Sha256::digest(chunk))
-            || start >= end
-            || end > chunk.len()
-            || !hit.chunk_utf8.is_char_boundary(start)
-            || !hit.chunk_utf8.is_char_boundary(end)
-            || hit.retrieval_rank != index as u32 + 1
-            || !is_decimal_literal(&hit.retrieval_raw_score)
+        // Later checks run only after earlier ones pass, so a duplicate identity
+        // is recorded only for an otherwise valid hit.
+        if evidence_hit_scope_invalid(hit, expected_workspace_kind, policy)
+            || evidence_hit_bytes_invalid(hit, policy)
+            || evidence_hit_quote_invalid(hit, start, end)
+            || evidence_hit_rank_invalid(hit, index)
             || !identities.insert((
                 hit.document_id,
                 hit.source_chunk_id,
@@ -1151,6 +1127,66 @@ pub fn validate_evidence_hit_batch(
         ));
     }
     Ok(())
+}
+
+fn evidence_batch_quota_invalid(
+    expected_workspace_kind: &str,
+    hit_count: usize,
+    policy: &RetrievalPolicyIdentityV1,
+) -> bool {
+    !matches!(expected_workspace_kind, "product_line" | "company")
+        || policy.contract_version.is_empty()
+        || policy.max_hits == 0
+        || policy.max_chunk_bytes == 0
+        || policy.max_total_bytes == 0
+        || hit_count > policy.max_hits as usize
+}
+
+fn evidence_hit_scope_invalid(
+    hit: &KnowledgeEvidenceHitV1,
+    expected_workspace_kind: &str,
+    policy: &RetrievalPolicyIdentityV1,
+) -> bool {
+    hit.schema_version != KNOWLEDGE_EVIDENCE_SCHEMA_V1
+        || hit.workspace_kind != expected_workspace_kind
+        || hit.document_id.is_nil()
+        || hit.source_chunk_id.is_nil()
+        || hit.product_id.is_nil()
+        || hit.product_version_id.is_nil()
+        || hit.frozen_document_display_name.is_empty()
+        || hit.retrieval_contract_version != policy.contract_version
+}
+
+fn evidence_hit_bytes_invalid(
+    hit: &KnowledgeEvidenceHitV1,
+    policy: &RetrievalPolicyIdentityV1,
+) -> bool {
+    let chunk = hit.chunk_utf8.as_bytes();
+    hit.offset_unit != UTF8_BYTE_OFFSET_UNIT
+        || hit.chunk_byte_length != chunk.len() as u64
+        || hit.chunk_byte_length > u64::from(policy.max_chunk_bytes)
+        || hit.chunk_sha256 != hex::encode(Sha256::digest(chunk))
+}
+
+fn evidence_quote_byte_range(
+    hit: &KnowledgeEvidenceHitV1,
+) -> Result<(usize, usize), KnowledgeRetrievalError> {
+    let start = usize::try_from(hit.quote_start_offset)
+        .map_err(|_| KnowledgeRetrievalError::InvalidHit("quote start offset overflow".into()))?;
+    let end = usize::try_from(hit.quote_end_offset)
+        .map_err(|_| KnowledgeRetrievalError::InvalidHit("quote end offset overflow".into()))?;
+    Ok((start, end))
+}
+
+fn evidence_hit_quote_invalid(hit: &KnowledgeEvidenceHitV1, start: usize, end: usize) -> bool {
+    start >= end
+        || end > hit.chunk_utf8.len()
+        || !hit.chunk_utf8.is_char_boundary(start)
+        || !hit.chunk_utf8.is_char_boundary(end)
+}
+
+fn evidence_hit_rank_invalid(hit: &KnowledgeEvidenceHitV1, index: usize) -> bool {
+    hit.retrieval_rank != index as u32 + 1 || !is_decimal_literal(&hit.retrieval_raw_score)
 }
 
 /// Product/version pairs a hit may cite. A nil id, the wrong workspace kind,
