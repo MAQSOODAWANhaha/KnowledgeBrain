@@ -33,31 +33,79 @@ pub async fn run_clone(
     // No target document or enqueue obligation is visible until its source
     // metadata, object ownership and complete index are initialized.
     let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+    let started = begin_clone(&mut tx, source_version_id, target_version_id, schema_ready).await?;
+    let sources = lock_clone_source_documents(&mut tx, source_version_id).await?;
+    let staged = stage_clone_operations(
+        &mut tx,
+        CloneStage {
+            sources: &sources,
+            diffs,
+            target_version_id,
+            keep_copy: started.keep_copy,
+        },
+    )
+    .await?;
+    let mut follow = staged.follow;
+    follow.extend(
+        enqueue_cloned_wiki(
+            &mut tx,
+            source_version_id,
+            target_version_id,
+            &staged.kept_document_ids,
+        )
+        .await?,
+    );
+    activate_cloned_version(&mut tx, target_version_id, started.product_id, make_current).await?;
+    tx.commit().await.map_err(|e| e.to_string())?;
+    Ok(follow)
+}
+
+/// Target version marked `cloning`, plus whether published indexes may be copied.
+struct StartedClone {
+    product_id: Uuid,
+    keep_copy: bool,
+}
+
+async fn begin_clone(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    source_version_id: Uuid,
+    target_version_id: Uuid,
+    schema_ready: bool,
+) -> Result<StartedClone, String> {
     let product_id: Uuid = sqlx::query_scalar(
         "UPDATE knowledge_product_versions SET status = 'cloning', updated_at = now()
          WHERE id = $1 RETURNING product_id",
     )
     .bind(target_version_id)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut **tx)
     .await
     .map_err(|e| e.to_string())?;
     let src_emb: Option<String> = sqlx::query_scalar(
         "SELECT embedding_model_id FROM knowledge_product_versions WHERE id = $1",
     )
     .bind(source_version_id)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut **tx)
     .await
     .map_err(|e| e.to_string())?;
     let dst_emb: Option<String> = sqlx::query_scalar(
         "SELECT embedding_model_id FROM knowledge_product_versions WHERE id = $1",
     )
     .bind(target_version_id)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut **tx)
     .await
     .map_err(|e| e.to_string())?;
-    let keep_copy = src_emb.unwrap_or_default() == dst_emb.unwrap_or_default() && schema_ready;
+    Ok(StartedClone {
+        product_id,
+        keep_copy: src_emb.unwrap_or_default() == dst_emb.unwrap_or_default() && schema_ready,
+    })
+}
 
-    let src_docs = sqlx::query(
+/// Share-locks live source documents. Cancelled and deleting rows are omitted.
+async fn lock_clone_source_documents(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    source_version_id: Uuid,
+) -> Result<Vec<sqlx::postgres::PgRow>, String> {
+    sqlx::query(
         "SELECT id, title, file_name, byte_length AS file_size, content_sha256 AS file_hash, object_ref,
                 COALESCE(document_kind, 'file') AS doc_type, source_passages,
                 COALESCE(description, '') AS description,
@@ -70,23 +118,42 @@ pub async fn run_clone(
          ORDER BY id FOR SHARE",
     )
     .bind(source_version_id)
-    .fetch_all(&mut *tx)
+    .fetch_all(&mut **tx)
     .await
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| e.to_string())
+}
 
-    let ops: Vec<CloneDiff> = if diffs.is_empty() {
-        src_docs
+/// Diffs applied to the locked source rows. An empty list keeps every source.
+struct CloneStage<'a> {
+    sources: &'a [sqlx::postgres::PgRow],
+    diffs: &'a [CloneDiff],
+    target_version_id: Uuid,
+    keep_copy: bool,
+}
+
+struct StagedCloneBatch {
+    follow: Vec<FollowUp>,
+    kept_document_ids: Vec<Uuid>,
+}
+
+async fn stage_clone_operations(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    stage: CloneStage<'_>,
+) -> Result<StagedCloneBatch, String> {
+    let ops: Vec<CloneDiff> = if stage.diffs.is_empty() {
+        stage
+            .sources
             .iter()
-            .map(|r| CloneDiff {
+            .map(|row| CloneDiff {
                 op: "keep".into(),
-                source_document_id: r.try_get("id").ok(),
+                source_document_id: row.try_get("id").ok(),
             })
             .collect()
     } else {
-        diffs.to_vec()
+        stage.diffs.to_vec()
     };
     let mut follow = Vec::new();
-    let mut kept_docs = Vec::new();
+    let mut kept_document_ids = Vec::new();
     for diff in ops {
         if !matches!(diff.op.as_str(), "add" | "replace" | "keep") {
             continue;
@@ -94,78 +161,101 @@ pub async fn run_clone(
         let Some(source_document_id) = diff.source_document_id else {
             continue;
         };
-        let Some(source) = src_docs
+        let Some(source) = stage
+            .sources
             .iter()
             .find(|row| row.get::<Uuid, _>("id") == source_document_id)
         else {
             continue;
         };
         let staged = stage_cloned_document(
-            &mut tx,
+            tx,
             ClonedDocument {
                 source,
                 source_document_id,
                 op: &diff.op,
-                target_version_id,
-                keep_copy,
+                target_version_id: stage.target_version_id,
+                keep_copy: stage.keep_copy,
             },
         )
         .await?;
         if let Some(document_id) = staged.kept_document_id {
-            kept_docs.push(document_id);
+            kept_document_ids.push(document_id);
         }
         follow.push(staged.follow_up);
     }
+    Ok(StagedCloneBatch {
+        follow,
+        kept_document_ids,
+    })
+}
 
-    // Wiki is source-set-derived data: never copy its storage-host chunks.
-    // Rebuild it against the new target documents, with durable delivery in
-    // this same initialization transaction.
-    if !kept_docs.is_empty() {
-        let source_had_wiki: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM knowledge_wiki_pages WHERE product_version_id = $1)",
+/// Wiki is source-set-derived data: never copy its storage-host chunks.
+/// Rebuild it against the new target documents, with durable delivery in
+/// this same initialization transaction.
+async fn enqueue_cloned_wiki(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    source_version_id: Uuid,
+    target_version_id: Uuid,
+    kept_document_ids: &[Uuid],
+) -> Result<Vec<FollowUp>, String> {
+    if kept_document_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let source_had_wiki: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM knowledge_wiki_pages WHERE product_version_id = $1)",
+    )
+    .bind(source_version_id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    if !source_had_wiki {
+        return Ok(Vec::new());
+    }
+    let mut follow = Vec::new();
+    for &document_id in kept_document_ids {
+        crate::workflow::put_tx(
+            tx,
+            document_id,
+            target_version_id,
+            1,
+            &crate::workflow::Work::Wiki,
         )
-        .bind(source_version_id)
-        .fetch_one(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
-        if source_had_wiki {
-            for document_id in kept_docs {
-                crate::workflow::put_tx(
-                    &mut tx,
-                    document_id,
-                    target_version_id,
-                    1,
-                    &crate::workflow::Work::Wiki,
-                )
-                .await
-                .map_err(|e| e.to_string())?;
-                follow.push(FollowUp {
-                    task_type: platform::TYPE_WIKI_INGEST,
-                    queue: platform::QUEUE_WIKI,
-                    document_id,
-                    product_version_id: target_version_id,
-                    clone_keep: false,
-                });
-            }
-        }
+        follow.push(FollowUp {
+            task_type: platform::TYPE_WIKI_INGEST,
+            queue: platform::QUEUE_WIKI,
+            document_id,
+            product_version_id: target_version_id,
+            clone_keep: false,
+        });
     }
+    Ok(follow)
+}
+
+async fn activate_cloned_version(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    target_version_id: Uuid,
+    product_id: Uuid,
+    make_current: bool,
+) -> Result<(), String> {
     sqlx::query(
         "UPDATE knowledge_product_versions SET status = 'active', updated_at = now() WHERE id = $1",
     )
     .bind(target_version_id)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await
     .map_err(|e| e.to_string())?;
     if make_current {
         sqlx::query("UPDATE knowledge_products SET current_version_id = $1 WHERE id = $2")
             .bind(target_version_id)
             .bind(product_id)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await
             .map_err(|e| e.to_string())?;
     }
-    tx.commit().await.map_err(|e| e.to_string())?;
-    Ok(follow)
+    Ok(())
 }
 
 struct ClonedDocument<'a> {
