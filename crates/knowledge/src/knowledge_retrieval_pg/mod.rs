@@ -722,143 +722,160 @@ impl PostgresKnowledgeRetrievalAdapter {
                 "frozen knowledge-evidence-v2 policy is unavailable or revoked".into(),
             ));
         };
-        let canonical_policy_payload = row.get::<Vec<u8>, _>("canonical_policy_payload");
-        let embedding_revision_sha256 = row.get::<String, _>("embedding_revision_sha256");
-        let contract_version = row.get::<String, _>("contract_version");
-        let max_hits = row.get::<i64, _>("max_hits");
-        let max_chunk_bytes = row.get::<i64, _>("max_chunk_bytes");
-        let max_total_bytes = row.get::<i64, _>("max_total_bytes");
-        let support_state = row
-            .try_get::<crate::SupportState, _>("support_state")
-            .map_err(database_unavailable)?;
-        if support_state != crate::SupportState::Supported
-            || row
-                .try_get::<crate::SupportState, _>("embedding_support_state")
-                .map_err(database_unavailable)?
-                != crate::SupportState::Supported
-            || row
-                .try_get::<crate::SupportState, _>("rerank_support_state")
-                .map_err(database_unavailable)?
-                != crate::SupportState::Supported
-        {
-            return Err(KnowledgeRetrievalError::PolicyRevoked(
-                "frozen knowledge-evidence-v2 policy or model revision is revoked".into(),
-            ));
-        }
-        if contract_version != policy.contract_version
-            || max_hits != i64::from(policy.max_hits)
-            || max_chunk_bytes != i64::from(policy.max_chunk_bytes)
-            || u64::try_from(max_total_bytes).ok() != Some(policy.max_total_bytes)
-        {
-            return Err(KnowledgeRetrievalError::DigestMismatch(
-                "frozen knowledge-evidence-v2 policy sidecars differ".into(),
-            ));
-        }
-
-        let canonical_revision_payload = row.get::<Vec<u8>, _>("canonical_revision_payload");
-        let registered_revision_sha256 = row.get::<String, _>("registered_revision_sha256");
-        let revision = serde_json::from_slice::<EmbeddingRevisionV2>(&canonical_revision_payload)
-            .map_err(|error| {
-            KnowledgeRetrievalError::DigestMismatch(format!(
-                "invalid frozen embedding revision artifact: {error}"
-            ))
-        })?;
-        revision.validate().map_err(|error| {
-            KnowledgeRetrievalError::DigestMismatch(format!(
-                "invalid frozen embedding revision artifact: {error}"
-            ))
-        })?;
-        let canonical_revision_bytes = revision.canonical_bytes().map_err(|error| {
-            KnowledgeRetrievalError::DigestMismatch(format!(
-                "invalid frozen embedding revision artifact: {error}"
-            ))
-        })?;
-        let revision_digest = revision.sha256().map_err(|error| {
-            KnowledgeRetrievalError::DigestMismatch(format!(
-                "invalid frozen embedding revision identity: {error}"
-            ))
-        })?;
-        if canonical_revision_bytes != canonical_revision_payload
-            || revision_digest != registered_revision_sha256
-            || revision_digest != embedding_revision_sha256
-            || i16::try_from(revision.schema_version).ok()
-                != Some(row.get::<i16, _>("schema_version"))
-            || revision.provider_protocol_version
-                != row.get::<String, _>("provider_protocol_version")
-            || revision.provider_model_identifier
-                != row.get::<String, _>("provider_model_identifier")
-            || revision.provider_model_revision_sha256
-                != row.get::<String, _>("provider_model_revision_sha256")
-            || revision.endpoint_config_sha256 != row.get::<String, _>("endpoint_config_sha256")
-            || revision.endpoint_identity != row.get::<String, _>("endpoint_identity")
-            || i32::try_from(revision.dimension).ok() != Some(row.get::<i32, _>("dimension"))
-            || revision.request_config_sha256 != row.get::<String, _>("request_config_sha256")
-            || revision.output_normalization_version
-                != row.get::<String, _>("output_normalization_version")
-        {
-            return Err(KnowledgeRetrievalError::DigestMismatch(
-                "frozen embedding revision bytes or sidecars differ".into(),
-            ));
-        }
-
-        let artifact = serde_json::from_slice::<RetrievalPolicyV2>(&canonical_policy_payload)
-            .map_err(|error| {
-                KnowledgeRetrievalError::DigestMismatch(format!(
-                    "invalid frozen retrieval policy artifact: {error}"
-                ))
-            })?;
-        artifact.validate().map_err(|error| {
-            KnowledgeRetrievalError::DigestMismatch(format!(
-                "invalid frozen retrieval policy artifact: {error}"
-            ))
-        })?;
-        let canonical_bytes = artifact.canonical_bytes().map_err(|error| {
-            KnowledgeRetrievalError::DigestMismatch(format!(
-                "invalid frozen retrieval policy artifact: {error}"
-            ))
-        })?;
-        let rerank_revision_sha256 = row.get::<String, _>("rerank_revision_sha256");
-        let rerank_payload = row.get::<Vec<u8>, _>("rerank_payload");
-        let rerank_revision =
-            serde_json::from_slice::<RerankRevisionV2>(&rerank_payload).map_err(|error| {
-                KnowledgeRetrievalError::DigestMismatch(format!(
-                    "invalid frozen rerank revision artifact: {error}"
-                ))
-            })?;
-        rerank_revision.validate().map_err(|error| {
-            KnowledgeRetrievalError::DigestMismatch(format!(
-                "invalid frozen rerank revision artifact: {error}"
-            ))
-        })?;
-        if canonical_bytes != canonical_policy_payload
-            || embedding_revision_sha256 != artifact.embedding.model_revision_sha256
-            || rerank_revision_sha256 != artifact.rerank.revision_sha256
-            || rerank_revision.sha256().ok().as_deref() != Some(rerank_revision_sha256.as_str())
-            || rerank_revision.canonical_bytes().ok().as_deref() != Some(rerank_payload.as_slice())
-            || rerank_revision.provider_model_revision_sha256
-                != artifact.rerank.model_revision_sha256
-            || rerank_revision.config_revision_sha256 != artifact.rerank.config_revision_sha256
-        {
-            return Err(KnowledgeRetrievalError::DigestMismatch(
-                "frozen policy/rerank bytes or sidecars differ".into(),
-            ));
-        }
-        let artifact_identity = artifact.request_identity().map_err(|error| {
-            KnowledgeRetrievalError::DigestMismatch(format!(
-                "invalid frozen policy identity: {error}"
-            ))
-        })?;
-        if artifact_identity != *policy {
-            return Err(KnowledgeRetrievalError::DigestMismatch(
-                "frozen policy identity differs from registry artifact".into(),
-            ));
-        }
+        ensure_policy_support_and_quotas(&row, policy)?;
+        let revision = embedding_revision_matching_row(&row)?;
+        let artifact = policy_and_rerank_matching_row(&row, policy)?;
         Ok(ValidatedSemanticPolicyV2 {
             policy: artifact,
             revision,
             credential_ref: row.get("credential_ref"),
         })
     }
+}
+
+fn ensure_policy_support_and_quotas(
+    row: &sqlx::postgres::PgRow,
+    policy: &RetrievalPolicyIdentityV1,
+) -> Result<(), KnowledgeRetrievalError> {
+    let contract_version = row.get::<String, _>("contract_version");
+    let max_hits = row.get::<i64, _>("max_hits");
+    let max_chunk_bytes = row.get::<i64, _>("max_chunk_bytes");
+    let max_total_bytes = row.get::<i64, _>("max_total_bytes");
+    let support_state = row
+        .try_get::<crate::SupportState, _>("support_state")
+        .map_err(database_unavailable)?;
+    if support_state != crate::SupportState::Supported
+        || row
+            .try_get::<crate::SupportState, _>("embedding_support_state")
+            .map_err(database_unavailable)?
+            != crate::SupportState::Supported
+        || row
+            .try_get::<crate::SupportState, _>("rerank_support_state")
+            .map_err(database_unavailable)?
+            != crate::SupportState::Supported
+    {
+        return Err(KnowledgeRetrievalError::PolicyRevoked(
+            "frozen knowledge-evidence-v2 policy or model revision is revoked".into(),
+        ));
+    }
+    if contract_version != policy.contract_version
+        || max_hits != i64::from(policy.max_hits)
+        || max_chunk_bytes != i64::from(policy.max_chunk_bytes)
+        || u64::try_from(max_total_bytes).ok() != Some(policy.max_total_bytes)
+    {
+        return Err(KnowledgeRetrievalError::DigestMismatch(
+            "frozen knowledge-evidence-v2 policy sidecars differ".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn embedding_revision_matching_row(
+    row: &sqlx::postgres::PgRow,
+) -> Result<EmbeddingRevisionV2, KnowledgeRetrievalError> {
+    let embedding_revision_sha256 = row.get::<String, _>("embedding_revision_sha256");
+    let canonical_revision_payload = row.get::<Vec<u8>, _>("canonical_revision_payload");
+    let registered_revision_sha256 = row.get::<String, _>("registered_revision_sha256");
+    let revision = serde_json::from_slice::<EmbeddingRevisionV2>(&canonical_revision_payload)
+        .map_err(|error| {
+            KnowledgeRetrievalError::DigestMismatch(format!(
+                "invalid frozen embedding revision artifact: {error}"
+            ))
+        })?;
+    revision.validate().map_err(|error| {
+        KnowledgeRetrievalError::DigestMismatch(format!(
+            "invalid frozen embedding revision artifact: {error}"
+        ))
+    })?;
+    let canonical_revision_bytes = revision.canonical_bytes().map_err(|error| {
+        KnowledgeRetrievalError::DigestMismatch(format!(
+            "invalid frozen embedding revision artifact: {error}"
+        ))
+    })?;
+    let revision_digest = revision.sha256().map_err(|error| {
+        KnowledgeRetrievalError::DigestMismatch(format!(
+            "invalid frozen embedding revision identity: {error}"
+        ))
+    })?;
+    if canonical_revision_bytes != canonical_revision_payload
+        || revision_digest != registered_revision_sha256
+        || revision_digest != embedding_revision_sha256
+        || i16::try_from(revision.schema_version).ok() != Some(row.get::<i16, _>("schema_version"))
+        || revision.provider_protocol_version != row.get::<String, _>("provider_protocol_version")
+        || revision.provider_model_identifier != row.get::<String, _>("provider_model_identifier")
+        || revision.provider_model_revision_sha256
+            != row.get::<String, _>("provider_model_revision_sha256")
+        || revision.endpoint_config_sha256 != row.get::<String, _>("endpoint_config_sha256")
+        || revision.endpoint_identity != row.get::<String, _>("endpoint_identity")
+        || i32::try_from(revision.dimension).ok() != Some(row.get::<i32, _>("dimension"))
+        || revision.request_config_sha256 != row.get::<String, _>("request_config_sha256")
+        || revision.output_normalization_version
+            != row.get::<String, _>("output_normalization_version")
+    {
+        return Err(KnowledgeRetrievalError::DigestMismatch(
+            "frozen embedding revision bytes or sidecars differ".into(),
+        ));
+    }
+    Ok(revision)
+}
+
+fn policy_and_rerank_matching_row(
+    row: &sqlx::postgres::PgRow,
+    policy: &RetrievalPolicyIdentityV1,
+) -> Result<RetrievalPolicyV2, KnowledgeRetrievalError> {
+    let canonical_policy_payload = row.get::<Vec<u8>, _>("canonical_policy_payload");
+    let embedding_revision_sha256 = row.get::<String, _>("embedding_revision_sha256");
+    let artifact = serde_json::from_slice::<RetrievalPolicyV2>(&canonical_policy_payload).map_err(
+        |error| {
+            KnowledgeRetrievalError::DigestMismatch(format!(
+                "invalid frozen retrieval policy artifact: {error}"
+            ))
+        },
+    )?;
+    artifact.validate().map_err(|error| {
+        KnowledgeRetrievalError::DigestMismatch(format!(
+            "invalid frozen retrieval policy artifact: {error}"
+        ))
+    })?;
+    let canonical_bytes = artifact.canonical_bytes().map_err(|error| {
+        KnowledgeRetrievalError::DigestMismatch(format!(
+            "invalid frozen retrieval policy artifact: {error}"
+        ))
+    })?;
+    let rerank_revision_sha256 = row.get::<String, _>("rerank_revision_sha256");
+    let rerank_payload = row.get::<Vec<u8>, _>("rerank_payload");
+    let rerank_revision =
+        serde_json::from_slice::<RerankRevisionV2>(&rerank_payload).map_err(|error| {
+            KnowledgeRetrievalError::DigestMismatch(format!(
+                "invalid frozen rerank revision artifact: {error}"
+            ))
+        })?;
+    rerank_revision.validate().map_err(|error| {
+        KnowledgeRetrievalError::DigestMismatch(format!(
+            "invalid frozen rerank revision artifact: {error}"
+        ))
+    })?;
+    if canonical_bytes != canonical_policy_payload
+        || embedding_revision_sha256 != artifact.embedding.model_revision_sha256
+        || rerank_revision_sha256 != artifact.rerank.revision_sha256
+        || rerank_revision.sha256().ok().as_deref() != Some(rerank_revision_sha256.as_str())
+        || rerank_revision.canonical_bytes().ok().as_deref() != Some(rerank_payload.as_slice())
+        || rerank_revision.provider_model_revision_sha256 != artifact.rerank.model_revision_sha256
+        || rerank_revision.config_revision_sha256 != artifact.rerank.config_revision_sha256
+    {
+        return Err(KnowledgeRetrievalError::DigestMismatch(
+            "frozen policy/rerank bytes or sidecars differ".into(),
+        ));
+    }
+    let artifact_identity = artifact.request_identity().map_err(|error| {
+        KnowledgeRetrievalError::DigestMismatch(format!("invalid frozen policy identity: {error}"))
+    })?;
+    if artifact_identity != *policy {
+        return Err(KnowledgeRetrievalError::DigestMismatch(
+            "frozen policy identity differs from registry artifact".into(),
+        ));
+    }
+    Ok(artifact)
 }
 
 #[async_trait]
