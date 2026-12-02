@@ -87,21 +87,35 @@ impl StrategyTier {
 }
 
 pub fn profile_document(text: &str) -> DocProfile {
-    let mut p = DocProfile::default();
     if text.is_empty() {
-        return p;
+        return DocProfile::default();
     }
-    p.total_chars = text.chars().count();
-    p.form_feed_count = text.matches('\u{000C}').count();
-
+    let mut profile = DocProfile {
+        total_chars: text.chars().count(),
+        form_feed_count: text.matches('\u{000C}').count(),
+        ..DocProfile::default()
+    };
+    profile.blank_paragraph_breaks = text.matches("\n\n\n").count();
+    profile.detected_langs = detected_profile_langs(text);
     let lines = super::markdown_lines(text);
-    p.total_lines = lines.len();
+    profile.total_lines = lines.len();
+    let (lengths, code_chars) = count_profile_lines(&lines, &mut profile);
+    apply_line_length_stats(&mut profile, &lengths, code_chars);
+    profile
+}
 
-    let mut lengths: Vec<f64> = Vec::new();
+/// Marker counts for lines outside a fence.
+/// A fence line only sets `has_code`. A line inside a fence only adds code characters.
+/// A markdown heading is not also counted as a section, chapter, footer, separator, or table.
+fn count_profile_lines(
+    lines: &[super::MarkdownLine<'_>],
+    profile: &mut DocProfile,
+) -> (Vec<f64>, usize) {
+    let mut lengths = Vec::new();
     let mut code_chars = 0usize;
-    for line in &lines {
+    for line in lines {
         if line.is_fence {
-            p.has_code = true;
+            profile.has_code = true;
             continue;
         }
         if line.inside_fence {
@@ -110,63 +124,67 @@ pub fn profile_document(text: &str) -> DocProfile {
         }
         let source = line.line;
         lengths.push(source.chars().count() as f64);
-        if match_heading(source, &mut p.md_heading_counts) {
-            p.md_heading_total += 1;
+        if match_heading(source, &mut profile.md_heading_counts) {
+            profile.md_heading_total += 1;
             continue;
         }
         if NUMBERED_SECTION.is_match(source) {
-            p.numbered_section_count += 1;
+            profile.numbered_section_count += 1;
         }
         if GERMAN_CHAPTER.is_match(source) {
-            p.german_chapter_count += 1;
+            profile.german_chapter_count += 1;
         }
         if ENGLISH_CHAPTER.is_match(source) {
-            p.english_chapter_count += 1;
+            profile.english_chapter_count += 1;
         }
         if CHINESE_CHAPTER.is_match(source) {
-            p.chinese_chapter_count += 1;
+            profile.chinese_chapter_count += 1;
         }
         if ALL_CAPS_HEADING.is_match(source) {
-            p.all_caps_short_line_count += 1;
+            profile.all_caps_short_line_count += 1;
         }
         if VISUAL_SEPARATOR.is_match(source) {
-            p.visual_sep_count += 1;
+            profile.visual_sep_count += 1;
         }
         if PAGE_FOOTER.is_match(source) {
-            p.repeated_footer_count += 1;
+            profile.repeated_footer_count += 1;
         }
         let trimmed = source.trim();
         if trimmed.starts_with('|') && trimmed.ends_with('|') {
-            p.has_tables = true;
+            profile.has_tables = true;
         }
     }
+    (lengths, code_chars)
+}
 
+/// Population mean and standard deviation of open-line lengths, and code characters over `total_chars`.
+fn apply_line_length_stats(profile: &mut DocProfile, lengths: &[f64], code_chars: usize) {
     if !lengths.is_empty() {
         let sum: f64 = lengths.iter().sum();
-        p.avg_line_len = sum / lengths.len() as f64;
-        let var: f64 = lengths
+        profile.avg_line_len = sum / lengths.len() as f64;
+        let variance: f64 = lengths
             .iter()
-            .map(|l| {
-                let d = l - p.avg_line_len;
-                d * d
+            .map(|length| {
+                let delta = length - profile.avg_line_len;
+                delta * delta
             })
             .sum::<f64>()
             / lengths.len() as f64;
-        p.std_line_len = var.sqrt();
+        profile.std_line_len = variance.sqrt();
     }
-    if p.total_chars > 0 {
-        p.code_ratio = code_chars as f64 / p.total_chars as f64;
+    if profile.total_chars > 0 {
+        profile.code_ratio = code_chars as f64 / profile.total_chars as f64;
     }
-    p.blank_paragraph_breaks = text.matches("\n\n\n").count();
+}
 
-    let sample = byte_prefix(text, 4096);
-    let lang = detect_language(sample);
+/// Language of the first 4096 bytes. Mixed text still reports English, German, and Chinese together.
+fn detected_profile_langs(text: &str) -> Vec<String> {
+    let lang = detect_language(byte_prefix(text, 4096));
     if lang == LANG_MIXED {
-        p.detected_langs = vec![LANG_ENGLISH.into(), LANG_GERMAN.into(), LANG_CHINESE.into()];
+        vec![LANG_ENGLISH.into(), LANG_GERMAN.into(), LANG_CHINESE.into()]
     } else {
-        p.detected_langs = vec![lang.into()];
+        vec![lang.into()]
     }
-    p
 }
 
 fn match_heading(line: &str, counts: &mut [usize; 7]) -> bool {
