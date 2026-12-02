@@ -674,6 +674,15 @@ pub async fn copy_document_index(
     Ok(copied)
 }
 
+struct DocumentCopyScope {
+    source_document_id: Uuid,
+    source_version_id: Uuid,
+    source_generation: i32,
+    target_document_id: Uuid,
+    target_version_id: Uuid,
+    target_generation: i32,
+}
+
 /// Share the clone initialization transaction so its index and follow-up
 /// obligation become visible together. Lock both generation selectors until
 /// every chunk, embedding and graph row has been copied.
@@ -683,6 +692,31 @@ pub(crate) async fn copy_document_index_tx(
     target_document_id: Uuid,
     target_version_id: Uuid,
 ) -> Result<usize, sqlx::Error> {
+    let Some(scope) = lock_copy_generations(
+        tx,
+        source_document_id,
+        target_document_id,
+        target_version_id,
+    )
+    .await?
+    else {
+        return Ok(0);
+    };
+    let (chunk_ids, copied) = copy_chunk_rows(tx, &scope).await?;
+    if !chunk_ids.is_empty() {
+        copy_chunk_embeddings(tx, &scope, &chunk_ids).await?;
+        copy_image_evidence(tx, &scope, &chunk_ids).await?;
+    }
+    copy_document_graph(tx, &scope, &chunk_ids).await?;
+    Ok(copied)
+}
+
+async fn lock_copy_generations(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    source_document_id: Uuid,
+    target_document_id: Uuid,
+    target_version_id: Uuid,
+) -> Result<Option<DocumentCopyScope>, sqlx::Error> {
     let source: Option<(Uuid, i32)> = sqlx::query_as(
         "SELECT product_version_id, active_generation FROM knowledge_documents
          WHERE id = $1 AND deleted_at IS NULL
@@ -692,7 +726,7 @@ pub(crate) async fn copy_document_index_tx(
     .fetch_optional(&mut **tx)
     .await?;
     let Some((source_version_id, source_generation)) = source else {
-        return Ok(0);
+        return Ok(None);
     };
     let target_generation = sqlx::query_scalar::<_, i32>(
         "SELECT attempt FROM knowledge_documents WHERE id = $1 AND product_version_id = $2
@@ -702,31 +736,45 @@ pub(crate) async fn copy_document_index_tx(
     .bind(target_version_id)
     .fetch_one(&mut **tx)
     .await?;
+    Ok(Some(DocumentCopyScope {
+        source_document_id,
+        source_version_id,
+        source_generation,
+        target_document_id,
+        target_version_id,
+        target_generation,
+    }))
+}
+
+struct ChunkCopy {
+    new_id: Uuid,
+    chunk_type: String,
+    content: String,
+    context_header: String,
+    start_at: i32,
+    end_at: i32,
+    parent_chunk_id: Option<Uuid>,
+    generated_questions: serde_json::Value,
+    source_locator: Option<serde_json::Value>,
+}
+
+async fn copy_chunk_rows(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    scope: &DocumentCopyScope,
+) -> Result<(HashMap<Uuid, Uuid>, usize), sqlx::Error> {
     let rows = sqlx::query(
         "SELECT id, chunk_type, content, context_header, start_offset AS start_at, end_offset AS end_at,
                 parent_chunk_id, generated_questions, source_locator
          FROM knowledge_chunks WHERE document_id = $1 AND generation = $2
            AND chunk_type <> 'wiki_page'",
     )
-    .bind(source_document_id)
-    .bind(source_generation)
+    .bind(scope.source_document_id)
+    .bind(scope.source_generation)
     .fetch_all(&mut **tx)
     .await?;
 
-    struct ChunkCopy {
-        new_id: Uuid,
-        chunk_type: String,
-        content: String,
-        context_header: String,
-        start_at: i32,
-        end_at: i32,
-        parent_chunk_id: Option<Uuid>,
-        generated_questions: serde_json::Value,
-        source_locator: Option<serde_json::Value>,
-    }
-    let mut id_map: std::collections::HashMap<Uuid, Uuid> =
-        std::collections::HashMap::with_capacity(rows.len());
-    let mut copies: Vec<ChunkCopy> = Vec::with_capacity(rows.len());
+    let mut id_map = HashMap::with_capacity(rows.len());
+    let mut copies = Vec::with_capacity(rows.len());
     for r in &rows {
         let old: Uuid = r.try_get("id")?;
         let new_id = Uuid::new_v4();
@@ -755,8 +803,8 @@ pub(crate) async fn copy_document_index_tx(
         );
         qb.push_values(batch, |mut b, c| {
             b.push_bind(c.new_id)
-                .push_bind(target_version_id)
-                .push_bind(target_document_id)
+                .push_bind(scope.target_version_id)
+                .push_bind(scope.target_document_id)
                 .push_bind(&c.chunk_type)
                 .push_bind(&c.content)
                 .push_bind(&c.context_header)
@@ -765,116 +813,139 @@ pub(crate) async fn copy_document_index_tx(
                 .push_bind(c.parent_chunk_id)
                 .push_bind(&c.generated_questions)
                 .push_bind(&c.source_locator)
-                .push_bind(target_generation);
+                .push_bind(scope.target_generation);
         });
         qb.build().execute(&mut **tx).await?;
     }
-    if !id_map.is_empty() {
-        // Set-based embedding copy through the chunk id map: one statement.
-        let old_ids: Vec<Uuid> = id_map.keys().copied().collect();
-        let new_ids: Vec<Uuid> = old_ids.iter().map(|o| id_map[o]).collect();
-        sqlx::query(
-            "INSERT INTO knowledge_chunk_embeddings
-                (chunk_id, product_version_id, document_id, embedding, tsv, content)
-             SELECT m.new_id, $1, $2, e.embedding, e.tsv, e.content
-             FROM knowledge_chunk_embeddings e
-             JOIN (SELECT * FROM unnest($3::uuid[], $4::uuid[])) AS m(old_id, new_id)
-               ON m.old_id = e.chunk_id",
+    Ok((id_map, rows.len()))
+}
+
+/// Set-based embedding copy through the chunk id map: one statement.
+async fn copy_chunk_embeddings(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    scope: &DocumentCopyScope,
+    chunk_ids: &HashMap<Uuid, Uuid>,
+) -> Result<(), sqlx::Error> {
+    let old_ids: Vec<Uuid> = chunk_ids.keys().copied().collect();
+    let new_ids: Vec<Uuid> = old_ids.iter().map(|old| chunk_ids[old]).collect();
+    sqlx::query(
+        "INSERT INTO knowledge_chunk_embeddings
+            (chunk_id, product_version_id, document_id, embedding, tsv, content)
+         SELECT m.new_id, $1, $2, e.embedding, e.tsv, e.content
+         FROM knowledge_chunk_embeddings e
+         JOIN (SELECT * FROM unnest($3::uuid[], $4::uuid[])) AS m(old_id, new_id)
+           ON m.old_id = e.chunk_id",
+    )
+    .bind(scope.target_version_id)
+    .bind(scope.target_document_id)
+    .bind(&old_ids)
+    .bind(&new_ids)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// OCR evidence belongs to a document/version-specific immutable media
+/// artifact. Preserve that mapping and its object owner with fresh target
+/// identities; copied chunks must not lose their retrievable evidence.
+async fn copy_image_evidence(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    scope: &DocumentCopyScope,
+    chunk_ids: &HashMap<Uuid, Uuid>,
+) -> Result<(), sqlx::Error> {
+    let old_ids: Vec<Uuid> = chunk_ids.keys().copied().collect();
+    let media = sqlx::query(
+        "SELECT mapping.chunk_id, artifact.id, artifact.canonical_payload,
+                artifact.object_ref, artifact.content_sha256, artifact.media_type,
+                registry.byte_length
+         FROM knowledge_image_chunk_links mapping
+         JOIN knowledge_image_artifact_revisions artifact
+           ON artifact.id = mapping.image_artifact_revision_id
+         JOIN platform_available_objects registry ON registry.object_ref = artifact.object_ref
+         WHERE mapping.chunk_id = ANY($1) AND EXISTS(SELECT 1 FROM knowledge_chunks WHERE id=mapping.chunk_id AND chunk_type='image_ocr')",
+    )
+    .bind(&old_ids)
+    .fetch_all(&mut **tx)
+    .await?;
+    for artifact in media {
+        let artifact_id = Uuid::new_v4();
+        let old_artifact_id: Uuid = artifact.try_get("id")?;
+        let old_chunk_id: Uuid = artifact.try_get("chunk_id")?;
+        let payload: Vec<u8> = artifact.try_get("canonical_payload")?;
+        let mut payload: serde_json::Value =
+            serde_json::from_slice(&payload).map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
+        payload["image_artifact_revision_id"] = serde_json::json!(artifact_id);
+        payload["document_id"] = serde_json::json!(scope.target_document_id);
+        payload["product_version_id"] = serde_json::json!(scope.target_version_id);
+        let payload =
+            serde_json::to_vec(&payload).map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
+        let artifact_sha = platform::sha256_hex(&payload);
+        platform::register_knowledge_image_object_in_tx(
+            tx,
+            artifact_id,
+            &artifact.try_get::<String, _>("object_ref")?,
+            &artifact.try_get::<String, _>("content_sha256")?,
+            &artifact.try_get::<String, _>("media_type")?,
+            artifact.try_get::<i64, _>("byte_length")?,
         )
-        .bind(target_version_id)
-        .bind(target_document_id)
-        .bind(&old_ids)
-        .bind(&new_ids)
+        .await?;
+        sqlx::query(
+            "INSERT INTO knowledge_image_artifact_revisions(
+                id,product_version_id,document_id,revision,object_ref,content_sha256,
+                media_type,width,height,page_ordinal,bounding_region,source_image_key,
+                canonical_payload,artifact_sha256)
+             SELECT $1,$2,$3,revision,object_ref,content_sha256,media_type,width,height,
+                    page_ordinal,bounding_region,source_image_key,$4,$6
+             FROM knowledge_image_artifact_revisions WHERE id=$5",
+        )
+        .bind(artifact_id)
+        .bind(scope.target_version_id)
+        .bind(scope.target_document_id)
+        .bind(payload)
+        .bind(old_artifact_id)
+        .bind(artifact_sha)
         .execute(&mut **tx)
         .await?;
-        // OCR evidence belongs to a document/version-specific immutable media
-        // artifact. Preserve that mapping and its object owner with fresh target
-        // identities; copied chunks must not lose their retrievable evidence.
-        let media = sqlx::query(
-            "SELECT mapping.chunk_id, artifact.id, artifact.canonical_payload,
-                    artifact.object_ref, artifact.content_sha256, artifact.media_type,
-                    registry.byte_length
-             FROM knowledge_image_chunk_links mapping
-             JOIN knowledge_image_artifact_revisions artifact
-               ON artifact.id = mapping.image_artifact_revision_id
-             JOIN platform_available_objects registry ON registry.object_ref = artifact.object_ref
-             WHERE mapping.chunk_id = ANY($1) AND EXISTS(SELECT 1 FROM knowledge_chunks WHERE id=mapping.chunk_id AND chunk_type='image_ocr')",
+        sqlx::query(
+            "INSERT INTO knowledge_image_chunk_links(
+                chunk_id,product_version_id,document_id,image_artifact_revision_id,
+                object_ref,content_sha256,media_type)
+             SELECT $1,$2,$3,$4,object_ref,content_sha256,media_type
+             FROM knowledge_image_chunk_links WHERE chunk_id=$5",
         )
-        .bind(&old_ids)
-        .fetch_all(&mut **tx)
+        .bind(chunk_ids[&old_chunk_id])
+        .bind(scope.target_version_id)
+        .bind(scope.target_document_id)
+        .bind(artifact_id)
+        .bind(old_chunk_id)
+        .execute(&mut **tx)
         .await?;
-        for artifact in media {
-            let artifact_id = Uuid::new_v4();
-            let old_artifact_id: Uuid = artifact.try_get("id")?;
-            let old_chunk_id: Uuid = artifact.try_get("chunk_id")?;
-            let payload: Vec<u8> = artifact.try_get("canonical_payload")?;
-            let mut payload: serde_json::Value = serde_json::from_slice(&payload)
-                .map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
-            payload["image_artifact_revision_id"] = serde_json::json!(artifact_id);
-            payload["document_id"] = serde_json::json!(target_document_id);
-            payload["product_version_id"] = serde_json::json!(target_version_id);
-            let payload =
-                serde_json::to_vec(&payload).map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
-            let artifact_sha = platform::sha256_hex(&payload);
-            platform::register_knowledge_image_object_in_tx(
-                tx,
-                artifact_id,
-                &artifact.try_get::<String, _>("object_ref")?,
-                &artifact.try_get::<String, _>("content_sha256")?,
-                &artifact.try_get::<String, _>("media_type")?,
-                artifact.try_get::<i64, _>("byte_length")?,
-            )
-            .await?;
-            sqlx::query(
-                "INSERT INTO knowledge_image_artifact_revisions(
-                    id,product_version_id,document_id,revision,object_ref,content_sha256,
-                    media_type,width,height,page_ordinal,bounding_region,source_image_key,
-                    canonical_payload,artifact_sha256)
-                 SELECT $1,$2,$3,revision,object_ref,content_sha256,media_type,width,height,
-                        page_ordinal,bounding_region,source_image_key,$4,$6
-                 FROM knowledge_image_artifact_revisions WHERE id=$5",
-            )
-            .bind(artifact_id)
-            .bind(target_version_id)
-            .bind(target_document_id)
-            .bind(payload)
-            .bind(old_artifact_id)
-            .bind(artifact_sha)
-            .execute(&mut **tx)
-            .await?;
-            sqlx::query(
-                "INSERT INTO knowledge_image_chunk_links(
-                    chunk_id,product_version_id,document_id,image_artifact_revision_id,
-                    object_ref,content_sha256,media_type)
-                 SELECT $1,$2,$3,$4,object_ref,content_sha256,media_type
-                 FROM knowledge_image_chunk_links WHERE chunk_id=$5",
-            )
-            .bind(id_map[&old_chunk_id])
-            .bind(target_version_id)
-            .bind(target_document_id)
-            .bind(artifact_id)
-            .bind(old_chunk_id)
-            .execute(&mut **tx)
-            .await?;
-        }
     }
-    // D7: deep-copy the per-document graph, remapping chunk_ids to the new ids.
+    Ok(())
+}
+
+/// Deep-copy the per-document graph, remapping chunk ids onto the copied rows.
+async fn copy_document_graph(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    scope: &DocumentCopyScope,
+    chunk_ids: &HashMap<Uuid, Uuid>,
+) -> Result<(), sqlx::Error> {
     let graph_nodes = sqlx::query(
         "SELECT name, chunk_ids FROM knowledge_graph_nodes
          WHERE product_version_id = $1 AND document_id = $2 AND generation = $3",
     )
-    .bind(source_version_id)
-    .bind(source_document_id)
-    .bind(source_generation)
+    .bind(scope.source_version_id)
+    .bind(scope.source_document_id)
+    .bind(scope.source_generation)
     .fetch_all(&mut **tx)
     .await?;
     let mut node_copies: Vec<(String, Vec<Uuid>)> = Vec::with_capacity(graph_nodes.len());
     for n in &graph_nodes {
         let name: String = n.try_get("name")?;
-        let chunk_ids: Vec<Uuid> = n.try_get("chunk_ids")?;
-        let remapped: Vec<Uuid> = chunk_ids
+        let old_chunk_ids: Vec<Uuid> = n.try_get("chunk_ids")?;
+        let remapped: Vec<Uuid> = old_chunk_ids
             .into_iter()
-            .filter_map(|c| id_map.get(&c).copied())
+            .filter_map(|id| chunk_ids.get(&id).copied())
             .collect();
         if !remapped.is_empty() {
             node_copies.push((name, remapped));
@@ -885,11 +956,11 @@ pub(crate) async fn copy_document_index_tx(
             "INSERT INTO knowledge_graph_nodes (product_version_id, document_id, name, chunk_ids, generation) ",
         );
         qb.push_values(batch, |mut b, (name, chunk_ids)| {
-            b.push_bind(target_version_id)
-                .push_bind(target_document_id)
+            b.push_bind(scope.target_version_id)
+                .push_bind(scope.target_document_id)
                 .push_bind(name)
                 .push_bind(chunk_ids)
-                .push_bind(target_generation);
+                .push_bind(scope.target_generation);
         });
         qb.push(" ON CONFLICT DO NOTHING");
         qb.build().execute(&mut **tx).await?;
@@ -902,15 +973,15 @@ pub(crate) async fn copy_document_index_tx(
            AND source_node_name = ANY($6::text[]) AND target_node_name = ANY($6::text[])
          ON CONFLICT DO NOTHING",
     )
-    .bind(target_version_id)
-    .bind(target_document_id)
-    .bind(source_version_id)
-    .bind(source_document_id)
-    .bind(source_generation)
+    .bind(scope.target_version_id)
+    .bind(scope.target_document_id)
+    .bind(scope.source_version_id)
+    .bind(scope.source_document_id)
+    .bind(scope.source_generation)
     .bind(node_copies.iter().map(|(name, _)| name).collect::<Vec<_>>())
     .execute(&mut **tx)
     .await?;
-    Ok(rows.len())
+    Ok(())
 }
 
 pub async fn document_chunk_count(pool: &PgPool, document_id: Uuid) -> Result<i64, sqlx::Error> {
