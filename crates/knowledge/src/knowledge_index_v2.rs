@@ -472,11 +472,31 @@ async fn rebuild_vector_indexes_v2_expected_in_transaction(
     expected: Option<(&str, &str)>,
     provider: &dyn VectorEmbeddingProviderV2,
 ) -> Result<VectorIndexGenerationV2, VectorIndexErrorV2> {
+    lock_vector_index_rebuild(tx, product_version_id).await?;
+    let snapshot = accepted_vector_snapshot(tx, product_version_id, expected).await?;
+    let embeddings = embed_frozen_inputs(provider, &snapshot).await?;
+    publish_vector_generation(tx, product_version_id, snapshot, embeddings).await
+}
+
+async fn lock_vector_index_rebuild(
+    tx: &mut Transaction<'_, Postgres>,
+    product_version_id: Uuid,
+) -> Result<(), VectorIndexErrorV2> {
     sqlx::query("SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended($1,0))")
         .bind(format!("knowledge-vector-v2:{product_version_id}"))
         .execute(&mut **tx)
         .await
         .map_err(VectorIndexErrorV2::Database)?;
+    Ok(())
+}
+
+/// Snapshot that still matches `expected` when a semantic target was supplied.
+/// Pending derived work is rejected only for that targeted rebuild.
+async fn accepted_vector_snapshot(
+    tx: &mut Transaction<'_, Postgres>,
+    product_version_id: Uuid,
+    expected: Option<(&str, &str)>,
+) -> Result<FrozenVectorIndexSnapshotV2, VectorIndexErrorV2> {
     let snapshot = freeze_vector_index_snapshot_v2(tx, product_version_id).await?;
     if let Some((expected_revision, expected_snapshot)) = expected
         && (snapshot.revision_sha256 != expected_revision
@@ -496,6 +516,13 @@ async fn rebuild_vector_indexes_v2_expected_in_transaction(
             ));
         }
     }
+    Ok(snapshot)
+}
+
+async fn embed_frozen_inputs(
+    provider: &dyn VectorEmbeddingProviderV2,
+    snapshot: &FrozenVectorIndexSnapshotV2,
+) -> Result<Vec<Vec<f32>>, VectorIndexErrorV2> {
     let embeddings = if snapshot.inputs.is_empty() {
         Vec::new()
     } else {
@@ -515,6 +542,15 @@ async fn rebuild_vector_indexes_v2_expected_in_transaction(
     for embedding in &embeddings {
         validate_vector(embedding)?;
     }
+    Ok(embeddings)
+}
+
+async fn publish_vector_generation(
+    tx: &mut Transaction<'_, Postgres>,
+    product_version_id: Uuid,
+    snapshot: FrozenVectorIndexSnapshotV2,
+    embeddings: Vec<Vec<f32>>,
+) -> Result<VectorIndexGenerationV2, VectorIndexErrorV2> {
     let payload = snapshot
         .inputs
         .iter()
