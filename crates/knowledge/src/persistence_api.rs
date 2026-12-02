@@ -82,6 +82,20 @@ pub async fn tags_belong_to_workspace(
     Ok(kept.len() == unique.len())
 }
 
+/// Columns decoded by `wiki_page_from_row`. Version lists and single-page loads
+/// share this projection so a stored page field cannot be added to only one of them.
+macro_rules! wiki_page_row_sql {
+    ($tail:literal) => {
+        concat!(
+            "SELECT id, product_version_id, slug, title, content, page_type, status,
+                    COALESCE(summary, '') AS summary, aliases, source_refs,
+                    COALESCE(chunk_refs, '[]'::jsonb) AS chunk_refs, category_path, folder_id
+             FROM knowledge_wiki_pages ",
+            $tail
+        )
+    };
+}
+
 fn wiki_page_from_row(p: &sqlx::postgres::PgRow) -> Result<crate::WikiPage, sqlx::Error> {
     let id: Uuid = p.try_get("id")?;
     let vid: Uuid = p.try_get("product_version_id")?;
@@ -133,13 +147,10 @@ pub async fn list_wiki_pages(
     pool: &PgPool,
     version_id: Uuid,
 ) -> Result<Vec<crate::WikiPage>, sqlx::Error> {
-    let rows = sqlx::query(
-        "SELECT id, product_version_id, slug, title, content, page_type, status,
-                COALESCE(summary, '') AS summary, aliases, source_refs,
-                COALESCE(chunk_refs, '[]'::jsonb) AS chunk_refs, category_path, folder_id
-         FROM knowledge_wiki_pages WHERE product_version_id = $1 AND deleted_at IS NULL
-         ORDER BY slug",
-    )
+    let rows = sqlx::query(wiki_page_row_sql!(
+        "WHERE product_version_id = $1 AND deleted_at IS NULL
+         ORDER BY slug"
+    ))
     .bind(version_id)
     .fetch_all(pool)
     .await?;
@@ -151,12 +162,9 @@ pub async fn load_wiki_page(
     version_id: Uuid,
     slug: &str,
 ) -> Result<Option<crate::WikiPage>, sqlx::Error> {
-    let row = sqlx::query(
-        "SELECT id, product_version_id, slug, title, content, page_type, status,
-                COALESCE(summary, '') AS summary, aliases, source_refs,
-                COALESCE(chunk_refs, '[]'::jsonb) AS chunk_refs, category_path, folder_id
-         FROM knowledge_wiki_pages WHERE product_version_id = $1 AND slug = $2 AND deleted_at IS NULL",
-    )
+    let row = sqlx::query(wiki_page_row_sql!(
+        "WHERE product_version_id = $1 AND slug = $2 AND deleted_at IS NULL"
+    ))
     .bind(version_id)
     .bind(slug)
     .fetch_optional(pool)
@@ -165,3 +173,145 @@ pub async fn load_wiki_page(
 }
 
 pub use platform::{list_api_keys_for_user, load_api_key};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_same_page(left: &crate::WikiPage, right: &crate::WikiPage) {
+        assert_eq!(left.id, right.id);
+        assert_eq!(left.product_version_id, right.product_version_id);
+        assert_eq!(left.slug, right.slug);
+        assert_eq!(left.title, right.title);
+        assert_eq!(left.content, right.content);
+        assert_eq!(left.page_type, right.page_type);
+        assert_eq!(left.status, right.status);
+        assert_eq!(left.summary, right.summary);
+        assert_eq!(left.aliases, right.aliases);
+        assert_eq!(left.source_refs, right.source_refs);
+        assert_eq!(left.chunk_refs, right.chunk_refs);
+        assert_eq!(left.category_path, right.category_path);
+        assert_eq!(left.folder_id, right.folder_id);
+    }
+
+    #[tokio::test]
+    async fn list_and_load_read_the_same_wiki_page_row() {
+        let _permit = crate::TEST_PG_SERIAL
+            .acquire()
+            .await
+            .expect("test semaphore closed");
+        let Ok(database_url) = std::env::var("KNOWLEDGEBRAIN_TEST_DATABASE_URL") else {
+            eprintln!("skip: isolated postgres test database not configured");
+            return;
+        };
+        let options: sqlx::postgres::PgConnectOptions = database_url.parse().unwrap();
+        assert_eq!(options.get_host(), "127.0.0.1");
+        assert!(
+            options
+                .get_database()
+                .is_some_and(|name| name.starts_with("knowledgebrain_test_"))
+        );
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect_with(options)
+            .await
+            .unwrap();
+        let owner = Uuid::new_v4();
+        crate::insert_user(&pool, owner, &format!("{owner}@ex.com"), None)
+            .await
+            .unwrap();
+        let slug = format!("w{}", owner.simple());
+        let seeded = crate::create_workspace_with_library(&pool, owner, "Wiki pages", &slug)
+            .await
+            .unwrap();
+        let version_id = seeded.library_version_id;
+        let folder_id = Uuid::new_v4();
+        crate::upsert_wiki_folder(
+            &pool,
+            &crate::WikiFolder {
+                id: folder_id,
+                product_version_id: version_id,
+                parent_id: None,
+                name: "Guides".to_string(),
+                path: "guides".to_string(),
+                depth: 0,
+                sort_order: 1,
+            },
+        )
+        .await
+        .unwrap();
+        let source_id = Uuid::new_v4();
+        let chunk_id = Uuid::new_v4();
+        let detailed = crate::WikiPage {
+            id: Uuid::new_v4(),
+            product_version_id: version_id,
+            slug: "shared-row".into(),
+            title: "Shared row".into(),
+            content: "Same columns".into(),
+            page_type: "concept".into(),
+            status: crate::WikiStatus::Published,
+            summary: "One projection".into(),
+            aliases: vec!["alias".into()],
+            source_refs: vec![source_id],
+            chunk_refs: vec![chunk_id],
+            category_path: vec!["guides".into(), "shared".into()],
+            folder_id: Some(folder_id),
+        };
+        let plain = crate::WikiPage::published(
+            Uuid::new_v4(),
+            version_id,
+            "plain".into(),
+            "Plain".into(),
+            String::new(),
+            "summary".into(),
+            String::new(),
+        );
+        crate::upsert_wiki_page(&pool, &detailed, None)
+            .await
+            .unwrap();
+        crate::upsert_wiki_page(&pool, &plain, None).await.unwrap();
+
+        let listed = list_wiki_pages(&pool, version_id).await.unwrap();
+        assert_eq!(
+            listed
+                .iter()
+                .map(|page| page.slug.as_str())
+                .collect::<Vec<_>>(),
+            vec!["plain", "shared-row"]
+        );
+        let listed_detailed = listed
+            .iter()
+            .find(|page| page.slug == "shared-row")
+            .expect("detailed page");
+        let loaded = load_wiki_page(&pool, version_id, "shared-row")
+            .await
+            .unwrap()
+            .expect("loaded page");
+        assert_same_page(listed_detailed, &loaded);
+        assert_eq!(loaded.source_refs, vec![source_id]);
+        assert_eq!(loaded.chunk_refs, vec![chunk_id]);
+        assert_eq!(loaded.folder_id, Some(folder_id));
+        assert_eq!(loaded.status, crate::WikiStatus::Published);
+
+        let loaded_plain = load_wiki_page(&pool, version_id, "plain")
+            .await
+            .unwrap()
+            .expect("plain page");
+        let listed_plain = listed
+            .iter()
+            .find(|page| page.slug == "plain")
+            .expect("listed plain page");
+        assert_same_page(listed_plain, &loaded_plain);
+        assert!(loaded_plain.aliases.is_empty());
+        assert!(loaded_plain.source_refs.is_empty());
+        assert!(loaded_plain.chunk_refs.is_empty());
+        assert!(loaded_plain.category_path.is_empty());
+        assert_eq!(loaded_plain.folder_id, None);
+        assert!(
+            load_wiki_page(&pool, version_id, "missing")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+}
