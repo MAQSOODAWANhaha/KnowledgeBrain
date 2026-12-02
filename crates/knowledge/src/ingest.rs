@@ -824,6 +824,54 @@ fn apply_chunking_overrides(
     }
 }
 
+fn json_usize(value: &serde_json::Value, key: &str, default: u64) -> usize {
+    value.get(key).and_then(|v| v.as_u64()).unwrap_or(default) as usize
+}
+
+fn json_bool(value: &serde_json::Value, key: &str, default: bool) -> bool {
+    value.get(key).and_then(|v| v.as_bool()).unwrap_or(default)
+}
+
+fn json_string(value: &serde_json::Value, key: &str, default: &str) -> String {
+    value
+        .get(key)
+        .and_then(|v| v.as_str())
+        .unwrap_or(default)
+        .to_string()
+}
+
+fn json_strings(value: &serde_json::Value, key: &str) -> Vec<String> {
+    value
+        .get(key)
+        .and_then(|v| v.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn version_index_opts_from(
+    chunking: &serde_json::Value,
+    indexing: &serde_json::Value,
+) -> VersionIndexOpts {
+    VersionIndexOpts {
+        size: json_usize(chunking, "chunk_size", 512),
+        overlap: json_usize(chunking, "chunk_overlap", 80),
+        strategy: json_string(chunking, "strategy", "auto"),
+        parent_child: json_bool(chunking, "enable_parent_child", false),
+        parent_size: json_usize(chunking, "parent_chunk_size", 0),
+        child_size: json_usize(chunking, "child_chunk_size", 0),
+        separators: json_strings(chunking, "separators"),
+        token_limit: json_usize(chunking, "token_limit", 0),
+        languages: json_strings(chunking, "languages"),
+        vector: json_bool(indexing, "vector", true),
+        keyword: json_bool(indexing, "keyword", true),
+    }
+}
+
 async fn version_index_opts(pool: &PgPool, version_id: Uuid) -> VersionIndexOpts {
     let row: Option<(serde_json::Value, serde_json::Value)> = sqlx::query_as(
         "SELECT COALESCE(chunking_config, '{}'::jsonb), COALESCE(indexing_strategy, '{}'::jsonb)
@@ -835,63 +883,7 @@ async fn version_index_opts(pool: &PgPool, version_id: Uuid) -> VersionIndexOpts
     .ok()
     .flatten();
     let (chunking, indexing) = row.unwrap_or((serde_json::json!({}), serde_json::json!({})));
-    VersionIndexOpts {
-        size: chunking
-            .get("chunk_size")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(512) as usize,
-        overlap: chunking
-            .get("chunk_overlap")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(80) as usize,
-        strategy: chunking
-            .get("strategy")
-            .and_then(|v| v.as_str())
-            .unwrap_or("auto")
-            .to_string(),
-        parent_child: chunking
-            .get("enable_parent_child")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false),
-        parent_size: chunking
-            .get("parent_chunk_size")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0) as usize,
-        child_size: chunking
-            .get("child_chunk_size")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0) as usize,
-        separators: chunking
-            .get("separators")
-            .and_then(|v| v.as_array())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|s| s.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default(),
-        token_limit: chunking
-            .get("token_limit")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0) as usize,
-        languages: chunking
-            .get("languages")
-            .and_then(|v| v.as_array())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|s| s.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default(),
-        vector: indexing
-            .get("vector")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true),
-        keyword: indexing
-            .get("keyword")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true),
-    }
+    version_index_opts_from(&chunking, &indexing)
 }
 
 pub async fn persist_indexed_chunks(
@@ -1238,6 +1230,72 @@ pub async fn run_reparse(pool: &PgPool, document_id: Uuid, attempt: i32) -> Resu
         crate::workflow::dispatch(pool).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod version_index_opts_tests {
+    use super::version_index_opts_from;
+
+    #[test]
+    fn missing_and_mistyped_fields_keep_defaults() {
+        let opts = version_index_opts_from(&serde_json::json!({}), &serde_json::json!({}));
+        assert_eq!(opts.size, 512);
+        assert_eq!(opts.overlap, 80);
+        assert_eq!(opts.strategy, "auto");
+        assert!(!opts.parent_child);
+        assert_eq!(opts.parent_size, 0);
+        assert_eq!(opts.child_size, 0);
+        assert!(opts.separators.is_empty());
+        assert_eq!(opts.token_limit, 0);
+        assert!(opts.languages.is_empty());
+        assert!(opts.vector);
+        assert!(opts.keyword);
+
+        let mistyped = version_index_opts_from(
+            &serde_json::json!({
+                "chunk_size": "big",
+                "strategy": 3,
+                "separators": "\n",
+                "languages": ["zh", 1, "en"]
+            }),
+            &serde_json::json!({"vector": "yes", "keyword": null}),
+        );
+        assert_eq!(mistyped.size, 512);
+        assert_eq!(mistyped.strategy, "auto");
+        assert!(mistyped.separators.is_empty());
+        assert_eq!(mistyped.languages, ["zh", "en"]);
+        assert!(mistyped.vector);
+        assert!(mistyped.keyword);
+    }
+
+    #[test]
+    fn present_fields_override_defaults_including_empty_strategy() {
+        let opts = version_index_opts_from(
+            &serde_json::json!({
+                "chunk_size": 100,
+                "chunk_overlap": 10,
+                "strategy": "",
+                "enable_parent_child": true,
+                "parent_chunk_size": 2000,
+                "child_chunk_size": 200,
+                "separators": ["\n\n"],
+                "token_limit": 30,
+                "languages": []
+            }),
+            &serde_json::json!({"vector": false, "keyword": false}),
+        );
+        assert_eq!(opts.size, 100);
+        assert_eq!(opts.overlap, 10);
+        assert_eq!(opts.strategy, "");
+        assert!(opts.parent_child);
+        assert_eq!(opts.parent_size, 2000);
+        assert_eq!(opts.child_size, 200);
+        assert_eq!(opts.separators, ["\n\n"]);
+        assert_eq!(opts.token_limit, 30);
+        assert!(opts.languages.is_empty());
+        assert!(!opts.vector);
+        assert!(!opts.keyword);
+    }
 }
 
 #[cfg(test)]
