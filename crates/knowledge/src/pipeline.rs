@@ -369,6 +369,25 @@ pub async fn run_wiki_ingest(
     .await
 }
 
+/// Load the version working set and pin its embedding model. A missing version
+/// row is a placeholder so reducers still see wiki as enabled for this job.
+async fn load_wiki_job(pool: &PgPool, version_id: Uuid) -> Result<crate::WikiJob, String> {
+    let frozen = crate::freeze_version_embedding_model(pool, version_id).await?;
+    let mut job = crate::WikiJob::from_pool(pool, version_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    job.versions.entry(version_id).or_insert_with(|| {
+        let mut version = crate::ProductVersion::new(Uuid::nil(), "v".into());
+        version.id = version_id;
+        version.wiki_enabled = true;
+        version
+    });
+    if let Some(version) = job.versions.get_mut(&version_id) {
+        version.embedding_model_id = frozen;
+    }
+    Ok(job)
+}
+
 async fn run_wiki_ingest_locked(
     pool: &PgPool,
     version_id: Uuid,
@@ -389,19 +408,7 @@ async fn run_wiki_ingest_locked(
     if !matches!(operation, crate::wiki::OP_INGEST | crate::wiki::OP_RETRACT) {
         return Err("invalid closed Wiki ingest operation".into());
     }
-    let frozen = crate::freeze_version_embedding_model(pool, version_id).await?;
-    let mut job = crate::WikiJob::from_pool(pool, version_id)
-        .await
-        .map_err(|error| error.to_string())?;
-    job.versions.entry(version_id).or_insert_with(|| {
-        let mut version = crate::ProductVersion::new(Uuid::nil(), "v".into());
-        version.id = version_id;
-        version.wiki_enabled = true;
-        version
-    });
-    if let Some(version) = job.versions.get_mut(&version_id) {
-        version.embedding_model_id = frozen;
-    }
+    let mut job = load_wiki_job(pool, version_id).await?;
     job.documents.entry(document_id).or_insert_with(|| {
         let mut document = crate::Document::new(
             version_id,
@@ -469,19 +476,7 @@ async fn run_wiki_finalize_locked(
     document_id: Uuid,
     attempt: i32,
 ) -> Result<(), String> {
-    let frozen = crate::freeze_version_embedding_model(pool, version_id).await?;
-    let mut job = crate::WikiJob::from_pool(pool, version_id)
-        .await
-        .map_err(|error| error.to_string())?;
-    job.versions.entry(version_id).or_insert_with(|| {
-        let mut version = crate::ProductVersion::new(Uuid::nil(), "v".into());
-        version.id = version_id;
-        version.wiki_enabled = true;
-        version
-    });
-    if let Some(version) = job.versions.get_mut(&version_id) {
-        version.embedding_model_id = frozen;
-    }
+    let mut job = load_wiki_job(pool, version_id).await?;
     let before_pages = job.wiki.clone();
     let before_folders = job.wiki_folders.clone();
     crate::wiki::enqueue_finalize_op_on_job(
