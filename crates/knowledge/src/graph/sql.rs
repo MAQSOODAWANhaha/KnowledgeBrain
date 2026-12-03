@@ -92,6 +92,76 @@ pub struct PgGraphHit {
     pub tag_slugs: Vec<String>,
 }
 
+/// Enabled, index-ready graph names in one version. `$1` version, `$2` query,
+/// `$3` limit, `$4` tag ids (empty means every document). A node with no
+/// remaining chunk still yields the nil chunk id and empty text.
+const GRAPH_HITS_SQL: &str = "\
+SELECT n.name, n.document_id, d.title,
+       COALESCE(c.id, '00000000-0000-0000-0000-000000000000'::uuid) AS chunk_id,
+       COALESCE(c.content, '') AS content,
+       COALESCE(c.start_offset, 0) AS start_at,
+       COALESCE(c.end_offset, 0) AS end_at,
+       p.id AS product_id, p.kind AS product_kind,
+       pv.id AS version_id, pv.label AS version_label,
+       COALESCE(p.current_version_id = pv.id, false) AS is_current,
+       COALESCE((
+           SELECT array_agg(dt.tag_id)
+           FROM knowledge_document_tags dt WHERE dt.document_id = d.id
+       ), ARRAY[]::uuid[]) AS tag_ids,
+       COALESCE((
+           SELECT array_agg(t.slug)
+           FROM knowledge_document_tags dt
+           JOIN knowledge_tags t ON t.id = dt.tag_id
+           WHERE dt.document_id = d.id
+       ), ARRAY[]::text[]) AS tag_slugs
+  FROM knowledge_graph_nodes n
+  JOIN knowledge_documents d ON d.id = n.document_id
+  JOIN knowledge_product_versions pv ON pv.id = n.product_version_id
+  JOIN knowledge_products p ON p.id = pv.product_id
+  LEFT JOIN LATERAL (
+      SELECT id, content, start_offset, end_offset
+      FROM knowledge_chunks
+      WHERE id = ANY(n.chunk_ids)
+      LIMIT 1
+  ) c ON true
+ WHERE n.product_version_id = $1
+   AND d.deleted_at IS NULL
+   AND d.enable_status = 'enabled'
+   AND d.index_ready
+   AND d.parse_status NOT IN ('deleting', 'deleted', 'cancelled')
+   AND n.generation = d.active_generation
+   AND (
+        n.name ILIKE '%' || $2 || '%'
+        OR $2 ILIKE '%' || n.name || '%'
+   )
+   AND (
+        cardinality($4::uuid[]) = 0
+        OR EXISTS (
+            SELECT 1 FROM knowledge_document_tags dt
+            WHERE dt.document_id = d.id AND dt.tag_id = ANY($4)
+        )
+   )
+ LIMIT $3";
+
+fn graph_hit_from_row(row: &sqlx::postgres::PgRow) -> Result<PgGraphHit, sqlx::Error> {
+    Ok(PgGraphHit {
+        name: row.try_get("name")?,
+        document_id: row.try_get("document_id")?,
+        document_title: row.try_get("title")?,
+        chunk_id: row.try_get("chunk_id")?,
+        content: row.try_get("content")?,
+        start_at: row.try_get("start_at")?,
+        end_at: row.try_get("end_at")?,
+        product_id: row.try_get("product_id")?,
+        product_kind: row.try_get("product_kind")?,
+        version_id: row.try_get("version_id")?,
+        version_label: row.try_get("version_label")?,
+        is_current: row.try_get("is_current")?,
+        tag_ids: row.try_get("tag_ids").unwrap_or_default(),
+        tag_slugs: row.try_get("tag_slugs").unwrap_or_default(),
+    })
+}
+
 pub async fn graph_hits_pg(
     pool: &PgPool,
     version_id: Uuid,
@@ -99,76 +169,14 @@ pub async fn graph_hits_pg(
     limit: i64,
     tag_ids: &[Uuid],
 ) -> Result<Vec<PgGraphHit>, sqlx::Error> {
-    let rows = sqlx::query(
-        "SELECT n.name, n.document_id, d.title,
-                COALESCE(c.id, '00000000-0000-0000-0000-000000000000'::uuid) AS chunk_id,
-                COALESCE(c.content, '') AS content,
-                COALESCE(c.start_offset, 0) AS start_at,
-                COALESCE(c.end_offset, 0) AS end_at,
-                p.id AS product_id, p.kind AS product_kind,
-                pv.id AS version_id, pv.label AS version_label,
-                COALESCE(p.current_version_id = pv.id, false) AS is_current,
-                COALESCE((
-                    SELECT array_agg(dt.tag_id)
-                    FROM knowledge_document_tags dt WHERE dt.document_id = d.id
-                ), ARRAY[]::uuid[]) AS tag_ids,
-                COALESCE((
-                    SELECT array_agg(t.slug)
-                    FROM knowledge_document_tags dt
-                    JOIN knowledge_tags t ON t.id = dt.tag_id
-                    WHERE dt.document_id = d.id
-                ), ARRAY[]::text[]) AS tag_slugs
-         FROM knowledge_graph_nodes n
-         JOIN knowledge_documents d ON d.id = n.document_id
-         JOIN knowledge_product_versions pv ON pv.id = n.product_version_id
-         JOIN knowledge_products p ON p.id = pv.product_id
-         LEFT JOIN LATERAL (
-            SELECT id, content, start_offset, end_offset
-            FROM knowledge_chunks
-            WHERE id = ANY(n.chunk_ids)
-            LIMIT 1
-         ) c ON true
-         WHERE n.product_version_id = $1
-           AND d.deleted_at IS NULL AND d.enable_status='enabled' AND d.index_ready AND d.parse_status NOT IN ('deleting','deleted','cancelled') AND n.generation=d.active_generation
-           AND (
-                n.name ILIKE '%' || $2 || '%'
-                OR $2 ILIKE '%' || n.name || '%'
-           )
-           AND (
-                cardinality($4::uuid[]) = 0
-                OR EXISTS (
-                    SELECT 1 FROM knowledge_document_tags dt
-                    WHERE dt.document_id = d.id AND dt.tag_id = ANY($4)
-                )
-           )
-         LIMIT $3",
-    )
-    .bind(version_id)
-    .bind(query)
-    .bind(limit)
-    .bind(tag_ids)
-    .fetch_all(pool)
-    .await?;
-    let mut out = Vec::new();
-    for r in rows {
-        out.push(PgGraphHit {
-            name: r.try_get("name")?,
-            document_id: r.try_get("document_id")?,
-            document_title: r.try_get("title")?,
-            chunk_id: r.try_get("chunk_id")?,
-            content: r.try_get("content")?,
-            start_at: r.try_get("start_at")?,
-            end_at: r.try_get("end_at")?,
-            product_id: r.try_get("product_id")?,
-            product_kind: r.try_get("product_kind")?,
-            version_id: r.try_get("version_id")?,
-            version_label: r.try_get("version_label")?,
-            is_current: r.try_get("is_current")?,
-            tag_ids: r.try_get("tag_ids").unwrap_or_default(),
-            tag_slugs: r.try_get("tag_slugs").unwrap_or_default(),
-        });
-    }
-    Ok(out)
+    let rows = sqlx::query(GRAPH_HITS_SQL)
+        .bind(version_id)
+        .bind(query)
+        .bind(limit)
+        .bind(tag_ids)
+        .fetch_all(pool)
+        .await?;
+    rows.iter().map(graph_hit_from_row).collect()
 }
 
 pub async fn load_graph_for_document(
