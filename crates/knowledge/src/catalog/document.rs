@@ -546,14 +546,16 @@ pub async fn document_parse_status(
         .await
 }
 
-pub async fn mark_reparse_queued(pool: &PgPool, document_id: Uuid) -> Result<i32, sqlx::Error> {
-    commit_document_update(pool, document_id, async move |tx| {
-        sqlx::query_scalar(
+/// Requeue a live document as pending, disabled, and not index-ready.
+/// `$attempt` is the SQL expression for the new attempt. Deleting and deleted
+/// rows are left alone, so a missing row fails the statement.
+macro_rules! requeue_document_sql {
+    ($attempt:literal) => {
+        concat!(
             "UPDATE knowledge_documents SET
-            attempt = CASE
-                WHEN parse_status='pending' AND enable_status='disabled' THEN attempt
-                ELSE attempt+1
-            END,
+            attempt = ",
+            $attempt,
+            ",
             parse_status = 'pending',
             enable_status = 'disabled',
             index_ready = false,
@@ -561,8 +563,17 @@ pub async fn mark_reparse_queued(pool: &PgPool, document_id: Uuid) -> Result<i32
             error_message = '',
             updated_at = now()
          WHERE id = $1 AND deleted_at IS NULL AND parse_status NOT IN ('deleting','deleted')
-         RETURNING attempt",
+         RETURNING attempt"
         )
+    };
+}
+
+/// An attempt that is already pending and disabled is not incremented again.
+pub async fn mark_reparse_queued(pool: &PgPool, document_id: Uuid) -> Result<i32, sqlx::Error> {
+    commit_document_update(pool, document_id, async move |tx| {
+        sqlx::query_scalar(requeue_document_sql!(
+            "CASE WHEN parse_status='pending' AND enable_status='disabled' THEN attempt ELSE attempt+1 END"
+        ))
         .bind(document_id)
         .fetch_one(&mut **tx)
         .await
@@ -701,23 +712,13 @@ pub async fn set_document_description(
     Ok(())
 }
 
+/// Always advance the attempt, then apply the same pending reset as a reparse.
 pub async fn bump_document_attempt(pool: &PgPool, document_id: Uuid) -> Result<i32, sqlx::Error> {
     commit_document_update(pool, document_id, async move |tx| {
-        sqlx::query_scalar(
-            "UPDATE knowledge_documents SET
-            attempt = attempt + 1,
-            parse_status = 'pending',
-            enable_status = 'disabled',
-            index_ready = false,
-            pending_subtasks_count = 0,
-            error_message = '',
-            updated_at = now()
-         WHERE id = $1 AND deleted_at IS NULL AND parse_status NOT IN ('deleting','deleted')
-         RETURNING attempt",
-        )
-        .bind(document_id)
-        .fetch_one(&mut **tx)
-        .await
+        sqlx::query_scalar(requeue_document_sql!("attempt + 1"))
+            .bind(document_id)
+            .fetch_one(&mut **tx)
+            .await
     })
     .await
 }
