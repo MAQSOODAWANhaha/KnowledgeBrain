@@ -546,46 +546,93 @@ pub async fn cancel_active_docs_for_versions(
     Ok(ids.len() as u64)
 }
 
-/// Fail pending/processing/finalizing rows whose last heartbeat
-/// (span finished/started, else `updated_at`) is older than `stale_secs`.
+/// Fail `processing` and `finalizing` rows with no live outbox job whose last
+/// heartbeat (span finished or started, else `updated_at`) is older than `stale_secs`.
 pub async fn housekeep_documents(pool: &PgPool, stale_secs: i64) -> Result<u64, sqlx::Error> {
-    let msg = format!("task stuck in processing > {stale_secs}s, recovered by housekeeping");
     let mut tx = pool.begin().await?;
-    let ids: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT d.id FROM knowledge_documents d WHERE d.parse_status IN ('processing', 'finalizing')
-           AND NOT EXISTS(SELECT 1 FROM knowledge_job_outbox o WHERE o.document_id=d.id AND o.attempt=d.attempt AND o.state IN ('pending','published'))
-           AND COALESCE(
-                 (SELECT MAX(COALESCE(finished_at, started_at))
-                    FROM knowledge_document_processing_spans s
-                   WHERE s.document_id = d.id),
-                 d.updated_at
-               ) < now() - make_interval(secs => $1::double precision)
-         ORDER BY d.id FOR UPDATE",
-    )
-    .bind(stale_secs)
-    .fetch_all(&mut *tx)
-    .await?;
+    let ids = stale_processing_ids(&mut tx, stale_secs).await?;
+    let message = format!("task stuck in processing > {stale_secs}s, recovered by housekeeping");
     for id in &ids {
-        let before = crate::workflow::capture_document_state(&mut tx, *id).await?;
-        sqlx::query("UPDATE knowledge_documents SET parse_status='failed',error_message=$2,pending_subtasks_count=0,updated_at=now() WHERE id=$1")
-            .bind(id).bind(&msg).execute(&mut *tx).await?;
-        crate::workflow::record_document_change(&mut tx, *id, before).await?;
+        fail_housekept_document(&mut tx, *id, &message).await?;
     }
     if !ids.is_empty() {
-        sqlx::query(
-            "UPDATE knowledge_document_processing_spans
-             SET status = 'failed', finished_at = COALESCE(finished_at, now()),
-                 duration_ms = COALESCE(duration_ms, 0)
-             WHERE document_id = ANY($1)
-               AND attempt=(SELECT attempt FROM knowledge_documents WHERE id=knowledge_document_processing_spans.document_id)
-               AND status IN ('running', 'pending')",
-        )
-        .bind(&ids)
-        .execute(&mut *tx)
-        .await?;
+        fail_open_processing_spans(&mut tx, &ids).await?;
     }
     tx.commit().await?;
     Ok(ids.len() as u64)
+}
+
+/// Locked in id order. A pending or published outbox row for the same attempt
+/// is still working, so housekeeping leaves that document alone.
+async fn stale_processing_ids(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    stale_secs: i64,
+) -> Result<Vec<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT d.id FROM knowledge_documents d
+          WHERE d.parse_status IN ('processing', 'finalizing')
+            AND NOT EXISTS (
+                SELECT 1 FROM knowledge_job_outbox o
+                 WHERE o.document_id = d.id
+                   AND o.attempt = d.attempt
+                   AND o.state IN ('pending', 'published')
+            )
+            AND COALESCE(
+                  (SELECT MAX(COALESCE(finished_at, started_at))
+                     FROM knowledge_document_processing_spans s
+                    WHERE s.document_id = d.id),
+                  d.updated_at
+                ) < now() - make_interval(secs => $1::double precision)
+          ORDER BY d.id
+          FOR UPDATE",
+    )
+    .bind(stale_secs)
+    .fetch_all(&mut **tx)
+    .await
+}
+
+async fn fail_housekept_document(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    document_id: Uuid,
+    message: &str,
+) -> Result<(), sqlx::Error> {
+    let before = crate::workflow::capture_document_state(&mut *tx, document_id).await?;
+    sqlx::query(
+        "UPDATE knowledge_documents
+            SET parse_status = 'failed',
+                error_message = $2,
+                pending_subtasks_count = 0,
+                updated_at = now()
+          WHERE id = $1",
+    )
+    .bind(document_id)
+    .bind(message)
+    .execute(&mut **tx)
+    .await?;
+    crate::workflow::record_document_change(&mut *tx, document_id, before).await
+}
+
+/// Open spans of the current attempt. A finished span keeps its own end time.
+async fn fail_open_processing_spans(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    document_ids: &[Uuid],
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE knowledge_document_processing_spans
+            SET status = 'failed',
+                finished_at = COALESCE(finished_at, now()),
+                duration_ms = COALESCE(duration_ms, 0)
+          WHERE document_id = ANY($1)
+            AND attempt = (
+                SELECT attempt FROM knowledge_documents
+                 WHERE id = knowledge_document_processing_spans.document_id
+            )
+            AND status IN ('running', 'pending')",
+    )
+    .bind(document_ids)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 pub async fn set_document_description(
