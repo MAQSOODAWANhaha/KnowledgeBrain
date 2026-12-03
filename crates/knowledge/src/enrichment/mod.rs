@@ -692,6 +692,42 @@ fn truncate_key(key: &str) -> &str {
     }
 }
 
+/// JPEG, PNG, GIF, and WebP are the only images a VLM call accepts.
+fn closed_vlm_media(media_type: &str) -> bool {
+    matches!(
+        media_type,
+        "image/jpeg" | "image/png" | "image/gif" | "image/webp"
+    )
+}
+
+/// `data:` URL for bytes the caller already classified.
+fn inline_image_data_url(media_type: &str, image_bytes: &[u8]) -> String {
+    format!(
+        "data:{media_type};base64,{}",
+        base64::Engine::encode(&base64::engine::general_purpose::STANDARD, image_bytes)
+    )
+}
+
+struct OcrRegionBudget {
+    depth: u32,
+    calls: usize,
+}
+
+/// Depth defaults to 2 and never exceeds 6. Calls default to 8 and stay in 1..=64.
+fn ocr_region_budget() -> OcrRegionBudget {
+    let depth = std::env::var("KNOWLEDGEBRAIN_OCR_MAX_REGION_DEPTH")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(2)
+        .min(6);
+    let calls = std::env::var("KNOWLEDGEBRAIN_OCR_MAX_REGION_CALLS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(8)
+        .clamp(1, 64);
+    OcrRegionBudget { depth, calls }
+}
+
 /// One cancellation-safe OCR + caption operation for a caller-owned image.
 /// Each prompt performs exactly one physical HTTP attempt with no hidden retry.
 pub async fn describe_image_bytes_once_async(
@@ -704,19 +740,13 @@ pub async fn describe_image_bytes_once_async(
     if image_bytes.is_empty() {
         return Err(ChatTransportError::Response("image bytes are empty".into()));
     }
-    if !matches!(
-        media_type,
-        "image/jpeg" | "image/png" | "image/gif" | "image/webp"
-    ) {
+    if !closed_vlm_media(media_type) {
         return Err(ChatTransportError::Response(
             "image media type is outside the closed VLM allowlist".into(),
         ));
     }
     let config = platform::vlm_config().map_err(ChatTransportError::Response)?;
-    let image_url = format!(
-        "data:{media_type};base64,{}",
-        base64::Engine::encode(&base64::engine::general_purpose::STANDARD, image_bytes)
-    );
+    let image_url = inline_image_data_url(media_type, image_bytes);
     async fn complete(
         config: &platform::VisionModelConfig,
         image_url: &str,
@@ -828,8 +858,7 @@ fn image_data_url(image_key: &str) -> Result<String, String> {
         Some(0x52) => "image/webp",
         _ => "image/jpeg",
     };
-    let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes);
-    Ok(format!("data:{mime};base64,{b64}"))
+    Ok(inline_image_data_url(mime, &bytes))
 }
 
 fn vlm_complete(base: &str, prompt: &str, image_key: &str) -> Result<String, String> {
@@ -927,21 +956,13 @@ pub async fn literal_ocr_bytes_once_async(
     image_source_type: &str,
 ) -> Result<crate::models::ChatTurn, crate::models::ChatTransportError> {
     use crate::models::ChatTransportError;
-    if image_bytes.is_empty()
-        || !matches!(
-            media_type,
-            "image/jpeg" | "image/png" | "image/gif" | "image/webp"
-        )
-    {
+    if image_bytes.is_empty() || !closed_vlm_media(media_type) {
         return Err(ChatTransportError::Response(
             "invalid OCR image media".into(),
         ));
     }
     let config = platform::vlm_config().map_err(ChatTransportError::Response)?;
-    let image_url = format!(
-        "data:{media_type};base64,{}",
-        base64::Engine::encode(&base64::engine::general_purpose::STANDARD, image_bytes)
-    );
+    let image_url = inline_image_data_url(media_type, image_bytes);
     literal_ocr_with_config(
         &config,
         ocr_prompt(image_source_type),
@@ -975,35 +996,28 @@ fn recognize_image_regions(image_key: &str, prompt: &str) -> Result<regions::Rec
     let bytes = platform::read_blob(hash).map_err(|e| e.to_string())?;
     let image = oriented_image::decode(&bytes, image::Limits::default())
         .map_err(|e| format!("decode OCR image: {e}"))?;
-    let depth = std::env::var("KNOWLEDGEBRAIN_OCR_MAX_REGION_DEPTH")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(2)
-        .min(6);
-    let calls = std::env::var("KNOWLEDGEBRAIN_OCR_MAX_REGION_CALLS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(8)
-        .clamp(1, 64);
+    let budget = ocr_region_budget();
     tokio::task::block_in_place(|| {
-        Ok(regions::recognize(&image, depth, calls, |bytes| {
-            let config = platform::vlm_config()?;
-            let url = format!(
-                "data:image/png;base64,{}",
-                base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes)
-            );
-            let body = vlm_request_body(&config, prompt, &url, ocr_output_token_budget())?;
-            let turn = crate::models::chat_complete_text_once(
-                &chat::completions_url_for_vlm(&config.base_url),
-                &config.api_key,
-                body,
-                std::time::Duration::from_secs(180),
-            )?;
-            if turn.finish_reason != "stop" || !turn.tool_calls.is_empty() {
-                return Err(format!("incomplete OCR: {}", turn.finish_reason));
-            }
-            Ok(turn.content)
-        }))
+        Ok(regions::recognize(
+            &image,
+            budget.depth,
+            budget.calls,
+            |bytes| {
+                let config = platform::vlm_config()?;
+                let url = inline_image_data_url("image/png", bytes);
+                let body = vlm_request_body(&config, prompt, &url, ocr_output_token_budget())?;
+                let turn = crate::models::chat_complete_text_once(
+                    &chat::completions_url_for_vlm(&config.base_url),
+                    &config.api_key,
+                    body,
+                    std::time::Duration::from_secs(180),
+                )?;
+                if turn.finish_reason != "stop" || !turn.tool_calls.is_empty() {
+                    return Err(format!("incomplete OCR: {}", turn.finish_reason));
+                }
+                Ok(turn.content)
+            },
+        ))
     })
 }
 
@@ -1017,28 +1031,16 @@ pub async fn literal_ocr_regions_async(
     image_source_type: &str,
 ) -> Result<OcrRecognition, crate::models::ChatTransportError> {
     use crate::models::ChatTransportError;
-    if !matches!(
-        media_type,
-        "image/jpeg" | "image/png" | "image/gif" | "image/webp"
-    ) {
+    if !closed_vlm_media(media_type) {
         return Err(ChatTransportError::Response(
             "invalid OCR image media".into(),
         ));
     }
     let image = oriented_image::decode(image_bytes, image::Limits::default())
         .map_err(|e| ChatTransportError::Response(format!("decode OCR image: {e}")))?;
-    let depth = std::env::var("KNOWLEDGEBRAIN_OCR_MAX_REGION_DEPTH")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(2)
-        .min(6);
-    let calls = std::env::var("KNOWLEDGEBRAIN_OCR_MAX_REGION_CALLS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(8)
-        .clamp(1, 64);
+    let budget = ocr_region_budget();
     Ok(
-        regions::recognize_async(&image, depth, calls, |bytes| async move {
+        regions::recognize_async(&image, budget.depth, budget.calls, |bytes| async move {
             literal_ocr_bytes_once_async(&bytes, "image/png", image_source_type)
                 .await
                 .map(|turn| turn.content)
