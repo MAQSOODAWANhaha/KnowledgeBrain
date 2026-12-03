@@ -1642,6 +1642,9 @@ fn upsert_system_page(
     index_wiki_page(store, version_id, Uuid::nil(), slug, title, content);
 }
 
+/// Citing pages become stale retractions. Other documents that still cite those
+/// pages are mapped again, but only onto slugs this deletion touched. No
+/// document id returns no updates.
 fn retract_document_updates(
     store: &mut WikiJob,
     version_id: Uuid,
@@ -1650,57 +1653,19 @@ fn retract_document_updates(
     let Some(document_id) = op.document_id else {
         return Ok(Vec::new());
     };
-    let affected_pages: Vec<WikiPage> = store
-        .wiki
-        .values()
-        .filter(|page| {
-            page.product_version_id == version_id && page.source_refs.contains(&document_id)
-        })
-        .cloned()
-        .collect();
-    let affected_slugs: std::collections::HashSet<String> = affected_pages
-        .iter()
-        .map(|page| page.slug.clone())
-        .collect();
-    let mut survivor_documents = std::collections::HashSet::new();
-    for page in &affected_pages {
-        survivor_documents.extend(
-            page.source_refs
-                .iter()
-                .copied()
-                .filter(|source| *source != document_id),
-        );
-    }
-    let deleted_title = store
-        .documents
-        .get(&document_id)
-        .map(|document| document.title.clone())
-        .unwrap_or_else(|| op.title.clone());
-    let deleted_content = affected_pages
-        .iter()
-        .filter(|page| page.page_type == PAGE_SUMMARY)
-        .map(|page| page.content.clone())
-        .next()
-        .unwrap_or_default();
+    let affected = pages_citing_document(store, version_id, document_id);
+    let affected_slugs: std::collections::HashSet<String> =
+        affected.iter().map(|page| page.slug.clone()).collect();
+    let deleted_title = stored_document_title(store, document_id, &op.title);
+    let deleted_summary = first_summary_content(&affected);
     let subject = SlugSubject {
         document_id,
         doc_title: &deleted_title,
         language: "",
         doc_summary: "",
     };
-    let mut updates = affected_pages
-        .iter()
-        .map(|page| {
-            SlugUpdate::retraction(
-                subject,
-                page.slug.clone(),
-                "retractStale",
-                &page.title,
-                deleted_content.clone(),
-            )
-        })
-        .collect::<Vec<_>>();
-    for survivor in survivor_documents {
+    let mut updates = stale_page_retractions(&affected, subject, &deleted_summary);
+    for survivor in other_citing_documents(&affected, document_id) {
         updates.extend(
             map_document(store, version_id, survivor)?
                 .into_iter()
@@ -1708,6 +1673,72 @@ fn retract_document_updates(
         );
     }
     Ok(updates)
+}
+
+fn pages_citing_document(store: &WikiJob, version_id: Uuid, document_id: Uuid) -> Vec<WikiPage> {
+    store
+        .wiki
+        .values()
+        .filter(|page| {
+            page.product_version_id == version_id && page.source_refs.contains(&document_id)
+        })
+        .cloned()
+        .collect()
+}
+
+/// The stored document title wins. A missing document keeps the operation title.
+fn stored_document_title(store: &WikiJob, document_id: Uuid, fallback: &str) -> String {
+    store
+        .documents
+        .get(&document_id)
+        .map(|document| document.title.clone())
+        .unwrap_or_else(|| fallback.to_string())
+}
+
+/// The first summary page body is the shared retraction text.
+fn first_summary_content(pages: &[WikiPage]) -> String {
+    pages
+        .iter()
+        .filter(|page| page.page_type == PAGE_SUMMARY)
+        .map(|page| page.content.clone())
+        .next()
+        .unwrap_or_default()
+}
+
+fn stale_page_retractions(
+    pages: &[WikiPage],
+    subject: SlugSubject<'_>,
+    summary: &str,
+) -> Vec<SlugUpdate> {
+    pages
+        .iter()
+        .map(|page| {
+            SlugUpdate::retraction(
+                subject,
+                page.slug.clone(),
+                "retractStale",
+                &page.title,
+                summary.to_string(),
+            )
+        })
+        .collect()
+}
+
+/// Documents that still cite an affected page, excluding the one being retracted.
+fn other_citing_documents(
+    pages: &[WikiPage],
+    document_id: Uuid,
+) -> std::collections::HashSet<Uuid> {
+    let mut survivors = std::collections::HashSet::new();
+    for page in pages {
+        survivors.extend(
+            page.source_refs
+                .iter()
+                .copied()
+                .filter(|source| *source != document_id),
+        );
+    }
+    survivors
 }
 
 fn reduce_slug(store: &mut WikiJob, version_id: Uuid, op: &WikiPendingOp) -> Result<(), String> {
