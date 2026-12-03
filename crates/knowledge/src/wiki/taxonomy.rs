@@ -734,32 +734,38 @@ pub fn norm_item_name(s: &str) -> String {
 
 pub fn dedup_candidates(items: Vec<Candidate>) -> Vec<Candidate> {
     let mut out: Vec<Candidate> = Vec::new();
-    for it in items {
-        if let Some(ex) = out
+    for incoming in items {
+        if let Some(existing) = out
             .iter_mut()
-            .find(|e| norm_item_name(&e.title) == norm_item_name(&it.title))
+            .find(|candidate| norm_item_name(&candidate.title) == norm_item_name(&incoming.title))
         {
-            for a in it.aliases {
-                if !ex.aliases.iter().any(|x| x == &a) {
-                    ex.aliases.push(a);
-                }
-            }
-            for r in it.source_refs {
-                if !ex.source_refs.contains(&r) {
-                    ex.source_refs.push(r);
-                }
-            }
-            if ex.about.len() < it.about.len() {
-                ex.about = it.about;
-            }
-            if ex.details.len() < it.details.len() {
-                ex.details = it.details;
-            }
+            merge_same_title(existing, incoming);
         } else {
-            out.push(it);
+            out.push(incoming);
         }
     }
     out
+}
+
+/// The first title, slug, and page type stay. Aliases and source refs are
+/// appended once. A longer about or details replaces the shorter text.
+fn merge_same_title(existing: &mut Candidate, incoming: Candidate) {
+    for alias in incoming.aliases {
+        if !existing.aliases.iter().any(|kept| kept == &alias) {
+            existing.aliases.push(alias);
+        }
+    }
+    for source in incoming.source_refs {
+        if !existing.source_refs.contains(&source) {
+            existing.source_refs.push(source);
+        }
+    }
+    if existing.about.len() < incoming.about.len() {
+        existing.about = incoming.about;
+    }
+    if existing.details.len() < incoming.details.len() {
+        existing.details = incoming.details;
+    }
 }
 
 pub fn collect_text_chunks(store: &crate::WikiJob, document_id: Uuid) -> Vec<Chunk> {
