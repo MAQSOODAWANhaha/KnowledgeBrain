@@ -512,35 +512,51 @@ fn copy_rendering(
     attempt: i32,
     kind: &str,
 ) -> Result<bool, String> {
-    let source = format!("{digest}.{}.{}", source.document_id, source.generation);
-    let target = format!("{digest}.{target}.{attempt}");
-    let manual = matches!(kind, "manual" | "passage");
-    let md = match platform::read_blob(&format!("{source}.md")) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e.to_string()),
+    let source_prefix = format!("{digest}.{}.{}", source.document_id, source.generation);
+    let target_prefix = format!("{digest}.{target}.{attempt}");
+    let Some(markdown) = read_rendering_blob(&format!("{source_prefix}.md"))? else {
+        return Ok(false);
     };
-    let manifest = match platform::read_blob(&format!("{source}.manifest.json")) {
-        Ok(bytes) => Some(bytes),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && manual => None,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e.to_string()),
-    };
-    if let Some(bytes) = manifest {
-        let Ok(manifest) = serde_json::from_slice::<crate::ingest::ParseManifest>(&bytes) else {
-            return Ok(false);
-        };
-        let Ok(text) = std::str::from_utf8(&md) else {
-            return Ok(false);
-        };
-        if manifest.verify(text, digest, kind != "url").is_err() {
+    let manifest = read_rendering_blob(&format!("{source_prefix}.manifest.json"))?;
+    if manifest.is_none() && !rendering_without_manifest(kind) {
+        return Ok(false);
+    }
+    if let Some(bytes) = &manifest {
+        if !manifest_matches_markdown(bytes, &markdown, digest, kind) {
             return Ok(false);
         }
-        platform::write_blob(&format!("{target}.manifest.json"), &bytes)
-            .map_err(|e| e.to_string())?;
+        platform::write_blob(&format!("{target_prefix}.manifest.json"), bytes)
+            .map_err(|error| error.to_string())?;
     }
-    platform::write_blob(&format!("{target}.md"), &md).map_err(|e| e.to_string())?;
+    platform::write_blob(&format!("{target_prefix}.md"), &markdown)
+        .map_err(|error| error.to_string())?;
     Ok(true)
+}
+
+/// `Ok(None)` is an absent blob. Every other read failure stays an error.
+fn read_rendering_blob(key: &str) -> Result<Option<Vec<u8>>, String> {
+    match platform::read_blob(key) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// Manual and passage documents may be copied with markdown alone.
+fn rendering_without_manifest(kind: &str) -> bool {
+    matches!(kind, "manual" | "passage")
+}
+
+/// An unreadable or mismatched manifest is not an error. The caller schedules
+/// conversion instead of writing one side of the pair.
+fn manifest_matches_markdown(bytes: &[u8], markdown: &[u8], digest: &str, kind: &str) -> bool {
+    let Ok(manifest) = serde_json::from_slice::<crate::ingest::ParseManifest>(bytes) else {
+        return false;
+    };
+    let Ok(text) = std::str::from_utf8(markdown) else {
+        return false;
+    };
+    manifest.verify(text, digest, kind != "url").is_ok()
 }
 
 #[cfg(test)]
