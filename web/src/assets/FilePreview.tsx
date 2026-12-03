@@ -67,18 +67,75 @@ async function renderPdf(blob: Blob, el: HTMLElement, cancelled: () => boolean) 
   }
 }
 
+function previewHost(el: HTMLElement | null): HTMLElement {
+  if (!el) throw new Error("预览容器未就绪");
+  return el;
+}
+
+/** Full size, scaled to the preview width, on the same host as the PDF pages. */
+function mountImage(blobUrl: string, fileName: string, el: HTMLElement) {
+  const image = document.createElement("img");
+  image.src = blobUrl;
+  image.alt = fileName;
+  image.style.maxWidth = "100%";
+  image.style.display = "block";
+  image.style.margin = "0 auto";
+  el.appendChild(image);
+}
+
+async function renderDocx(blob: Blob, el: HTMLElement | null, cancelled: () => boolean) {
+  const { renderAsync } = await import("docx-preview");
+  if (cancelled()) return;
+  await renderAsync(blob, previewHost(el), undefined, {
+    className: "docx-preview-wrapper",
+    inWrapper: true,
+    breakPages: true,
+    useBase64URL: true,
+  });
+}
+
+type PptxPreview = {
+  preview: (file: ArrayBuffer) => Promise<unknown>;
+  destroy: () => void;
+};
+
+async function openPptx(el: HTMLElement | null, cancelled: () => boolean): Promise<PptxPreview | null> {
+  const { init } = await import("pptx-preview");
+  if (cancelled()) return null;
+  const host = previewHost(el);
+  const width = Math.max(640, Math.min(host.parentElement?.clientWidth || host.clientWidth || 960, 1100));
+  const height = Math.round(width * 0.5625);
+  return init(host, { width, height, mode: "list" });
+}
+
+type SheetGrid = { name: string; rows: string[][] };
+
+async function excelSheets(blob: Blob, fileName: string): Promise<SheetGrid[]> {
+  const XLSX = await import("xlsx");
+  const buf = await blob.arrayBuffer();
+  const workbook = fileName.toLowerCase().endsWith(".csv")
+    ? XLSX.read(await blob.text(), { type: "string" })
+    : XLSX.read(buf, { type: "array" });
+  return workbook.SheetNames.map((name) => ({
+    name,
+    rows: (XLSX.utils.sheet_to_json(workbook.Sheets[name], { header: 1, defval: "" }) as unknown[][]).map((row) =>
+      row.map((cell) => (cell == null ? "" : String(cell))),
+    ),
+  }));
+}
+
 export function FilePreview({ fileName, objectKey }: { fileName: string; objectKey: string }) {
   const kind = kindOf(fileName);
   const host = useRef<HTMLElement>(null);
   const [text, setText] = useState("");
-  const [sheets, setSheets] = useState<{ name: string; rows: string[][] }[]>([]);
+  const [sheets, setSheets] = useState<SheetGrid[]>([]);
   const [err, setErr] = useState("");
   const [busy, setBusy] = useState(true);
 
   useEffect(() => {
     let dead = false;
     let blobUrl: string | null = null;
-    let pptx: { preview: (file: ArrayBuffer) => Promise<unknown>; destroy: () => void } | null = null;
+    let pptx: PptxPreview | null = null;
     setBusy(true);
     setErr("");
     setText("");
@@ -93,52 +150,20 @@ export function FilePreview({ fileName, objectKey }: { fileName: string; objectK
         const blob = await fetchBlob(objectKey);
         if (dead) return;
         if (kind === "pdf") {
-          const el = host.current;
-          if (!el) throw new Error("预览容器未就绪");
-          await renderPdf(blob, el, () => dead);
+          await renderPdf(blob, previewHost(host.current), () => dead);
         } else if (kind === "image") {
-          // Rendered into the host like the PDF pages: full size, scaled to the preview width.
-          const el = host.current;
-          if (!el) throw new Error("预览容器未就绪");
+          const el = previewHost(host.current);
           blobUrl = URL.createObjectURL(blob);
-          const image = document.createElement("img");
-          image.src = blobUrl; image.alt = fileName;
-          image.style.maxWidth = "100%"; image.style.display = "block"; image.style.margin = "0 auto";
-          el.appendChild(image);
+          mountImage(blobUrl, fileName, el);
         } else if (kind === "docx") {
-          const { renderAsync } = await import("docx-preview");
-          if (dead) return;
-          const el = host.current;
-          if (!el) throw new Error("预览容器未就绪");
-          await renderAsync(blob, el, undefined, {
-            className: "docx-preview-wrapper",
-            inWrapper: true,
-            breakPages: true,
-            useBase64URL: true,
-          });
+          await renderDocx(blob, host.current, () => dead);
         } else if (kind === "pptx") {
-          const { init } = await import("pptx-preview");
-          if (dead) return;
-          const el = host.current;
-          if (!el) throw new Error("预览容器未就绪");
-          const width = Math.max(640, Math.min(el.parentElement?.clientWidth || el.clientWidth || 960, 1100));
-          const height = Math.round(width * 0.5625);
-          pptx = init(el, { width, height, mode: "list" });
-          await pptx.preview(await blob.arrayBuffer());
+          const opened = await openPptx(host.current, () => dead);
+          if (!opened) return;
+          pptx = opened;
+          await opened.preview(await blob.arrayBuffer());
         } else if (kind === "excel") {
-          const XLSX = await import("xlsx");
-          const buf = await blob.arrayBuffer();
-          const wb = fileName.toLowerCase().endsWith(".csv")
-            ? XLSX.read(await blob.text(), { type: "string" })
-            : XLSX.read(buf, { type: "array" });
-          setSheets(
-            wb.SheetNames.map((name) => ({
-              name,
-              rows: (XLSX.utils.sheet_to_json(wb.Sheets[name], { header: 1, defval: "" }) as unknown[][]).map((row) =>
-                row.map((cell) => (cell == null ? "" : String(cell))),
-              ),
-            })),
-          );
+          setSheets(await excelSheets(blob, fileName));
         } else {
           setText(await blob.text());
         }
