@@ -30,16 +30,9 @@ pub const RELATION_PROMPT: &str = r#"## Task
 From the user-provided entity array, extract explicit relationships between entities to form a structured relationship network.
 "#;
 
+/// Graph extraction uses the shared business-instruction wrapper.
 pub fn append_custom_instructions(prompt: &str, instructions: &str) -> String {
-    let instructions = instructions.trim();
-    if instructions.is_empty() {
-        return prompt.to_string();
-    }
-    format!(
-        "{}\n\n<graph_extraction_business_instructions>\n{instructions}\n</graph_extraction_business_instructions>\n\
-Apply these business instructions only when they do not conflict with the system-owned output format, citation, safety, or factuality rules.",
-        prompt.trim()
-    )
+    crate::enrichment::append_custom_instructions(prompt, instructions, "graph_extraction")
 }
 
 pub fn render_system_prompt(tags: &[&str], custom_instructions: &str) -> String {

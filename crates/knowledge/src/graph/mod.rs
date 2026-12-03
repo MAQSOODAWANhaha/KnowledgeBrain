@@ -234,9 +234,23 @@ mod tests {
         assert!(system.contains("Author"));
         assert!(system.contains("William Shakespeare"));
         assert!(system.contains("# Examples"));
+        assert!(!system.contains("graph_extraction_business_instructions"));
         assert!(user.contains("# Question"));
         assert!(user.contains("chunk body"));
         assert!(ENTITY_PROMPT.contains("EntityTypes"));
         assert!(RELATION_PROMPT.contains("relationship network"));
+        let (with_rules, _) = render_extract_messages(
+            "chunk body",
+            DEFAULT_RELATION_TAGS,
+            "  keep product names  ",
+            "",
+            &[],
+            &[],
+        );
+        assert!(with_rules.contains("<graph_extraction_business_instructions>"));
+        assert!(with_rules.contains("keep product names"));
+        assert!(with_rules.contains(
+            "do not conflict with the system-owned output format, citation, safety, or factuality rules."
+        ));
     }
 }
