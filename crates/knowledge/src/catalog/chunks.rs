@@ -662,6 +662,27 @@ pub async fn load_document_chunks(
     document_chunks_at(pool, document_id, None).await
 }
 
+/// A missing questions value, or one that is not a string array, is empty.
+/// A missing header is empty. A missing locator stays absent.
+fn chunk_from_row(row: &sqlx::postgres::PgRow) -> Result<crate::Chunk, sqlx::Error> {
+    let questions: serde_json::Value = row
+        .try_get("generated_questions")
+        .unwrap_or_else(|_| serde_json::json!([]));
+    Ok(crate::Chunk {
+        id: row.try_get("id")?,
+        document_id: row.try_get("document_id")?,
+        product_version_id: row.try_get("product_version_id")?,
+        chunk_type: row.try_get("chunk_type")?,
+        content: row.try_get("content")?,
+        context_header: row.try_get("context_header").unwrap_or_default(),
+        start_at: row.try_get("start_at")?,
+        end_at: row.try_get("end_at")?,
+        parent_chunk_id: row.try_get("parent_chunk_id")?,
+        generated_questions: serde_json::from_value(questions).unwrap_or_default(),
+        source_locator: row.try_get("source_locator").unwrap_or(None),
+    })
+}
+
 /// A pinned published generation for readers; workers can request their active attempt.
 pub async fn document_chunks_at(
     pool: &PgPool,
@@ -679,24 +700,5 @@ pub async fn document_chunks_at(
     .bind(generation)
     .fetch_all(pool)
     .await?;
-    let mut out = Vec::with_capacity(rows.len());
-    for c in rows {
-        let qs: serde_json::Value = c
-            .try_get("generated_questions")
-            .unwrap_or_else(|_| serde_json::json!([]));
-        out.push(crate::Chunk {
-            id: c.try_get("id")?,
-            document_id: c.try_get("document_id")?,
-            product_version_id: c.try_get("product_version_id")?,
-            chunk_type: c.try_get("chunk_type")?,
-            content: c.try_get("content")?,
-            context_header: c.try_get("context_header").unwrap_or_default(),
-            start_at: c.try_get("start_at")?,
-            end_at: c.try_get("end_at")?,
-            parent_chunk_id: c.try_get("parent_chunk_id")?,
-            generated_questions: serde_json::from_value(qs).unwrap_or_default(),
-            source_locator: c.try_get("source_locator").unwrap_or(None),
-        });
-    }
-    Ok(out)
+    rows.iter().map(chunk_from_row).collect()
 }
