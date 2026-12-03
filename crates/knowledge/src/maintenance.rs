@@ -1290,6 +1290,49 @@ pub async fn apply_sync_batch(
     Ok(receipt)
 }
 
+/// Indexing flags and cursor captured before any item in this batch is written.
+struct SyncUpsert<'a> {
+    pool: &'a PgPool,
+    version_id: Uuid,
+    vector_on: bool,
+    keyword_on: bool,
+    basis: &'a SyncBasis,
+    source_id: Uuid,
+    cursor: String,
+}
+
+/// Text of one external item after trimming. Empty fields are rejected here,
+/// before a hash or a database read.
+fn sync_upsert_text(item: &SyncUpsertItem) -> Result<(&str, &str, &str), MaintenanceError> {
+    let external_id = item.external_id.trim();
+    let title = item.title.trim();
+    let content = item.content.trim();
+    if external_id.is_empty() || title.is_empty() || content.is_empty() {
+        return Err(MaintenanceError::validation(
+            "sync upsert item requires non-empty external_id, title, and content",
+        ));
+    }
+    Ok((external_id, title, content))
+}
+
+/// The snapshot read before embedding must still be the locked row.
+/// A concurrent batch is a conflict, not a second passage.
+async fn lock_seen_sync_item(
+    tx: &mut Transaction<'_, Postgres>,
+    basis: &SyncBasis,
+    source_id: Uuid,
+    external_id: &str,
+    seen: &Option<SyncItemSnapshot>,
+) -> Result<(), MaintenanceError> {
+    basis.lock(tx).await?;
+    if sync_item(&mut *tx, source_id, external_id).await? != *seen {
+        return Err(MaintenanceError::conflict(
+            "sync item changed during the batch; refresh and retry",
+        ));
+    }
+    Ok(())
+}
+
 async fn apply_sync_upserts(
     pool: &PgPool,
     version_id: Uuid,
@@ -1299,162 +1342,213 @@ async fn apply_sync_upserts(
     basis: &SyncBasis,
     receipt: &mut SyncBatchReceipt,
 ) -> Result<(), MaintenanceError> {
-    let source_id = receipt.source_id;
-    let cursor = receipt.cursor.as_str();
+    let upsert = SyncUpsert {
+        pool,
+        version_id,
+        vector_on,
+        keyword_on,
+        basis,
+        source_id: receipt.source_id,
+        cursor: receipt.cursor.clone(),
+    };
     for item in upserts {
-        let ext_id = item.external_id.trim();
-        let title = item.title.trim();
-        let content = item.content.trim();
-        if ext_id.is_empty() || title.is_empty() || content.is_empty() {
-            return Err(MaintenanceError::validation(
-                "sync upsert item requires non-empty external_id, title, and content",
-            ));
-        }
-        let sha = platform::sha256_hex(content.as_bytes());
-        let mut conn = pool.acquire().await?;
-        let existing = sync_item(&mut conn, source_id, ext_id).await?;
-        drop(conn);
+        apply_one_sync_upsert(&upsert, receipt, item).await?;
+    }
+    Ok(())
+}
 
-        if let Some((item_id, existing_sha, Some(document_id), status)) = &existing
-            && existing_sha == &sha
-            && status == "active"
-        {
-            let mut tx = pool.begin().await?;
-            basis.lock(&mut tx).await?;
-            if sync_item(&mut tx, source_id, ext_id).await? != existing {
-                return Err(MaintenanceError::conflict(
-                    "sync item changed during the batch; refresh and retry",
-                ));
-            }
-            sqlx::query(
-                    "UPDATE knowledge_sync_items SET last_cursor = $2, updated_at = now() WHERE id = $1",
-                )
-                .bind(item_id)
-                .bind(cursor)
-                .execute(&mut *tx)
-                .await?;
-            tx.commit().await?;
-            receipt.unchanged += 1;
-            receipt.items.push(SyncItemOutcome {
-                external_id: ext_id.to_string(),
-                action: "unchanged".into(),
-                document_id: Some(*document_id),
-                previous_document_id: None,
-                status: "active".into(),
-                visibility_reason: "idempotent_replay_unchanged".into(),
-            });
-            continue;
-        }
-        let previous_document_id = existing.as_ref().and_then(|item| item.2);
-
-        let doc_id = Uuid::new_v4();
-        let chunk_id = Uuid::new_v4();
-        let object_ref = platform::object_ref(&sha);
-        let file_name = format!("sync-{source_id}-{doc_id}.txt");
-        let chunk = Chunk {
-            id: chunk_id,
-            document_id: doc_id,
-            product_version_id: version_id,
-            chunk_type: "text".into(),
-            content: content.to_string(),
-            context_header: String::new(),
-            start_at: 0,
-            end_at: content.chars().count() as i32,
-            parent_chunk_id: None,
-            generated_questions: vec![],
-            source_locator: None,
-        };
-        let index_text = chunk.index_content(title);
-        let vector = if vector_on {
-            index::embed_index(&index_text).map_err(MaintenanceError::internal)?
-        } else {
-            Vec::new()
-        };
-
-        let mut tx = pool.begin().await?;
-        basis.lock(&mut tx).await?;
-        if sync_item(&mut tx, source_id, ext_id).await? != existing {
-            return Err(MaintenanceError::conflict(
-                "sync item changed during the batch; refresh and retry",
-            ));
-        }
-        if let Some(old_doc) = previous_document_id {
-            sqlx::query(
-                "UPDATE knowledge_documents
-                 SET enable_status = 'disabled', index_ready = false, updated_at = now()
-                 WHERE id = $1 AND deleted_at IS NULL",
-            )
-            .bind(old_doc)
-            .execute(&mut *tx)
-            .await?;
-        }
-
-        insert_completed_text_document(
-            &mut tx,
-            CompletedTextDocument {
-                document_id: doc_id,
-                version_id,
-                title,
-                file_name: &file_name,
-                content,
-                content_sha256: &sha,
-                object_ref: &object_ref,
-                chunk_id,
-                end_at: chunk.end_at,
-                index_text: &index_text,
-                vector: &vector,
-                indexed: vector_on || keyword_on,
-                kind: CompletedTextKind::SyncPassage,
-            },
+/// Identical active content only advances the cursor. Anything else writes a
+/// new passage and retires the previous document when one exists.
+async fn apply_one_sync_upsert(
+    upsert: &SyncUpsert<'_>,
+    receipt: &mut SyncBatchReceipt,
+    item: &SyncUpsertItem,
+) -> Result<(), MaintenanceError> {
+    let (external_id, title, content) = sync_upsert_text(item)?;
+    let content_sha256 = platform::sha256_hex(content.as_bytes());
+    let mut conn = upsert.pool.acquire().await?;
+    let existing = sync_item(&mut conn, upsert.source_id, external_id).await?;
+    drop(conn);
+    if let Some((item_id, existing_sha, Some(document_id), status)) = &existing
+        && existing_sha == &content_sha256
+        && status == "active"
+    {
+        return record_unchanged_sync_item(
+            upsert,
+            receipt,
+            &existing,
+            *item_id,
+            *document_id,
+            external_id,
         )
-        .await?;
+        .await;
+    }
+    write_sync_passage(
+        upsert,
+        receipt,
+        SyncPassage {
+            external_id,
+            title,
+            content,
+            content_sha256: &content_sha256,
+            seen: &existing,
+        },
+    )
+    .await
+}
 
-        let is_replace = previous_document_id.is_some();
-        let visibility_reason = if is_replace {
-            "replaced_previous_revision"
-        } else {
-            "active_source_item"
-        };
+async fn record_unchanged_sync_item(
+    upsert: &SyncUpsert<'_>,
+    receipt: &mut SyncBatchReceipt,
+    seen: &Option<SyncItemSnapshot>,
+    item_id: Uuid,
+    document_id: Uuid,
+    external_id: &str,
+) -> Result<(), MaintenanceError> {
+    let mut tx = upsert.pool.begin().await?;
+    lock_seen_sync_item(&mut tx, upsert.basis, upsert.source_id, external_id, seen).await?;
+    sqlx::query(
+        "UPDATE knowledge_sync_items SET last_cursor = $2, updated_at = now() WHERE id = $1",
+    )
+    .bind(item_id)
+    .bind(&upsert.cursor)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    receipt.unchanged += 1;
+    receipt.items.push(SyncItemOutcome {
+        external_id: external_id.to_string(),
+        action: "unchanged".into(),
+        document_id: Some(document_id),
+        previous_document_id: None,
+        status: "active".into(),
+        visibility_reason: "idempotent_replay_unchanged".into(),
+    });
+    Ok(())
+}
+
+struct SyncPassage<'a> {
+    external_id: &'a str,
+    title: &'a str,
+    content: &'a str,
+    content_sha256: &'a str,
+    seen: &'a Option<SyncItemSnapshot>,
+}
+
+async fn write_sync_passage(
+    upsert: &SyncUpsert<'_>,
+    receipt: &mut SyncBatchReceipt,
+    passage: SyncPassage<'_>,
+) -> Result<(), MaintenanceError> {
+    let previous_document_id = passage.seen.as_ref().and_then(|item| item.2);
+    let doc_id = Uuid::new_v4();
+    let chunk_id = Uuid::new_v4();
+    let object_ref = platform::object_ref(passage.content_sha256);
+    let file_name = format!("sync-{}-{doc_id}.txt", upsert.source_id);
+    let chunk = Chunk {
+        id: chunk_id,
+        document_id: doc_id,
+        product_version_id: upsert.version_id,
+        chunk_type: "text".into(),
+        content: passage.content.to_string(),
+        context_header: String::new(),
+        start_at: 0,
+        end_at: passage.content.chars().count() as i32,
+        parent_chunk_id: None,
+        generated_questions: vec![],
+        source_locator: None,
+    };
+    let index_text = chunk.index_content(passage.title);
+    let vector = if upsert.vector_on {
+        index::embed_index(&index_text).map_err(MaintenanceError::internal)?
+    } else {
+        Vec::new()
+    };
+
+    let mut tx = upsert.pool.begin().await?;
+    lock_seen_sync_item(
+        &mut tx,
+        upsert.basis,
+        upsert.source_id,
+        passage.external_id,
+        passage.seen,
+    )
+    .await?;
+    if let Some(old_doc) = previous_document_id {
         sqlx::query(
-            "INSERT INTO knowledge_sync_items (
-                id, sync_source_id, product_version_id, external_id, content_sha256,
-                document_id, status, visibility_reason, last_cursor
-             ) VALUES ($1,$2,$3,$4,$5,$6,'active',$7,$8)
-             ON CONFLICT (sync_source_id, external_id) DO UPDATE SET
-                content_sha256 = EXCLUDED.content_sha256,
-                document_id = EXCLUDED.document_id,
-                status = 'active',
-                visibility_reason = EXCLUDED.visibility_reason,
-                last_cursor = EXCLUDED.last_cursor,
-                updated_at = now()",
+            "UPDATE knowledge_documents
+             SET enable_status = 'disabled', index_ready = false, updated_at = now()
+             WHERE id = $1 AND deleted_at IS NULL",
         )
-        .bind(Uuid::new_v4())
-        .bind(source_id)
-        .bind(version_id)
-        .bind(ext_id)
-        .bind(&sha)
-        .bind(doc_id)
-        .bind(visibility_reason)
-        .bind(cursor)
+        .bind(old_doc)
         .execute(&mut *tx)
         .await?;
-        tx.commit().await?;
-
-        if is_replace {
-            receipt.replaced += 1;
-        } else {
-            receipt.created += 1;
-        }
-        receipt.items.push(SyncItemOutcome {
-            external_id: ext_id.to_string(),
-            action: if is_replace { "replaced" } else { "created" }.into(),
-            document_id: Some(doc_id),
-            previous_document_id,
-            status: "active".into(),
-            visibility_reason: visibility_reason.into(),
-        });
     }
 
+    insert_completed_text_document(
+        &mut tx,
+        CompletedTextDocument {
+            document_id: doc_id,
+            version_id: upsert.version_id,
+            title: passage.title,
+            file_name: &file_name,
+            content: passage.content,
+            content_sha256: passage.content_sha256,
+            object_ref: &object_ref,
+            chunk_id,
+            end_at: chunk.end_at,
+            index_text: &index_text,
+            vector: &vector,
+            indexed: upsert.vector_on || upsert.keyword_on,
+            kind: CompletedTextKind::SyncPassage,
+        },
+    )
+    .await?;
+
+    let is_replace = previous_document_id.is_some();
+    let visibility_reason = if is_replace {
+        "replaced_previous_revision"
+    } else {
+        "active_source_item"
+    };
+    sqlx::query(
+        "INSERT INTO knowledge_sync_items (
+            id, sync_source_id, product_version_id, external_id, content_sha256,
+            document_id, status, visibility_reason, last_cursor
+         ) VALUES ($1,$2,$3,$4,$5,$6,'active',$7,$8)
+         ON CONFLICT (sync_source_id, external_id) DO UPDATE SET
+            content_sha256 = EXCLUDED.content_sha256,
+            document_id = EXCLUDED.document_id,
+            status = 'active',
+            visibility_reason = EXCLUDED.visibility_reason,
+            last_cursor = EXCLUDED.last_cursor,
+            updated_at = now()",
+    )
+    .bind(Uuid::new_v4())
+    .bind(upsert.source_id)
+    .bind(upsert.version_id)
+    .bind(passage.external_id)
+    .bind(passage.content_sha256)
+    .bind(doc_id)
+    .bind(visibility_reason)
+    .bind(&upsert.cursor)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    if is_replace {
+        receipt.replaced += 1;
+    } else {
+        receipt.created += 1;
+    }
+    receipt.items.push(SyncItemOutcome {
+        external_id: passage.external_id.to_string(),
+        action: if is_replace { "replaced" } else { "created" }.into(),
+        document_id: Some(doc_id),
+        previous_document_id,
+        status: "active".into(),
+        visibility_reason: visibility_reason.into(),
+    });
     Ok(())
 }
 
