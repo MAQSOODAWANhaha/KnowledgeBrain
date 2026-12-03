@@ -816,33 +816,29 @@ fn vlm_describe(
     if base.is_empty() {
         return Err("vlm not configured".into());
     }
-    let ocr = match vlm_complete(&base, ocr_prompt, image_key) {
-        Ok(text) => text,
-        Err(error) => {
-            tracing::warn!(
-                image_key = truncate_key(image_key),
-                error = %error,
-                "describe_image failed"
-            );
-            return Err(error);
-        }
-    };
-    let cap = match vlm_complete(&base, cap_prompt, image_key) {
-        Ok(text) => text,
-        Err(error) => {
-            tracing::warn!(
-                image_key = truncate_key(image_key),
-                error = %error,
-                "describe_image failed"
-            );
-            return Err(error);
-        }
-    };
-    if ocr.is_empty() && cap.is_empty() {
+    let ocr = logged_vlm_text(&base, ocr_prompt, image_key)?;
+    let caption = logged_vlm_text(&base, cap_prompt, image_key)?;
+    if ocr.is_empty() && caption.is_empty() {
         tracing::warn!(image_key = truncate_key(image_key), "describe_image failed");
         return Err("vlm empty".into());
     }
-    Ok((ocr, cap))
+    Ok((ocr, caption))
+}
+
+/// A failed OCR or caption lane is logged and returned. Empty text is still
+/// success; the caller rejects that only when both lanes are empty.
+fn logged_vlm_text(base: &str, prompt: &str, image_key: &str) -> Result<String, String> {
+    match vlm_complete(base, prompt, image_key) {
+        Ok(text) => Ok(text),
+        Err(error) => {
+            tracing::warn!(
+                image_key = truncate_key(image_key),
+                error = %error,
+                "describe_image failed"
+            );
+            Err(error)
+        }
+    }
 }
 
 fn image_data_url(image_key: &str) -> Result<String, String> {
