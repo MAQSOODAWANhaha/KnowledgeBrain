@@ -77,21 +77,6 @@ pub fn is_retryable(err: &str) -> bool {
         || e.contains("llm http 504")
 }
 
-fn with_retry<T>(mut op: impl FnMut() -> Result<T, String>) -> Result<T, String> {
-    let mut last = String::new();
-    for attempt in 1..=HTTP_ATTEMPTS {
-        match op() {
-            Ok(v) => return Ok(v),
-            Err(e) if attempt < HTTP_ATTEMPTS && is_retryable(&e) => {
-                last = e;
-                std::thread::sleep(Duration::from_millis(400 * (1 << (attempt - 1))));
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    Err(last)
-}
-
 /// Chat calls always stream. A non-object body is sent unchanged.
 fn force_sse(body: &mut Value) {
     if let Some(object) = body.as_object_mut() {
@@ -166,6 +151,10 @@ pub fn chat_sse(url: &str, api_key: &str, body: Value) -> Result<String, String>
         }
         Ok(text)
     })
+}
+
+fn with_retry<T>(op: impl FnMut() -> Result<T, String>) -> Result<T, String> {
+    with_retry_n(HTTP_ATTEMPTS, op)
 }
 
 fn with_retry_n<T>(attempts: u32, mut op: impl FnMut() -> Result<T, String>) -> Result<T, String> {
