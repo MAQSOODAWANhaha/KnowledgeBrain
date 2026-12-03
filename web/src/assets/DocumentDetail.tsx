@@ -174,6 +174,19 @@ function Lines({ text }: { text: string }) {
   return <VStack gap={0}>{text.split("\n").map((line, index) => <Text key={index} display="block">{line || "\u00a0"}</Text>)}</VStack>;
 }
 
+function openRevision(
+  row: ChunkRow,
+  mode: ChunkRevisionTarget["mode"],
+  onOpenRevision: (target: ChunkRevisionTarget) => void,
+) {
+  if (!row.chunk) return;
+  onOpenRevision({
+    chunk: row.chunk,
+    label: row.editLabel ?? row.tag,
+    mode,
+  });
+}
+
 function ChunkList({
   rows,
   emptyTitle,
@@ -202,25 +215,13 @@ function ChunkList({
                       size="sm"
                       variant="ghost"
                       label="修订"
-                      onClick={() =>
-                        onOpenRevision({
-                          chunk: row.chunk!,
-                          label: row.editLabel ?? row.tag,
-                          mode: "edit",
-                        })
-                      }
+                      onClick={() => openRevision(row, "edit", onOpenRevision)}
                     />
                     <Button
                       size="sm"
                       variant="ghost"
                       label="历史"
-                      onClick={() =>
-                        onOpenRevision({
-                          chunk: row.chunk!,
-                          label: row.editLabel ?? row.tag,
-                          mode: "history",
-                        })
-                      }
+                      onClick={() => openRevision(row, "history", onOpenRevision)}
                     />
                   </HStack>
                 ) : null}

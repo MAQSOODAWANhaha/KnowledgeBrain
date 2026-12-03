@@ -40,6 +40,139 @@ function formatTime(iso: string): string {
   return date.toLocaleString("zh-CN", { hour12: false });
 }
 
+function RevisionEditor({
+  content,
+  reason,
+  saving,
+  unchanged,
+  onContent,
+  onReason,
+  onCancel,
+  onSubmit,
+}: {
+  content: string;
+  reason: string;
+  saving: boolean;
+  unchanged: boolean;
+  onContent: (value: string) => void;
+  onReason: (value: string) => void;
+  onCancel: () => void;
+  onSubmit: () => void;
+}) {
+  return (
+    <form
+      onSubmit={(e) => {
+        e.preventDefault();
+        onSubmit();
+      }}
+    >
+      <VStack gap={3}>
+        <TextArea
+          label="修订后内容"
+          rows={8}
+          value={content}
+          isDisabled={saving}
+          onChange={onContent}
+        />
+        <TextInput
+          label="修订说明（可选）"
+          placeholder="例如：修正 OCR 证书编号或单位识别误差"
+          value={reason}
+          isDisabled={saving}
+          onChange={onReason}
+        />
+        <HStack gap={2} hAlign="end">
+          <Button
+            type="button"
+            variant="secondary"
+            label="取消"
+            isDisabled={saving}
+            onClick={onCancel}
+          />
+          <Button
+            type="submit"
+            variant="primary"
+            label={saving ? "刷新索引中…" : "保存并局部刷新索引"}
+            isDisabled={saving || unchanged}
+          />
+        </HStack>
+      </VStack>
+    </form>
+  );
+}
+
+function RevisionHistory({
+  history,
+  onClose,
+  onContinue,
+}: {
+  history: ChunkRevisionHistory;
+  onClose: () => void;
+  onContinue: () => void;
+}) {
+  return (
+    <VStack gap={3}>
+      <Card>
+        <VStack gap={1}>
+          <HStack gap={2} vAlign="center">
+            <Badge variant="neutral" label="原始底稿（不可变）" />
+          </HStack>
+          <Text display="block">{history.original_content}</Text>
+        </VStack>
+      </Card>
+      {history.revisions.length === 0 ? (
+        <Card>
+          <EmptyState
+            isCompact
+            title="尚未人工修订"
+            description="当前内容与解析原稿一致。"
+          />
+        </Card>
+      ) : (
+        <Card padding={0}>
+          <List hasDividers>
+            {[...history.revisions].reverse().map((rev) => {
+              const status = refreshBadge[rev.index_refresh_status] ?? {
+                label: rev.index_refresh_status,
+                variant: "neutral" as const,
+              };
+              return (
+                <ListItem
+                  key={rev.id}
+                  label={
+                    <HStack gap={2} vAlign="center" wrap="wrap">
+                      <Text weight="semibold">第 {rev.revision_no} 版</Text>
+                      <Badge variant={status.variant} label={status.label} />
+                      <Text type="supporting" hasTabularNumbers>
+                        {formatTime(rev.created_at)}
+                      </Text>
+                    </HStack>
+                  }
+                  description={
+                    <VStack gap={1}>
+                      {rev.reason ? (
+                        <Text type="supporting">理由：{rev.reason}</Text>
+                      ) : null}
+                      <Text display="block">{rev.revised_content}</Text>
+                      {rev.refresh_error ? (
+                        <Text type="supporting">刷新失败原因：{rev.refresh_error}</Text>
+                      ) : null}
+                    </VStack>
+                  }
+                />
+              );
+            })}
+          </List>
+        </Card>
+      )}
+      <HStack gap={2} hAlign="end">
+        <Button variant="secondary" label="关闭" onClick={onClose} />
+        <Button variant="primary" label="继续修订" onClick={onContinue} />
+      </HStack>
+    </VStack>
+  );
+}
+
 export function ChunkRevisionDialog({
   docId,
   target,
@@ -187,115 +320,27 @@ export function ChunkRevisionDialog({
           {err && <Banner role="alert" status="error" title={err} />}
 
           {mode === "edit" ? (
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                void submitEdit();
-              }}
-            >
-              <VStack gap={3}>
-                <TextArea
-                  label="修订后内容"
-                  rows={8}
-                  value={content}
-                  isDisabled={saving}
-                  onChange={setContent}
-                />
-                <TextInput
-                  label="修订说明（可选）"
-                  placeholder="例如：修正 OCR 证书编号或单位识别误差"
-                  value={reason}
-                  isDisabled={saving}
-                  onChange={setReason}
-                />
-                <HStack gap={2} hAlign="end">
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    label="取消"
-                    isDisabled={saving}
-                    onClick={onClose}
-                  />
-                  <Button
-                    type="submit"
-                    variant="primary"
-                    label={saving ? "刷新索引中…" : "保存并局部刷新索引"}
-                    isDisabled={saving || unchanged}
-                  />
-                </HStack>
-              </VStack>
-            </form>
+            <RevisionEditor
+              content={content}
+              reason={reason}
+              saving={saving}
+              unchanged={unchanged}
+              onContent={setContent}
+              onReason={setReason}
+              onCancel={onClose}
+              onSubmit={() => void submitEdit()}
+            />
           ) : loadingHistory ? (
             <VStack gap={2}>
               <Skeleton height={72} />
               <Skeleton height={120} />
             </VStack>
           ) : history ? (
-            <VStack gap={3}>
-              <Card>
-                <VStack gap={1}>
-                  <HStack gap={2} vAlign="center">
-                    <Badge variant="neutral" label="原始底稿（不可变）" />
-                  </HStack>
-                  <Text display="block">{history.original_content}</Text>
-                </VStack>
-              </Card>
-              {history.revisions.length === 0 ? (
-                <Card>
-                  <EmptyState
-                    isCompact
-                    title="尚未人工修订"
-                    description="当前内容与解析原稿一致。"
-                  />
-                </Card>
-              ) : (
-                <Card padding={0}>
-                  <List hasDividers>
-                    {[...history.revisions].reverse().map((rev) => {
-                      const st = refreshBadge[rev.index_refresh_status] ?? {
-                        label: rev.index_refresh_status,
-                        variant: "neutral" as const,
-                      };
-                      return (
-                        <ListItem
-                          key={rev.id}
-                          label={
-                            <HStack gap={2} vAlign="center" wrap="wrap">
-                              <Text weight="semibold">第 {rev.revision_no} 版</Text>
-                              <Badge variant={st.variant} label={st.label} />
-                              <Text type="supporting" hasTabularNumbers>
-                                {formatTime(rev.created_at)}
-                              </Text>
-                            </HStack>
-                          }
-                          description={
-                            <VStack gap={1}>
-                              {rev.reason ? (
-                                <Text type="supporting">理由：{rev.reason}</Text>
-                              ) : null}
-                              <Text display="block">{rev.revised_content}</Text>
-                              {rev.refresh_error ? (
-                                <Text type="supporting">
-                                  刷新失败原因：{rev.refresh_error}
-                                </Text>
-                              ) : null}
-                            </VStack>
-                          }
-                        />
-                      );
-                    })}
-                  </List>
-                </Card>
-              )}
-              <HStack gap={2} hAlign="end">
-                <Button variant="secondary" label="关闭" onClick={onClose} />
-                <Button
-                  variant="primary"
-                  label="继续修订"
-                  onClick={() => setMode("edit")}
-                />
-              </HStack>
-            </VStack>
+            <RevisionHistory
+              history={history}
+              onClose={onClose}
+              onContinue={() => setMode("edit")}
+            />
           ) : null}
         </VStack>
       )}

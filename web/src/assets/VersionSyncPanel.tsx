@@ -59,65 +59,78 @@ function formatTime(iso: string | null): string {
   return Number.isNaN(d.getTime()) ? iso : d.toLocaleString("zh-CN", { hour12: false });
 }
 
+function errorText(error: unknown, fallback: string): string {
+  return error instanceof Error ? error.message : fallback;
+}
+
 type DraftUpsert = SyncUpsertItem & { key: number };
 
-export function VersionSyncPanel({
+function SyncReceiptCard({ receipt }: { receipt: SyncBatchReceipt }) {
+  return (
+    <Card>
+      <VStack gap={3}>
+        <HStack gap={2} hAlign="between" vAlign="center" wrap="wrap">
+          <HStack gap={2} vAlign="center" wrap="wrap">
+            <Text weight="semibold">最近一次增量同步回执</Text>
+            <Code>{receipt.source_key}</Code>
+            <Badge variant="info" label={`游标 ${receipt.cursor || "—"}`} />
+          </HStack>
+          <Text type="supporting" hasTabularNumbers>
+            新增 {receipt.created} · 幂等跳过 {receipt.unchanged} · 替换 {receipt.replaced} · 删除{" "}
+            {receipt.deleted}
+          </Text>
+        </HStack>
+        <List hasDividers>
+          {receipt.items.map((item, idx) => {
+            const act = actionMeta[item.action] ?? {
+              label: item.action,
+              variant: "neutral" as const,
+            };
+            return (
+              <ListItem
+                key={`${item.external_id}-${idx}`}
+                label={
+                  <HStack gap={2} vAlign="center" wrap="wrap">
+                    <Code>{item.external_id}</Code>
+                    <Badge variant={act.variant} label={act.label} />
+                  </HStack>
+                }
+                description={
+                  <Text type="supporting">
+                    {visibilityReasonLabels[item.visibility_reason] ?? item.visibility_reason}
+                  </Text>
+                }
+              />
+            );
+          })}
+        </List>
+      </VStack>
+    </Card>
+  );
+}
+
+function CreateSourceDialog({
+  open,
   productId,
   versionId,
-  onCountChange,
-  onDocsChanged,
+  onClose,
+  onCreated,
 }: {
+  open: boolean;
   productId: string;
   versionId: string;
-  onCountChange?: (count: number) => void;
-  onDocsChanged?: () => void;
+  onClose: () => void;
+  onCreated: () => Promise<void>;
 }) {
   const showToast = useToast();
-  const [sources, setSources] = useState<SyncSource[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [err, setErr] = useState("");
-
-  // Register source dialog state
-  const [showCreate, setShowCreate] = useState(false);
   const [sourceKey, setSourceKey] = useState("");
   const [displayName, setDisplayName] = useState("");
   const [deletePolicy, setDeletePolicy] = useState<SyncDeletePolicy>("disable");
   const [creating, setCreating] = useState(false);
   const [createErr, setCreateErr] = useState("");
 
-  // Apply incremental batch dialog state
-  const [activeSource, setActiveSource] = useState<SyncSource | null>(null);
-  const [cursor, setCursor] = useState("");
-  const [upserts, setUpserts] = useState<DraftUpsert[]>([]);
-  const [deletesText, setDeletesText] = useState("");
-  const [applying, setApplying] = useState(false);
-  const [applyErr, setApplyErr] = useState("");
-  const [receipt, setReceipt] = useState<SyncBatchReceipt | null>(null);
-
-  const load = useCallback(async () => {
-    setLoading(true);
-    setErr("");
-    try {
-      const list = await api.syncSources(productId, versionId);
-      setSources(list);
-      onCountChange?.(list.length);
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : "同步来源读取失败");
-    } finally {
-      setLoading(false);
-    }
-  }, [productId, versionId, onCountChange]);
-
-  useEffect(() => {
-    void load();
-  }, [load]);
-
-  function openCreate() {
-    setSourceKey("");
-    setDisplayName("");
-    setDeletePolicy("disable");
-    setCreateErr("");
-    setShowCreate(true);
+  function close() {
+    if (!creating) onClose();
   }
 
   async function submitCreate() {
@@ -135,22 +148,113 @@ export function VersionSyncPanel({
         delete_policy: deletePolicy,
       });
       showToast({ type: "info", body: "外部同步来源已登记。" });
-      setShowCreate(false);
-      await load();
+      onClose();
+      await onCreated();
     } catch (e) {
-      setCreateErr(e instanceof Error ? e.message : "登记同步来源失败");
+      setCreateErr(errorText(e, "登记同步来源失败"));
     } finally {
       setCreating(false);
     }
   }
 
-  function openBatch(source: SyncSource) {
-    setActiveSource(source);
-    setCursor(source.cursor ? `${source.cursor}-next` : "cursor-001");
-    setUpserts([{ key: 1, external_id: "", title: "", content: "" }]);
-    setDeletesText("");
-    setApplyErr("");
-    setReceipt(null);
+  return (
+    <Dialog
+      isOpen={open}
+      onOpenChange={(next) => {
+        if (!next) close();
+      }}
+    >
+      <DialogHeader
+        title="登记外部同步来源"
+        onOpenChange={(next) => {
+          if (!next) close();
+        }}
+      />
+      {open && (
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            void submitCreate();
+          }}
+        >
+          <VStack gap={3}>
+            {createErr && <Banner role="alert" status="error" title={createErr} />}
+            <TextInput
+              label="来源唯一标识（source_key）"
+              placeholder="例如：confluence-secops"
+              value={sourceKey}
+              isDisabled={creating}
+              hasAutoFocus
+              onChange={setSourceKey}
+            />
+            <TextInput
+              label="来源名称"
+              placeholder="例如：安全运维知识库"
+              value={displayName}
+              isDisabled={creating}
+              onChange={setDisplayName}
+            />
+            <Selector
+              label="来源删除策略"
+              value={deletePolicy}
+              isDisabled={creating}
+              onChange={(v) => setDeletePolicy(v as SyncDeletePolicy)}
+              options={[
+                { value: "disable", label: "停用并移出实时检索（推荐，保留历史审计）" },
+                { value: "soft_delete", label: "软删除文档（移出目录与实时检索）" },
+                { value: "retain", label: "保留原检索可见性（仅记录来源删除说明）" },
+              ]}
+            />
+            <HStack gap={2} hAlign="end">
+              <Button
+                type="button"
+                variant="secondary"
+                label="取消"
+                isDisabled={creating}
+                onClick={close}
+              />
+              <Button
+                type="submit"
+                variant="primary"
+                label={creating ? "保存中…" : "登记"}
+                isDisabled={creating || !sourceKey.trim() || !displayName.trim()}
+              />
+            </HStack>
+          </VStack>
+        </form>
+      )}
+    </Dialog>
+  );
+}
+
+function initialCursor(source: SyncSource): string {
+  return source.cursor ? `${source.cursor}-next` : "cursor-001";
+}
+
+function SyncBatchDialog({
+  source,
+  productId,
+  versionId,
+  onClose,
+  onApplied,
+}: {
+  source: SyncSource | null;
+  productId: string;
+  versionId: string;
+  onClose: () => void;
+  onApplied: (receipt: SyncBatchReceipt) => Promise<void>;
+}) {
+  const showToast = useToast();
+  const [cursor, setCursor] = useState(() => (source ? initialCursor(source) : ""));
+  const [upserts, setUpserts] = useState<DraftUpsert[]>([
+    { key: 1, external_id: "", title: "", content: "" },
+  ]);
+  const [deletesText, setDeletesText] = useState("");
+  const [applying, setApplying] = useState(false);
+  const [applyErr, setApplyErr] = useState("");
+
+  function close() {
+    if (!applying) onClose();
   }
 
   function updateUpsert(key: number, patch: Partial<SyncUpsertItem>) {
@@ -174,7 +278,7 @@ export function VersionSyncPanel({
   }
 
   async function submitBatch() {
-    if (!activeSource || applying) return;
+    if (!source || applying) return;
     const validUpserts = upserts
       .map(({ external_id, title, content }) => ({
         external_id: external_id.trim(),
@@ -201,27 +305,172 @@ export function VersionSyncPanel({
     setApplying(true);
     setApplyErr("");
     try {
-      const res = await api.applySyncBatch(productId, versionId, activeSource.id, {
+      const res = await api.applySyncBatch(productId, versionId, source.id, {
         cursor: cursor.trim(),
         upserts: validUpserts,
         deletes,
       });
-      setReceipt(res);
-      setActiveSource(null);
       showToast({
         type: "info",
         body: `同步完成：新增 ${res.created} · 跳过 ${res.unchanged} · 替换 ${res.replaced} · 删除 ${res.deleted}`,
       });
-      await load();
-      if (res.created > 0 || res.replaced > 0 || res.deleted > 0) {
-        onDocsChanged?.();
-      }
+      onClose();
+      await onApplied(res);
     } catch (e) {
-      setApplyErr(e instanceof Error ? e.message : "增量同步执行失败");
+      setApplyErr(errorText(e, "增量同步执行失败"));
     } finally {
       setApplying(false);
     }
   }
+
+  return (
+    <Dialog
+      isOpen={!!source}
+      onOpenChange={(next) => {
+        if (!next) close();
+      }}
+    >
+      <DialogHeader
+        title={source ? `执行增量同步 · ${source.display_name}` : "执行增量同步"}
+        onOpenChange={(next) => {
+          if (!next) close();
+        }}
+      />
+      {source && (
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            void submitBatch();
+          }}
+        >
+          <VStack gap={3}>
+            {applyErr && <Banner role="alert" status="error" title={applyErr} />}
+            <TextInput
+              label="增量游标（cursor）"
+              placeholder="例如：cursor-2026-11-30"
+              value={cursor}
+              isDisabled={applying}
+              onChange={setCursor}
+            />
+            <VStack gap={2}>
+              <HStack gap={2} hAlign="between" vAlign="center">
+                <Text weight="semibold">新增 / 替换条目</Text>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  label="添加一条"
+                  isDisabled={applying}
+                  onClick={addUpsertRow}
+                />
+              </HStack>
+              {upserts.map((row, index) => (
+                <Card key={row.key}>
+                  <VStack gap={2}>
+                    <HStack gap={2} hAlign="between" vAlign="center">
+                      <Text type="supporting">条目 #{index + 1}</Text>
+                      {upserts.length > 1 && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          label="移除"
+                          isDisabled={applying}
+                          onClick={() => removeUpsertRow(row.key)}
+                        />
+                      )}
+                    </HStack>
+                    <TextInput
+                      label="外部 ID（external_id）"
+                      placeholder="例如：page-100"
+                      value={row.external_id}
+                      isDisabled={applying}
+                      onChange={(v) => updateUpsert(row.key, { external_id: v })}
+                    />
+                    <TextInput
+                      label="标题"
+                      placeholder="例如：7×24 监控 SLA 规范"
+                      value={row.title}
+                      isDisabled={applying}
+                      onChange={(v) => updateUpsert(row.key, { title: v })}
+                    />
+                    <TextArea
+                      label="正文内容"
+                      rows={3}
+                      value={row.content}
+                      isDisabled={applying}
+                      onChange={(v) => updateUpsert(row.key, { content: v })}
+                    />
+                  </VStack>
+                </Card>
+              ))}
+            </VStack>
+            <TextArea
+              label="本次删除的外部 ID（可选，每行一个或逗号分隔）"
+              rows={2}
+              value={deletesText}
+              isDisabled={applying}
+              onChange={setDeletesText}
+            />
+            <HStack gap={2} hAlign="end">
+              <Button
+                type="button"
+                variant="secondary"
+                label="取消"
+                isDisabled={applying}
+                onClick={close}
+              />
+              <Button
+                type="submit"
+                variant="primary"
+                label={applying ? "同步中…" : "提交增量批次"}
+                isDisabled={applying}
+              />
+            </HStack>
+          </VStack>
+        </form>
+      )}
+    </Dialog>
+  );
+}
+
+export function VersionSyncPanel({
+  productId,
+  versionId,
+  onCountChange,
+  onDocsChanged,
+}: {
+  productId: string;
+  versionId: string;
+  onCountChange?: (count: number) => void;
+  onDocsChanged?: () => void;
+}) {
+  const [sources, setSources] = useState<SyncSource[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [err, setErr] = useState("");
+  const [showCreate, setShowCreate] = useState(false);
+  const [createSession, setCreateSession] = useState(0);
+  const [activeSource, setActiveSource] = useState<SyncSource | null>(null);
+  const [batchSession, setBatchSession] = useState(0);
+  const [receipt, setReceipt] = useState<SyncBatchReceipt | null>(null);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    setErr("");
+    try {
+      const list = await api.syncSources(productId, versionId);
+      setSources(list);
+      onCountChange?.(list.length);
+    } catch (e) {
+      setErr(errorText(e, "同步来源读取失败"));
+    } finally {
+      setLoading(false);
+    }
+  }, [productId, versionId, onCountChange]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
 
   return (
     <VStack gap={4}>
@@ -233,7 +482,14 @@ export function VersionSyncPanel({
               按来源标识与游标同步新增、替换与删除；相同内容重放幂等不产生重复版本，删除或替换后的新检索可见性可解释且不影响历史投标冻结件。
             </Text>
           </VStack>
-          <Button variant="primary" label="登记同步来源" onClick={openCreate} />
+          <Button
+            variant="primary"
+            label="登记同步来源"
+            onClick={() => {
+              setCreateSession((session) => session + 1);
+              setShowCreate(true);
+            }}
+          />
         </HStack>
       </Card>
 
@@ -279,15 +535,16 @@ export function VersionSyncPanel({
                         size="sm"
                         variant="secondary"
                         label="执行增量批次"
-                        onClick={() => openBatch(src)}
+                        onClick={() => {
+                          setBatchSession((session) => session + 1);
+                          setActiveSource(src);
+                        }}
                       />
                     </HStack>
                   }
                   description={
                     <HStack gap={3} wrap="wrap" vAlign="center">
-                      <Text type="supporting">
-                        当前游标：{src.cursor ? src.cursor : "—"}
-                      </Text>
+                      <Text type="supporting">当前游标：{src.cursor ? src.cursor : "—"}</Text>
                       <Text type="supporting" hasTabularNumbers>
                         最近同步：{formatTime(src.last_synced_at)}
                       </Text>
@@ -300,221 +557,30 @@ export function VersionSyncPanel({
         </Card>
       )}
 
-      {receipt && (
-        <Card>
-          <VStack gap={3}>
-            <HStack gap={2} hAlign="between" vAlign="center" wrap="wrap">
-              <HStack gap={2} vAlign="center" wrap="wrap">
-                <Text weight="semibold">最近一次增量同步回执</Text>
-                <Code>{receipt.source_key}</Code>
-                <Badge variant="info" label={`游标 ${receipt.cursor || "—"}`} />
-              </HStack>
-              <Text type="supporting" hasTabularNumbers>
-                新增 {receipt.created} · 幂等跳过 {receipt.unchanged} · 替换 {receipt.replaced} · 删除 {receipt.deleted}
-              </Text>
-            </HStack>
-            <List hasDividers>
-              {receipt.items.map((item, idx) => {
-                const act = actionMeta[item.action] ?? {
-                  label: item.action,
-                  variant: "neutral" as const,
-                };
-                return (
-                  <ListItem
-                    key={`${item.external_id}-${idx}`}
-                    label={
-                      <HStack gap={2} vAlign="center" wrap="wrap">
-                        <Code>{item.external_id}</Code>
-                        <Badge variant={act.variant} label={act.label} />
-                      </HStack>
-                    }
-                    description={
-                      <Text type="supporting">
-                        {visibilityReasonLabels[item.visibility_reason] ?? item.visibility_reason}
-                      </Text>
-                    }
-                  />
-                );
-              })}
-            </List>
-          </VStack>
-        </Card>
-      )}
+      {receipt && <SyncReceiptCard receipt={receipt} />}
 
-      <Dialog
-        isOpen={showCreate}
-        onOpenChange={(open) => {
-          if (!open && !creating) setShowCreate(false);
+      <CreateSourceDialog
+        key={createSession}
+        open={showCreate}
+        productId={productId}
+        versionId={versionId}
+        onClose={() => setShowCreate(false)}
+        onCreated={load}
+      />
+      <SyncBatchDialog
+        key={batchSession}
+        source={activeSource}
+        productId={productId}
+        versionId={versionId}
+        onClose={() => setActiveSource(null)}
+        onApplied={async (next) => {
+          setReceipt(next);
+          await load();
+          if (next.created > 0 || next.replaced > 0 || next.deleted > 0) {
+            onDocsChanged?.();
+          }
         }}
-      >
-        <DialogHeader
-          title="登记外部同步来源"
-          onOpenChange={(open) => {
-            if (!open && !creating) setShowCreate(false);
-          }}
-        />
-        {showCreate && (
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              void submitCreate();
-            }}
-          >
-            <VStack gap={3}>
-              {createErr && <Banner role="alert" status="error" title={createErr} />}
-              <TextInput
-                label="来源唯一标识（source_key）"
-                placeholder="例如：confluence-secops"
-                value={sourceKey}
-                isDisabled={creating}
-                hasAutoFocus
-                onChange={setSourceKey}
-              />
-              <TextInput
-                label="来源名称"
-                placeholder="例如：安全运维知识库"
-                value={displayName}
-                isDisabled={creating}
-                onChange={setDisplayName}
-              />
-              <Selector
-                label="来源删除策略"
-                value={deletePolicy}
-                isDisabled={creating}
-                onChange={(v) => setDeletePolicy(v as SyncDeletePolicy)}
-                options={[
-                  { value: "disable", label: "停用并移出实时检索（推荐，保留历史审计）" },
-                  { value: "soft_delete", label: "软删除文档（移出目录与实时检索）" },
-                  { value: "retain", label: "保留原检索可见性（仅记录来源删除说明）" },
-                ]}
-              />
-              <HStack gap={2} hAlign="end">
-                <Button
-                  type="button"
-                  variant="secondary"
-                  label="取消"
-                  isDisabled={creating}
-                  onClick={() => setShowCreate(false)}
-                />
-                <Button
-                  type="submit"
-                  variant="primary"
-                  label={creating ? "保存中…" : "登记"}
-                  isDisabled={creating || !sourceKey.trim() || !displayName.trim()}
-                />
-              </HStack>
-            </VStack>
-          </form>
-        )}
-      </Dialog>
-
-      <Dialog
-        isOpen={!!activeSource}
-        onOpenChange={(open) => {
-          if (!open && !applying) setActiveSource(null);
-        }}
-      >
-        <DialogHeader
-          title={activeSource ? `执行增量同步 · ${activeSource.display_name}` : "执行增量同步"}
-          onOpenChange={(open) => {
-            if (!open && !applying) setActiveSource(null);
-          }}
-        />
-        {activeSource && (
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              void submitBatch();
-            }}
-          >
-            <VStack gap={3}>
-              {applyErr && <Banner role="alert" status="error" title={applyErr} />}
-              <TextInput
-                label="增量游标（cursor）"
-                placeholder="例如：cursor-2026-11-30"
-                value={cursor}
-                isDisabled={applying}
-                onChange={setCursor}
-              />
-              <VStack gap={2}>
-                <HStack gap={2} hAlign="between" vAlign="center">
-                  <Text weight="semibold">新增 / 替换条目</Text>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="ghost"
-                    label="添加一条"
-                    isDisabled={applying}
-                    onClick={addUpsertRow}
-                  />
-                </HStack>
-                {upserts.map((row, index) => (
-                  <Card key={row.key}>
-                    <VStack gap={2}>
-                      <HStack gap={2} hAlign="between" vAlign="center">
-                        <Text type="supporting">条目 #{index + 1}</Text>
-                        {upserts.length > 1 && (
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="ghost"
-                            label="移除"
-                            isDisabled={applying}
-                            onClick={() => removeUpsertRow(row.key)}
-                          />
-                        )}
-                      </HStack>
-                      <TextInput
-                        label="外部 ID（external_id）"
-                        placeholder="例如：page-100"
-                        value={row.external_id}
-                        isDisabled={applying}
-                        onChange={(v) => updateUpsert(row.key, { external_id: v })}
-                      />
-                      <TextInput
-                        label="标题"
-                        placeholder="例如：7×24 监控 SLA 规范"
-                        value={row.title}
-                        isDisabled={applying}
-                        onChange={(v) => updateUpsert(row.key, { title: v })}
-                      />
-                      <TextArea
-                        label="正文内容"
-                        rows={3}
-                        value={row.content}
-                        isDisabled={applying}
-                        onChange={(v) => updateUpsert(row.key, { content: v })}
-                      />
-                    </VStack>
-                  </Card>
-                ))}
-              </VStack>
-              <TextArea
-                label="本次删除的外部 ID（可选，每行一个或逗号分隔）"
-                rows={2}
-                value={deletesText}
-                isDisabled={applying}
-                onChange={setDeletesText}
-              />
-              <HStack gap={2} hAlign="end">
-                <Button
-                  type="button"
-                  variant="secondary"
-                  label="取消"
-                  isDisabled={applying}
-                  onClick={() => setActiveSource(null)}
-                />
-                <Button
-                  type="submit"
-                  variant="primary"
-                  label={applying ? "同步中…" : "提交增量批次"}
-                  isDisabled={applying}
-                />
-              </HStack>
-            </VStack>
-          </form>
-        )}
-      </Dialog>
+      />
     </VStack>
   );
 }

@@ -23,6 +23,151 @@ function parseCitations(raw: string): string[] {
     .filter(Boolean);
 }
 
+function errorText(error: unknown, fallback: string): string {
+  return error instanceof Error ? error.message : fallback;
+}
+
+type FaqDraft = { mode: "create" | "edit"; entry?: FaqEntry };
+
+function FaqEditorDialog({
+  draft,
+  productId,
+  versionId,
+  onClose,
+  onSaved,
+}: {
+  draft: FaqDraft | null;
+  productId: string;
+  versionId: string;
+  onClose: () => void;
+  onSaved: () => Promise<void>;
+}) {
+  const showToast = useToast();
+  const entry = draft?.entry;
+  const [question, setQuestion] = useState(entry?.question ?? "");
+  const [answer, setAnswer] = useState(entry?.answer ?? "");
+  const [citationsText, setCitationsText] = useState(
+    entry?.standard_citations.join("\n") ?? "",
+  );
+  const [enabled, setEnabled] = useState(entry?.enabled ?? true);
+  const [saving, setSaving] = useState(false);
+  const [formErr, setFormErr] = useState("");
+
+  function close() {
+    if (!saving) onClose();
+  }
+
+  async function submit() {
+    if (!draft || saving) return;
+    const q = question.trim();
+    const a = answer.trim();
+    if (!q || !a) {
+      setFormErr("问题与标准答案均不能为空。");
+      return;
+    }
+    setSaving(true);
+    setFormErr("");
+    try {
+      const standard_citations = parseCitations(citationsText);
+      if (draft.mode === "create") {
+        await api.createFaq(productId, versionId, {
+          question: q,
+          answer: a,
+          standard_citations,
+        });
+        showToast({ type: "info", body: "FAQ 条目已建立并加入本版本检索索引。" });
+      } else if (draft.entry) {
+        await api.updateFaq(productId, versionId, draft.entry.id, {
+          question: q,
+          answer: a,
+          standard_citations,
+          enabled,
+        });
+        showToast({ type: "info", body: "FAQ 条目已更新并局部刷新索引。" });
+      }
+      onClose();
+      await onSaved();
+    } catch (e) {
+      setFormErr(errorText(e, "保存 FAQ 失败"));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <Dialog
+      isOpen={!!draft}
+      onOpenChange={(open) => {
+        if (!open) close();
+      }}
+    >
+      <DialogHeader
+        title={draft?.mode === "edit" ? "编辑 FAQ 条目" : "新建 FAQ 条目"}
+        onOpenChange={(open) => {
+          if (!open) close();
+        }}
+      />
+      {draft && (
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            void submit();
+          }}
+        >
+          <VStack gap={3}>
+            {formErr && <Banner role="alert" status="error" title={formErr} />}
+            <TextInput
+              label="标准问题"
+              placeholder="例如：应急响应现场到场 SLA 是多少？"
+              value={question}
+              isDisabled={saving}
+              hasAutoFocus
+              onChange={setQuestion}
+            />
+            <TextArea
+              label="标准答复"
+              rows={5}
+              value={answer}
+              isDisabled={saving}
+              onChange={setAnswer}
+            />
+            <TextArea
+              label="参考出处（可选，每行一条或逗号分隔）"
+              rows={2}
+              value={citationsText}
+              isDisabled={saving}
+              onChange={setCitationsText}
+            />
+            {draft.mode === "edit" && (
+              <CheckboxInput
+                label="启用实时检索"
+                value={enabled}
+                isDisabled={saving}
+                onChange={setEnabled}
+              />
+            )}
+            <HStack gap={2} hAlign="end">
+              <Button
+                type="button"
+                variant="secondary"
+                label="取消"
+                isDisabled={saving}
+                onClick={close}
+              />
+              <Button
+                type="submit"
+                variant="primary"
+                label={saving ? "保存中…" : "保存"}
+                isDisabled={saving || !question.trim() || !answer.trim()}
+              />
+            </HStack>
+          </VStack>
+        </form>
+      )}
+    </Dialog>
+  );
+}
+
 export function VersionFaqPanel({
   productId,
   versionId,
@@ -36,13 +181,8 @@ export function VersionFaqPanel({
   const [items, setItems] = useState<FaqEntry[]>([]);
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState("");
-  const [editing, setEditing] = useState<{ mode: "create" | "edit"; entry?: FaqEntry } | null>(null);
-  const [question, setQuestion] = useState("");
-  const [answer, setAnswer] = useState("");
-  const [citationsText, setCitationsText] = useState("");
-  const [enabled, setEnabled] = useState(true);
-  const [saving, setSaving] = useState(false);
-  const [formErr, setFormErr] = useState("");
+  const [editing, setEditing] = useState<FaqDraft | null>(null);
+  const [editorSession, setEditorSession] = useState(0);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -52,7 +192,7 @@ export function VersionFaqPanel({
       setItems(list);
       onCountChange?.(list.length);
     } catch (e) {
-      setErr(e instanceof Error ? e.message : "FAQ 列表读取失败");
+      setErr(errorText(e, "FAQ 列表读取失败"));
     } finally {
       setLoading(false);
     }
@@ -62,59 +202,9 @@ export function VersionFaqPanel({
     void load();
   }, [load]);
 
-  function openCreate() {
-    setQuestion("");
-    setAnswer("");
-    setCitationsText("");
-    setEnabled(true);
-    setFormErr("");
-    setEditing({ mode: "create" });
-  }
-
-  function openEdit(entry: FaqEntry) {
-    setQuestion(entry.question);
-    setAnswer(entry.answer);
-    setCitationsText(entry.standard_citations.join("\n"));
-    setEnabled(entry.enabled);
-    setFormErr("");
-    setEditing({ mode: "edit", entry });
-  }
-
-  async function submit() {
-    if (!editing || saving) return;
-    const q = question.trim();
-    const a = answer.trim();
-    if (!q || !a) {
-      setFormErr("问题与标准答案均不能为空。");
-      return;
-    }
-    setSaving(true);
-    setFormErr("");
-    try {
-      const standard_citations = parseCitations(citationsText);
-      if (editing.mode === "create") {
-        await api.createFaq(productId, versionId, {
-          question: q,
-          answer: a,
-          standard_citations,
-        });
-        showToast({ type: "info", body: "FAQ 条目已建立并加入本版本检索索引。" });
-      } else if (editing.entry) {
-        await api.updateFaq(productId, versionId, editing.entry.id, {
-          question: q,
-          answer: a,
-          standard_citations,
-          enabled,
-        });
-        showToast({ type: "info", body: "FAQ 条目已更新并局部刷新索引。" });
-      }
-      setEditing(null);
-      await load();
-    } catch (e) {
-      setFormErr(e instanceof Error ? e.message : "保存 FAQ 失败");
-    } finally {
-      setSaving(false);
-    }
+  function openDraft(draft: FaqDraft) {
+    setEditorSession((session) => session + 1);
+    setEditing(draft);
   }
 
   async function toggleEnabled(entry: FaqEntry) {
@@ -130,7 +220,7 @@ export function VersionFaqPanel({
     } catch (e) {
       showToast({
         type: "error",
-        body: e instanceof Error ? e.message : "状态更新失败",
+        body: errorText(e, "状态更新失败"),
       });
     }
   }
@@ -146,7 +236,7 @@ export function VersionFaqPanel({
     } catch (e) {
       showToast({
         type: "error",
-        body: e instanceof Error ? e.message : "删除 FAQ 失败",
+        body: errorText(e, "删除 FAQ 失败"),
       });
     }
   }
@@ -161,7 +251,11 @@ export function VersionFaqPanel({
               FAQ 独立索引并参与产品问答与检索线索召回；投标正式举证仍回溯至原件正文、表行或已绑定原图。
             </Text>
           </VStack>
-          <Button variant="primary" label="新建 FAQ" onClick={openCreate} />
+          <Button
+            variant="primary"
+            label="新建 FAQ"
+            onClick={() => openDraft({ mode: "create" })}
+          />
         </HStack>
       </Card>
 
@@ -208,7 +302,7 @@ export function VersionFaqPanel({
                         size="sm"
                         variant="ghost"
                         label="编辑"
-                        onClick={() => openEdit(entry)}
+                        onClick={() => openDraft({ mode: "edit", entry })}
                       />
                       <Button
                         size="sm"
@@ -231,8 +325,8 @@ export function VersionFaqPanel({
                     {entry.standard_citations.length > 0 ? (
                       <HStack gap={1} wrap="wrap" vAlign="center">
                         <Text type="supporting">参考出处：</Text>
-                        {entry.standard_citations.map((c, idx) => (
-                          <Badge key={idx} variant="info" label={c} />
+                        {entry.standard_citations.map((citation, index) => (
+                          <Badge key={index} variant="info" label={citation} />
                         ))}
                       </HStack>
                     ) : null}
@@ -244,76 +338,14 @@ export function VersionFaqPanel({
         </Card>
       )}
 
-      <Dialog
-        isOpen={!!editing}
-        onOpenChange={(open) => {
-          if (!open && !saving) setEditing(null);
-        }}
-      >
-        <DialogHeader
-          title={editing?.mode === "edit" ? "编辑 FAQ 条目" : "新建 FAQ 条目"}
-          onOpenChange={(open) => {
-            if (!open && !saving) setEditing(null);
-          }}
-        />
-        {editing && (
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              void submit();
-            }}
-          >
-            <VStack gap={3}>
-              {formErr && <Banner role="alert" status="error" title={formErr} />}
-              <TextInput
-                label="标准问题"
-                placeholder="例如：应急响应现场到场 SLA 是多少？"
-                value={question}
-                isDisabled={saving}
-                hasAutoFocus
-                onChange={setQuestion}
-              />
-              <TextArea
-                label="标准答复"
-                rows={5}
-                value={answer}
-                isDisabled={saving}
-                onChange={setAnswer}
-              />
-              <TextArea
-                label="参考出处（可选，每行一条或逗号分隔）"
-                rows={2}
-                value={citationsText}
-                isDisabled={saving}
-                onChange={setCitationsText}
-              />
-              {editing.mode === "edit" && (
-                <CheckboxInput
-                  label="启用实时检索"
-                  value={enabled}
-                  isDisabled={saving}
-                  onChange={setEnabled}
-                />
-              )}
-              <HStack gap={2} hAlign="end">
-                <Button
-                  type="button"
-                  variant="secondary"
-                  label="取消"
-                  isDisabled={saving}
-                  onClick={() => setEditing(null)}
-                />
-                <Button
-                  type="submit"
-                  variant="primary"
-                  label={saving ? "保存中…" : "保存"}
-                  isDisabled={saving || !question.trim() || !answer.trim()}
-                />
-              </HStack>
-            </VStack>
-          </form>
-        )}
-      </Dialog>
+      <FaqEditorDialog
+        key={editorSession}
+        draft={editing}
+        productId={productId}
+        versionId={versionId}
+        onClose={() => setEditing(null)}
+        onSaved={load}
+      />
     </VStack>
   );
 }
