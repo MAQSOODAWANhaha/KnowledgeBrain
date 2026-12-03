@@ -1217,33 +1217,73 @@ pub async fn latest_supported_retrieval_policy_v2(
     }))
 }
 
+/// Row identity and score. Exact and semantic hits share one V3 envelope.
+struct EvidenceHitSource {
+    document_id: Uuid,
+    source_chunk_id: Uuid,
+    product_id: Uuid,
+    product_version_id: Uuid,
+    frozen_document_display_name: String,
+    chunk_sha256: String,
+    chunk_utf8: String,
+    chunk_byte_length: u64,
+    retrieval_raw_score: String,
+    pre_rerank_rrf_rank: Option<u32>,
+    source_type: KnowledgeSourceTypeV2,
+}
+
+/// The quote is the whole chunk. Rank is 1-based in the caller's order.
+fn evidence_hit_v3(
+    workspace_kind: &str,
+    index: usize,
+    source: EvidenceHitSource,
+) -> KnowledgeEvidenceHitV3 {
+    KnowledgeEvidenceHitV3 {
+        schema_version: KNOWLEDGE_EVIDENCE_SCHEMA_V3,
+        document_id: source.document_id,
+        source_chunk_id: source.source_chunk_id,
+        product_id: source.product_id,
+        product_version_id: source.product_version_id,
+        workspace_kind: workspace_kind.to_string(),
+        frozen_document_display_name: source.frozen_document_display_name,
+        chunk_sha256: source.chunk_sha256,
+        chunk_utf8: source.chunk_utf8,
+        chunk_byte_length: source.chunk_byte_length,
+        quote_start_offset: 0,
+        quote_end_offset: source.chunk_byte_length,
+        offset_unit: UTF8_BYTE_OFFSET_UNIT.to_string(),
+        retrieval_rank: index as u32 + 1,
+        retrieval_raw_score: source.retrieval_raw_score,
+        pre_rerank_rrf_rank: source.pre_rerank_rrf_rank,
+        retrieval_contract_version: KNOWLEDGE_EVIDENCE_CONTRACT_V2.into(),
+        source_type: source.source_type,
+        media: None,
+    }
+}
+
 fn exact_candidate_hit_v2(
     candidate: ExactCandidateV2,
     workspace_kind: &str,
     index: usize,
 ) -> KnowledgeEvidenceHitV3 {
     let chunk_byte_length = candidate.byte_length();
-    KnowledgeEvidenceHitV3 {
-        schema_version: KNOWLEDGE_EVIDENCE_SCHEMA_V3,
-        document_id: candidate.document_id,
-        source_chunk_id: candidate.source_chunk_id,
-        product_id: candidate.product_id,
-        product_version_id: candidate.product_version_id,
-        workspace_kind: workspace_kind.to_string(),
-        frozen_document_display_name: candidate.frozen_document_display_name,
-        chunk_sha256: hex::encode(Sha256::digest(candidate.chunk_utf8.as_bytes())),
-        chunk_utf8: candidate.chunk_utf8,
-        chunk_byte_length,
-        quote_start_offset: 0,
-        quote_end_offset: chunk_byte_length,
-        offset_unit: UTF8_BYTE_OFFSET_UNIT.to_string(),
-        retrieval_rank: index as u32 + 1,
-        retrieval_raw_score: "1.000000".into(),
-        pre_rerank_rrf_rank: None,
-        retrieval_contract_version: KNOWLEDGE_EVIDENCE_CONTRACT_V2.into(),
-        source_type: candidate.source_type,
-        media: None,
-    }
+    evidence_hit_v3(
+        workspace_kind,
+        index,
+        EvidenceHitSource {
+            document_id: candidate.document_id,
+            source_chunk_id: candidate.source_chunk_id,
+            product_id: candidate.product_id,
+            product_version_id: candidate.product_version_id,
+            frozen_document_display_name: candidate.frozen_document_display_name,
+            chunk_sha256: hex::encode(Sha256::digest(candidate.chunk_utf8.as_bytes())),
+            chunk_utf8: candidate.chunk_utf8,
+            chunk_byte_length,
+            retrieval_raw_score: "1.000000".into(),
+            pre_rerank_rrf_rank: None,
+            source_type: candidate.source_type,
+        },
+    )
 }
 
 fn append_semantic_tail_v2(
@@ -1282,27 +1322,23 @@ fn semantic_candidate_hit_v2(
 ) -> KnowledgeEvidenceHitV3 {
     let score = reranked.fixed_score();
     let candidate = reranked.candidate;
-    KnowledgeEvidenceHitV3 {
-        schema_version: KNOWLEDGE_EVIDENCE_SCHEMA_V3,
-        document_id: candidate.document_id,
-        source_chunk_id: candidate.source_chunk_id,
-        product_id: candidate.product_id,
-        product_version_id: candidate.product_version_id,
-        workspace_kind: workspace_kind.to_string(),
-        frozen_document_display_name: candidate.frozen_document_display_name,
-        chunk_sha256: candidate.chunk_sha256,
-        chunk_utf8: candidate.chunk_utf8,
-        chunk_byte_length: candidate.chunk_byte_length,
-        quote_start_offset: 0,
-        quote_end_offset: candidate.chunk_byte_length,
-        offset_unit: UTF8_BYTE_OFFSET_UNIT.to_string(),
-        retrieval_rank: index as u32 + 1,
-        retrieval_raw_score: score,
-        pre_rerank_rrf_rank: Some(candidate.pre_rerank_rrf_rank),
-        retrieval_contract_version: KNOWLEDGE_EVIDENCE_CONTRACT_V2.into(),
-        source_type: candidate.source_type,
-        media: None,
-    }
+    evidence_hit_v3(
+        workspace_kind,
+        index,
+        EvidenceHitSource {
+            document_id: candidate.document_id,
+            source_chunk_id: candidate.source_chunk_id,
+            product_id: candidate.product_id,
+            product_version_id: candidate.product_version_id,
+            frozen_document_display_name: candidate.frozen_document_display_name,
+            chunk_sha256: candidate.chunk_sha256,
+            chunk_utf8: candidate.chunk_utf8,
+            chunk_byte_length: candidate.chunk_byte_length,
+            retrieval_raw_score: score,
+            pre_rerank_rrf_rank: Some(candidate.pre_rerank_rrf_rank),
+            source_type: candidate.source_type,
+        },
+    )
 }
 
 /// Image OCR media whose chunk link, artifact revision, and available-object
