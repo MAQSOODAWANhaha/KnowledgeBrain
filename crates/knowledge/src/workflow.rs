@@ -1079,6 +1079,80 @@ pub async fn delete_generation(
     tx.commit().await.map_err(|e| e.to_string())
 }
 
+/// A live generation can still fail. A missing, deleted, or already settled row is left alone.
+async fn locked_failing_document(
+    tx: &mut Transaction<'_, Postgres>,
+    document_id: Uuid,
+    attempt: i32,
+) -> Result<bool, String> {
+    let current: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM knowledge_documents
+          WHERE id=$1 AND attempt=$2 AND deleted_at IS NULL
+            AND parse_status IN ('pending','processing','finalizing','failed')
+          FOR UPDATE",
+    )
+    .bind(document_id)
+    .bind(attempt)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(current.is_some())
+}
+
+/// Pending or published work for this key becomes failed.
+/// Zero rows means the document status stays as it was.
+async fn fail_matching_outbox(
+    tx: &mut Transaction<'_, Postgres>,
+    document_id: Uuid,
+    attempt: i32,
+    key: &str,
+    error: &str,
+) -> Result<u64, String> {
+    let changed = sqlx::query(
+        "UPDATE knowledge_job_outbox
+            SET state='failed', last_error=$4
+          WHERE document_id=$1 AND attempt=$2 AND job_key=$3
+            AND state IN ('pending','published')",
+    )
+    .bind(document_id)
+    .bind(attempt)
+    .bind(key)
+    .bind(error)
+    .execute(&mut **tx)
+    .await
+    .map_err(|e| e.to_string())?
+    .rows_affected();
+    Ok(changed)
+}
+
+/// Failed parse, a still-open summary, and an index that is no longer ready.
+async fn mark_document_failed(
+    tx: &mut Transaction<'_, Postgres>,
+    document_id: Uuid,
+    attempt: i32,
+    error: &str,
+) -> Result<(), String> {
+    sqlx::query(
+        "UPDATE knowledge_documents
+            SET parse_status='failed',
+                error_message=$3,
+                summary_status=CASE
+                    WHEN summary_status IN ('pending','processing') THEN 'failed'
+                    ELSE summary_status
+                END,
+                index_ready=false,
+                updated_at=now()
+          WHERE id=$1 AND attempt=$2",
+    )
+    .bind(document_id)
+    .bind(attempt)
+    .bind(error)
+    .execute(&mut **tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 pub async fn fail_job(
     pool: &PgPool,
     document_id: Uuid,
@@ -1090,16 +1164,11 @@ pub async fn fail_job(
     let before = capture_document_state(&mut tx, document_id)
         .await
         .map_err(|e| e.to_string())?;
-    let current:Option<Uuid>=sqlx::query_scalar("SELECT id FROM knowledge_documents WHERE id=$1 AND attempt=$2 AND deleted_at IS NULL AND parse_status IN ('pending','processing','finalizing','failed') FOR UPDATE")
-        .bind(document_id).bind(attempt).fetch_optional(&mut *tx).await.map_err(|e|e.to_string())?;
-    if current.is_none() {
+    if !locked_failing_document(&mut tx, document_id, attempt).await? {
         return Ok(());
     }
-    let changed=sqlx::query("UPDATE knowledge_job_outbox SET state='failed',last_error=$4 WHERE document_id=$1 AND attempt=$2 AND job_key=$3 AND state IN ('pending','published')")
-        .bind(document_id).bind(attempt).bind(key).bind(error).execute(&mut *tx).await.map_err(|e|e.to_string())?.rows_affected();
-    if changed > 0 {
-        sqlx::query("UPDATE knowledge_documents SET parse_status='failed',error_message=$3,summary_status=CASE WHEN summary_status IN ('pending','processing') THEN 'failed' ELSE summary_status END,index_ready=false,updated_at=now() WHERE id=$1 AND attempt=$2")
-            .bind(document_id).bind(attempt).bind(error).execute(&mut *tx).await.map_err(|e|e.to_string())?;
+    if fail_matching_outbox(&mut tx, document_id, attempt, key, error).await? > 0 {
+        mark_document_failed(&mut tx, document_id, attempt, error).await?;
     }
     record_document_change(&mut tx, document_id, before)
         .await
