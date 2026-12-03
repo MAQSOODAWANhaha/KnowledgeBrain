@@ -13,43 +13,43 @@ pub async fn workspace_slug_taken(
         .await
 }
 
+/// Columns decoded by `tag_from_row`. Workspace lists and single loads share
+/// this projection so a stored tag field cannot be added to only one of them.
+macro_rules! tag_row_sql {
+    ($tail:literal) => {
+        concat!(
+            "SELECT id, workspace_id, name, slug FROM knowledge_tags ",
+            $tail
+        )
+    };
+}
+
+fn tag_from_row(row: &sqlx::postgres::PgRow) -> Result<crate::Tag, sqlx::Error> {
+    Ok(crate::Tag {
+        id: row.try_get("id")?,
+        workspace_id: row.try_get("workspace_id")?,
+        name: row.try_get("name")?,
+        slug: row.try_get("slug")?,
+    })
+}
+
 pub async fn list_tags_for_workspace(
     pool: &PgPool,
     workspace_id: Uuid,
 ) -> Result<Vec<crate::Tag>, sqlx::Error> {
-    let rows = sqlx::query(
-        "SELECT id, name, slug FROM knowledge_tags WHERE workspace_id = $1 ORDER BY name",
-    )
-    .bind(workspace_id)
-    .fetch_all(pool)
-    .await?;
-    let mut out = Vec::new();
-    for t in rows {
-        let id: Uuid = t.try_get("id")?;
-        out.push(crate::Tag {
-            id,
-            workspace_id,
-            name: t.try_get("name")?,
-            slug: t.try_get("slug")?,
-        });
-    }
-    Ok(out)
+    let rows = sqlx::query(tag_row_sql!("WHERE workspace_id = $1 ORDER BY name"))
+        .bind(workspace_id)
+        .fetch_all(pool)
+        .await?;
+    rows.iter().map(tag_from_row).collect()
 }
 
 pub async fn load_tag(pool: &PgPool, tag_id: Uuid) -> Result<Option<crate::Tag>, sqlx::Error> {
-    let t = sqlx::query("SELECT id, workspace_id, name, slug FROM knowledge_tags WHERE id = $1")
+    let row = sqlx::query(tag_row_sql!("WHERE id = $1"))
         .bind(tag_id)
         .fetch_optional(pool)
         .await?;
-    let Some(t) = t else {
-        return Ok(None);
-    };
-    Ok(Some(crate::Tag {
-        id: t.try_get("id")?,
-        workspace_id: t.try_get("workspace_id")?,
-        name: t.try_get("name")?,
-        slug: t.try_get("slug")?,
-    }))
+    row.as_ref().map(tag_from_row).transpose()
 }
 
 pub async fn tags_in_workspace(
