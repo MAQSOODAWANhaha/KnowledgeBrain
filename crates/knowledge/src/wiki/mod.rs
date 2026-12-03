@@ -1141,27 +1141,38 @@ fn reduce_merged_page(
     })
 }
 
-fn apply_patch(store: &mut WikiJob, version_id: Uuid, patch: ReducePatch) {
-    let existing = store.wiki.get(&(version_id, patch.slug.clone())).cloned();
-    let (id, category_path, folder_id) = if let Some(old) = existing {
-        (
-            old.id,
-            if old.category_path.is_empty() {
-                category_for(&patch.page_type, &patch.title)
-            } else {
-                old.category_path
-            },
-            old.folder_id,
-        )
-    } else {
-        (
-            Uuid::new_v4(),
-            category_for(&patch.page_type, &patch.title),
-            None,
-        )
+struct KeptPageIdentity {
+    id: Uuid,
+    category_path: Vec<String>,
+    folder_id: Option<Uuid>,
+}
+
+/// An existing page keeps its id and folder. An empty category is filled from
+/// the reduced page type; a new page starts with that category and no folder.
+fn kept_page_identity(existing: Option<&WikiPage>, patch: &ReducePatch) -> KeptPageIdentity {
+    let Some(existing) = existing else {
+        return KeptPageIdentity {
+            id: Uuid::new_v4(),
+            category_path: category_for(&patch.page_type, &patch.title),
+            folder_id: None,
+        };
     };
+    let category_path = if existing.category_path.is_empty() {
+        category_for(&patch.page_type, &patch.title)
+    } else {
+        existing.category_path.clone()
+    };
+    KeptPageIdentity {
+        id: existing.id,
+        category_path,
+        folder_id: existing.folder_id,
+    }
+}
+
+fn apply_patch(store: &mut WikiJob, version_id: Uuid, patch: ReducePatch) {
+    let kept = kept_page_identity(store.wiki.get(&(version_id, patch.slug.clone())), &patch);
     let page = WikiPage {
-        id,
+        id: kept.id,
         product_version_id: version_id,
         slug: patch.slug.clone(),
         title: patch.title.clone(),
@@ -1172,8 +1183,8 @@ fn apply_patch(store: &mut WikiJob, version_id: Uuid, patch: ReducePatch) {
         aliases: patch.aliases,
         source_refs: patch.source_refs,
         chunk_refs: patch.chunk_refs,
-        category_path,
-        folder_id,
+        category_path: kept.category_path,
+        folder_id: kept.folder_id,
     };
     store.wiki.insert((version_id, patch.slug.clone()), page);
     index_wiki_page(
