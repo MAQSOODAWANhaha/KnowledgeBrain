@@ -976,27 +976,51 @@ pub async fn stage_index(
         return Ok(false);
     }
     if replace_chunks {
-        sqlx::query(
-            "DELETE FROM knowledge_chunks WHERE document_id=$1 AND generation=$2 AND chunk_type<>'wiki_page'",
-        )
-        .bind(document_id)
-        .bind(attempt)
-        .execute(&mut *tx)
+        delete_replaced_chunks(&mut tx, document_id, attempt).await?;
+    } else {
+        delete_replaced_embeddings(&mut tx, document_id, attempt).await?;
+    }
+    // An embedding pass writes vectors only. The chunks were staged earlier.
+    let staged_chunks = if replace_chunks { chunks } else { &[] };
+    crate::catalog::chunks::append_document_chunks_tx(&mut tx, staged_chunks, embeddings, &[])
         .await
         .map_err(|e| e.to_string())?;
-    } else {
-        sqlx::query("DELETE FROM knowledge_chunk_embeddings WHERE chunk_id IN (SELECT id FROM knowledge_chunks WHERE document_id=$1 AND generation=$2)").bind(document_id).bind(attempt).execute(&mut *tx).await.map_err(|e|e.to_string())?;
-    }
-    crate::catalog::chunks::append_document_chunks_tx(
-        &mut tx,
-        if replace_chunks { chunks } else { &[] },
-        embeddings,
-        &[],
-    )
-    .await
-    .map_err(|e| e.to_string())?;
     tx.commit().await.map_err(|e| e.to_string())?;
     Ok(true)
+}
+
+/// This attempt's chunks leave before the replacement is written. Wiki pages stay.
+async fn delete_replaced_chunks(
+    tx: &mut Transaction<'_, Postgres>,
+    document_id: Uuid,
+    attempt: i32,
+) -> Result<(), String> {
+    sqlx::query(
+        "DELETE FROM knowledge_chunks WHERE document_id=$1 AND generation=$2 AND chunk_type<>'wiki_page'",
+    )
+    .bind(document_id)
+    .bind(attempt)
+    .execute(&mut **tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// This attempt's embeddings leave. The chunks themselves stay for the new vectors.
+async fn delete_replaced_embeddings(
+    tx: &mut Transaction<'_, Postgres>,
+    document_id: Uuid,
+    attempt: i32,
+) -> Result<(), String> {
+    sqlx::query(
+        "DELETE FROM knowledge_chunk_embeddings WHERE chunk_id IN (SELECT id FROM knowledge_chunks WHERE document_id=$1 AND generation=$2)",
+    )
+    .bind(document_id)
+    .bind(attempt)
+    .execute(&mut **tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 pub async fn update_status(
