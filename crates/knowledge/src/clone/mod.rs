@@ -376,6 +376,7 @@ async fn insert_cloned_document(
         target_version_id,
         copy_keep,
     } = insert;
+    let state = cloned_document_state(source, op, copy_keep)?;
     sqlx::query(
         "INSERT INTO knowledge_documents (
             id, product_version_id, title, parse_status, enable_status,
@@ -386,35 +387,69 @@ async fn insert_cloned_document(
     .bind(document_id)
     .bind(target_version_id)
     .bind(source.get::<String, _>("title"))
-    .bind(if copy_keep { "processing" } else { "pending" })
-    .bind(if copy_keep { "enabled" } else { "disabled" })
+    .bind(state.parse_status)
+    .bind(state.enable_status)
     .bind(source.get::<String, _>("file_name"))
     .bind(source.get::<i64, _>("file_size"))
     .bind(source.get::<String, _>("file_hash"))
     .bind(source.get::<String, _>("object_ref"))
     .bind(source.get::<String, _>("doc_type"))
     .bind(source.get::<Option<serde_json::Value>, _>("source_passages"))
-    .bind(if copy_keep {
-        source.get::<String, _>("description")
-    } else {
-        String::new()
-    })
-    .bind(if copy_keep {
-        source
-            .try_get::<crate::SummaryStatus, _>("summary_status")
-            .map_err(|error| error.to_string())?
-    } else {
-        crate::SummaryStatus::None
-    })
-    .bind(if op == "keep" {
-        source.get::<Option<serde_json::Value>, _>("process_overrides")
-    } else {
-        None
-    })
+    .bind(state.description)
+    .bind(state.summary_status)
+    .bind(state.process_overrides)
     .execute(&mut **tx)
     .await
     .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// Index copies start processing and enabled, with the source description and
+/// summary. A keep still copies process overrides when the index is not copied.
+/// Other operations start pending and disabled, with an empty description,
+/// no summary, and no overrides.
+struct ClonedDocumentState {
+    parse_status: &'static str,
+    enable_status: &'static str,
+    description: String,
+    summary_status: crate::SummaryStatus,
+    process_overrides: Option<serde_json::Value>,
+}
+
+fn cloned_document_state(
+    source: &sqlx::postgres::PgRow,
+    op: &str,
+    copy_keep: bool,
+) -> Result<ClonedDocumentState, String> {
+    if !copy_keep {
+        return Ok(ClonedDocumentState {
+            parse_status: "pending",
+            enable_status: "disabled",
+            description: String::new(),
+            summary_status: crate::SummaryStatus::None,
+            process_overrides: kept_process_overrides(source, op),
+        });
+    }
+    let description = source.get("description");
+    let summary_status = source
+        .try_get("summary_status")
+        .map_err(|error| error.to_string())?;
+    Ok(ClonedDocumentState {
+        parse_status: "processing",
+        enable_status: "enabled",
+        description,
+        summary_status,
+        process_overrides: kept_process_overrides(source, op),
+    })
+}
+
+/// Only a keep carries the source overrides. Add and replace start from none.
+fn kept_process_overrides(source: &sqlx::postgres::PgRow, op: &str) -> Option<serde_json::Value> {
+    if op == "keep" {
+        source.get("process_overrides")
+    } else {
+        None
+    }
 }
 
 async fn publish_kept_clone(
