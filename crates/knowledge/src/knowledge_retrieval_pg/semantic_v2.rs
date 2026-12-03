@@ -4,6 +4,7 @@ use super::{
 };
 use crate::knowledge_retrieval::{
     EmbeddingRevisionV2, KnowledgeRetrievalError, KnowledgeSourceTypeV2,
+    RETRIEVAL_TRUSTED_SOURCE_TYPES_V2,
 };
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -30,9 +31,6 @@ const SIGNAL_TYPES: [&str; 8] = [
     "graph_node",
     "wiki_page",
 ];
-
-/// Chunk types a signal may fold onto. Derived rows are not evidence themselves.
-const TRUSTED_SOURCE_TYPES: [&str; 3] = ["text", "parent_text", "image_ocr"];
 
 #[derive(Clone, Debug)]
 pub(crate) struct QueryEmbeddingV2 {
@@ -1061,6 +1059,7 @@ async fn load_signals(
         .collect())
 }
 
+/// Chunk types a signal may fold onto. Derived rows are not evidence themselves.
 async fn load_sources(
     tx: &mut Transaction<'_, Postgres>,
     workspace_kind: &str,
@@ -1070,7 +1069,7 @@ async fn load_sources(
         tx,
         workspace_kind,
         versions,
-        TRUSTED_SOURCE_TYPES.as_slice(),
+        RETRIEVAL_TRUSTED_SOURCE_TYPES_V2.as_slice(),
     )
     .await?;
     Ok(chunks

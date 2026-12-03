@@ -11,8 +11,9 @@ use crate::knowledge_retrieval::{
     KnowledgeEvidenceBatchV1, KnowledgeEvidenceBatchV3, KnowledgeEvidenceHitV1,
     KnowledgeEvidenceHitV3, KnowledgeEvidenceMediaV1, KnowledgeEvidenceScopeV2,
     KnowledgeRetrievalError, KnowledgeRetrievalPort, KnowledgeRetrievalPortV3,
-    KnowledgeSourceTypeV2, ProductEvidenceRequestV1, RerankRevisionV2, RetrievalPolicyIdentityV1,
-    RetrievalPolicyV2, UTF8_BYTE_OFFSET_UNIT, validate_evidence_batch, validate_evidence_batch_v3,
+    KnowledgeSourceTypeV2, ProductEvidenceRequestV1, RETRIEVAL_TRUSTED_SOURCE_TYPES_V2,
+    RerankRevisionV2, RetrievalPolicyIdentityV1, RetrievalPolicyV2, UTF8_BYTE_OFFSET_UNIT,
+    validate_evidence_batch, validate_evidence_batch_v3,
 };
 use async_trait::async_trait;
 use rust_decimal::{Decimal, RoundingStrategy};
@@ -680,7 +681,6 @@ impl PostgresKnowledgeRetrievalAdapter {
             selected_versions,
             requirement_text,
         } = scope;
-        let trusted_types = ["text", "parent_text", "image_ocr"];
         let rows = sqlx::query(
             "SELECT c.id AS source_chunk_id,c.content,c.chunk_type,
                     d.id AS document_id,d.file_name,
@@ -700,7 +700,7 @@ impl PostgresKnowledgeRetrievalAdapter {
         )
         .bind(workspace_kind)
         .bind(selected_versions)
-        .bind(trusted_types)
+        .bind(RETRIEVAL_TRUSTED_SOURCE_TYPES_V2)
         .fetch_all(&mut **tx)
         .await
         .map_err(database_unavailable)?;
