@@ -1599,13 +1599,16 @@ async fn persist_image_work(
         .map_err(|e| format!("join required image persistence: {e}"))?
 }
 
-async fn fail_stage_retryable(
+/// Close the failed stage span and cancel stages waiting on it.
+/// The caller still records the document attempt: a retryable failure returns
+/// the error, and a terminal failure also closes the root span without returning it.
+async fn close_failed_stage(
     pool: &PgPool,
     document_id: Uuid,
     attempt: i32,
     stage: &str,
     message: &str,
-) -> Result<(), String> {
+) {
     let _ = crate::finish_span(
         pool,
         document_id,
@@ -1616,6 +1619,16 @@ async fn fail_stage_retryable(
     )
     .await;
     let _ = crate::cancel_dependent_stages(pool, document_id, attempt, stage).await;
+}
+
+async fn fail_stage_retryable(
+    pool: &PgPool,
+    document_id: Uuid,
+    attempt: i32,
+    stage: &str,
+    message: &str,
+) -> Result<(), String> {
+    close_failed_stage(pool, document_id, attempt, stage, message).await;
     crate::workflow::update_status(
         pool,
         document_id,
@@ -1635,16 +1648,7 @@ async fn fail_pipeline(
     stage: &str,
     message: &str,
 ) -> Result<(), String> {
-    let _ = crate::finish_span(
-        pool,
-        document_id,
-        attempt,
-        stage,
-        crate::obs::STATUS_FAILED,
-        Some(serde_json::json!({"error": message})),
-    )
-    .await;
-    let _ = crate::cancel_dependent_stages(pool, document_id, attempt, stage).await;
+    close_failed_stage(pool, document_id, attempt, stage, message).await;
     let _ = crate::finish_span(
         pool,
         document_id,
