@@ -1558,30 +1558,37 @@ pub fn parse_stored_url(bytes: &[u8]) -> (bool, String) {
 async fn persist_and_rewrite_images(
     result: &docparser::ReadResult,
 ) -> Result<(String, Option<docparser::SourceContract>), String> {
-    let (md, blobs, contract) = docparser::rewrite_images_with_contract(result)
+    let (markdown, blobs, contract) = docparser::rewrite_images_with_contract(result)
         .await
         .map_err(|e| e.0)?;
-    let rewritten = md.clone();
-    persist_image_work(move || -> Result<(), String> {
-        for (hash, data) in blobs {
-            platform::write_blob(&hash, &data)
-                .map_err(|e| format!("persist required image {hash}: {e}"))?;
-        }
-        // Verify all owned Markdown targets, including references which the
-        // parser already expressed as object keys, before publishing Markdown.
-        for key in crate::enrichment::markdown_image_keys(&md) {
-            if let Some(hash) = key.strip_prefix("objects/") {
-                let bytes = platform::read_blob(hash)
-                    .map_err(|e| format!("required image {hash} unavailable: {e}"))?;
-                if platform::sha256_hex(&bytes) != hash {
-                    return Err(format!("required image {hash} digest mismatch"));
-                }
-            }
-        }
-        Ok(())
-    })
-    .await?;
+    let rewritten = markdown.clone();
+    persist_image_work(move || store_rewritten_images(markdown, blobs)).await?;
     Ok((rewritten, contract))
+}
+
+/// Write owned image blobs, then verify every `objects/` Markdown target.
+/// A parser reference that is already an object key is checked the same way,
+/// before the caller publishes the Markdown.
+fn store_rewritten_images(markdown: String, blobs: Vec<(String, Vec<u8>)>) -> Result<(), String> {
+    for (hash, data) in blobs {
+        platform::write_blob(&hash, &data)
+            .map_err(|e| format!("persist required image {hash}: {e}"))?;
+    }
+    verify_owned_markdown_images(&markdown)
+}
+
+fn verify_owned_markdown_images(markdown: &str) -> Result<(), String> {
+    for key in crate::enrichment::markdown_image_keys(markdown) {
+        let Some(hash) = key.strip_prefix("objects/") else {
+            continue;
+        };
+        let bytes = platform::read_blob(hash)
+            .map_err(|e| format!("required image {hash} unavailable: {e}"))?;
+        if platform::sha256_hex(&bytes) != hash {
+            return Err(format!("required image {hash} digest mismatch"));
+        }
+    }
+    Ok(())
 }
 
 async fn persist_image_work(
