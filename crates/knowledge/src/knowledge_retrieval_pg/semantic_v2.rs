@@ -410,14 +410,10 @@ impl PostgresKnowledgeRetrievalAdapter {
         let query_embedding = embedding_client.embed(requirement_text, &validated).await?;
         validate_query_embedding(&query_embedding, &validated.policy)?;
 
-        let mut tx = self.pool.begin().await.map_err(db)?;
         // PostgreSQL forbids FOR SHARE in a transaction declared READ ONLY. This
         // transaction performs reads only, but remains formally read-write so the
         // policy/revision row locks can serialize irreversible revocation.
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-            .execute(&mut *tx)
-            .await
-            .map_err(db)?;
+        let mut tx = super::begin_repeatable_read(&self.pool).await?;
         lock_supported_policy_in_snapshot(&mut tx, policy_identity, &validated).await?;
         let result = recall_in_snapshot(
             &mut tx,
