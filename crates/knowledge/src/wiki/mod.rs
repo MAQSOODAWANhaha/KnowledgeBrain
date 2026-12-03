@@ -260,57 +260,77 @@ fn collect_claimed_ingest(
     version_id: Uuid,
     claimed: &[WikiPendingOp],
 ) -> Result<ClaimedIngest, String> {
-    let mut grouped: std::collections::HashMap<String, Vec<SlugUpdate>> =
-        std::collections::HashMap::new();
-    let mut done_ids = Vec::new();
-    let mut mapped = Vec::new();
+    let mut batch = ClaimedIngest {
+        grouped: std::collections::HashMap::new(),
+        done_ids: Vec::new(),
+        mapped: Vec::new(),
+    };
     for op in claimed {
-        match op.op.as_str() {
-            OP_RETRACT => {
-                for update in retract_document_updates(store, version_id, op)? {
-                    grouped.entry(update.slug.clone()).or_default().push(update);
-                }
-                done_ids.push(op.id);
-            }
-            _ => {
-                let Some(document_id) = op.document_id else {
-                    done_ids.push(op.id);
-                    continue;
-                };
-                if is_tombstoned_on_job(store, version_id, document_id) {
-                    store.finalize_subtask(document_id);
-                    done_ids.push(op.id);
-                    continue;
-                }
-                match map_document(store, version_id, document_id) {
-                    Ok(updates) if updates.is_empty() => {
-                        store.finalize_subtask(document_id);
-                        done_ids.push(op.id);
-                    }
-                    Ok(updates) => {
-                        for update in updates {
-                            grouped.entry(update.slug.clone()).or_default().push(update);
-                        }
-                        mapped.push((op.id, document_id));
-                    }
-                    Err(_) => {
-                        record_ingest_failure(
-                            store,
-                            op.id,
-                            document_id,
-                            "wiki map failed",
-                            &mut done_ids,
-                        );
-                    }
-                }
-            }
+        if op.op == OP_RETRACT {
+            retract_claimed_op(store, version_id, op, &mut batch)?;
+        } else {
+            ingest_claimed_op(store, version_id, op, &mut batch);
         }
     }
-    Ok(ClaimedIngest {
-        grouped,
-        done_ids,
-        mapped,
-    })
+    Ok(batch)
+}
+
+fn group_slug_updates(
+    grouped: &mut std::collections::HashMap<String, Vec<SlugUpdate>>,
+    updates: Vec<SlugUpdate>,
+) {
+    for update in updates {
+        grouped.entry(update.slug.clone()).or_default().push(update);
+    }
+}
+
+/// A retract finishes in this batch. Its page updates join the slug groups first.
+fn retract_claimed_op(
+    store: &mut WikiJob,
+    version_id: Uuid,
+    op: &WikiPendingOp,
+    batch: &mut ClaimedIngest,
+) -> Result<(), String> {
+    let updates = retract_document_updates(store, version_id, op)?;
+    group_slug_updates(&mut batch.grouped, updates);
+    batch.done_ids.push(op.id);
+    Ok(())
+}
+
+/// No document, a tombstone, or an empty map is already finished.
+/// Mapped pages wait for reduce. A map error is counted and may finish the op.
+fn ingest_claimed_op(
+    store: &mut WikiJob,
+    version_id: Uuid,
+    op: &WikiPendingOp,
+    batch: &mut ClaimedIngest,
+) {
+    let Some(document_id) = op.document_id else {
+        batch.done_ids.push(op.id);
+        return;
+    };
+    if is_tombstoned_on_job(store, version_id, document_id) {
+        store.finalize_subtask(document_id);
+        batch.done_ids.push(op.id);
+        return;
+    }
+    match map_document(store, version_id, document_id) {
+        Ok(updates) if updates.is_empty() => {
+            store.finalize_subtask(document_id);
+            batch.done_ids.push(op.id);
+        }
+        Ok(updates) => {
+            group_slug_updates(&mut batch.grouped, updates);
+            batch.mapped.push((op.id, document_id));
+        }
+        Err(_) => record_ingest_failure(
+            store,
+            op.id,
+            document_id,
+            "wiki map failed",
+            &mut batch.done_ids,
+        ),
+    }
 }
 
 fn finish_mapped_ingest(
