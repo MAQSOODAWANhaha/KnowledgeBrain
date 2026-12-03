@@ -1216,40 +1216,82 @@ fn channel_ranks(
         .collect()
 }
 
+/// Active signals of one chunk type, in the caller's set order.
+fn active_signal_ids(
+    signals: &HashMap<Uuid, Signal>,
+    active: &HashSet<Uuid>,
+    chunk_type: &str,
+) -> Vec<Uuid> {
+    active
+        .iter()
+        .filter(|id| {
+            signals
+                .get(id)
+                .is_some_and(|signal| signal.chunk_type == chunk_type)
+        })
+        .copied()
+        .collect()
+}
+
+/// Graph nodes name their source chunks. A NULL element fails the recall.
+const GRAPH_SIGNAL_CHUNK_IDS_SQL: &str = "\
+SELECT s.id, n.chunk_ids
+  FROM knowledge_chunks s
+  JOIN knowledge_graph_nodes n
+    ON n.product_version_id = s.product_version_id
+   AND n.document_id = s.document_id
+   AND n.name = s.context_header
+   AND n.generation = s.generation
+ WHERE s.id = ANY($1::uuid[])
+   AND s.content = n.name
+ ORDER BY s.id";
+
+/// Published wiki pages store source chunk ids as JSON UUID strings.
+const WIKI_SIGNAL_CHUNK_REFS_SQL: &str = "\
+SELECT s.id, w.chunk_refs
+  FROM knowledge_chunks s
+  JOIN knowledge_wiki_pages w
+    ON w.product_version_id = s.product_version_id
+   AND w.slug = s.context_header
+ WHERE s.id = ANY($1::uuid[])
+   AND s.content = w.content
+   AND w.status = 'published'
+   AND w.deleted_at IS NULL
+ ORDER BY s.id";
+
+/// One signal row decoded to its id and the source chunk ids it names.
+type SignalChunkIds =
+    fn(&sqlx::postgres::PgRow) -> Result<(Uuid, Vec<Uuid>), KnowledgeRetrievalError>;
+
+async fn load_signal_chunk_ids(
+    tx: &mut Transaction<'_, Postgres>,
+    ids: &[Uuid],
+    sql: &'static str,
+    chunk_ids: SignalChunkIds,
+) -> Result<HashMap<Uuid, Vec<Uuid>>, KnowledgeRetrievalError> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows = sqlx::query(sql)
+        .bind(ids)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(db)?;
+    rows.into_iter().map(|row| chunk_ids(&row)).collect()
+}
+
 async fn load_graph_refs(
     tx: &mut Transaction<'_, Postgres>,
     signals: &HashMap<Uuid, Signal>,
     active: &HashSet<Uuid>,
 ) -> Result<HashMap<Uuid, Vec<Uuid>>, KnowledgeRetrievalError> {
-    let ids = active
-        .iter()
-        .filter(|id| {
-            signals
-                .get(id)
-                .is_some_and(|s| s.chunk_type == "graph_node")
-        })
-        .copied()
-        .collect::<Vec<_>>();
-    if ids.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let rows=sqlx::query("SELECT s.id,n.chunk_ids FROM knowledge_chunks s JOIN knowledge_graph_nodes n ON n.product_version_id=s.product_version_id AND n.document_id=s.document_id AND n.name=s.context_header AND n.generation=s.generation WHERE s.id=ANY($1::uuid[]) AND s.content=n.name ORDER BY s.id")
-        .bind(&ids).fetch_all(&mut **tx).await.map_err(db)?;
-    let mut refs = HashMap::new();
-    for row in rows {
-        let id = row
-            .try_get::<Uuid, _>("id")
-            .map_err(|error| integrity(format!("invalid graph signal id: {error}")))?;
-        let values = row
-            .try_get::<Vec<Option<Uuid>>, _>("chunk_ids")
-            .map_err(|error| integrity(format!("invalid graph chunk_ids: {error}")))?;
-        let mut parsed = Vec::with_capacity(values.len());
-        for value in values {
-            parsed.push(value.ok_or_else(|| integrity("graph chunk_ids contains NULL"))?);
-        }
-        refs.insert(id, parsed);
-    }
-    Ok(refs)
+    load_signal_chunk_ids(
+        tx,
+        &active_signal_ids(signals, active, "graph_node"),
+        GRAPH_SIGNAL_CHUNK_IDS_SQL,
+        graph_signal_chunk_ids,
+    )
+    .await
 }
 
 async fn load_wiki_refs(
@@ -1257,35 +1299,49 @@ async fn load_wiki_refs(
     signals: &HashMap<Uuid, Signal>,
     active: &HashSet<Uuid>,
 ) -> Result<HashMap<Uuid, Vec<Uuid>>, KnowledgeRetrievalError> {
-    let ids = active
-        .iter()
-        .filter(|id| signals.get(id).is_some_and(|s| s.chunk_type == "wiki_page"))
-        .copied()
-        .collect::<Vec<_>>();
-    if ids.is_empty() {
-        return Ok(HashMap::new());
+    load_signal_chunk_ids(
+        tx,
+        &active_signal_ids(signals, active, "wiki_page"),
+        WIKI_SIGNAL_CHUNK_REFS_SQL,
+        wiki_signal_chunk_ids,
+    )
+    .await
+}
+
+fn graph_signal_chunk_ids(
+    row: &sqlx::postgres::PgRow,
+) -> Result<(Uuid, Vec<Uuid>), KnowledgeRetrievalError> {
+    let id = row
+        .try_get::<Uuid, _>("id")
+        .map_err(|error| integrity(format!("invalid graph signal id: {error}")))?;
+    let values = row
+        .try_get::<Vec<Option<Uuid>>, _>("chunk_ids")
+        .map_err(|error| integrity(format!("invalid graph chunk_ids: {error}")))?;
+    let mut parsed = Vec::with_capacity(values.len());
+    for value in values {
+        parsed.push(value.ok_or_else(|| integrity("graph chunk_ids contains NULL"))?);
     }
-    let rows=sqlx::query("SELECT s.id,w.chunk_refs FROM knowledge_chunks s JOIN knowledge_wiki_pages w ON w.product_version_id=s.product_version_id AND w.slug=s.context_header WHERE s.id=ANY($1::uuid[]) AND s.content=w.content AND w.status='published' AND w.deleted_at IS NULL ORDER BY s.id")
-        .bind(&ids).fetch_all(&mut **tx).await.map_err(db)?;
-    let mut refs = HashMap::new();
-    for row in rows {
-        let value = row.get::<Value, _>("chunk_refs");
-        let array = value
-            .as_array()
-            .ok_or_else(|| integrity("wiki chunk_refs is not an array"))?;
-        let mut parsed = Vec::with_capacity(array.len());
-        for item in array {
-            let text = item
-                .as_str()
-                .ok_or_else(|| integrity("wiki chunk_refs contains a non-string"))?;
-            parsed.push(
-                Uuid::parse_str(text)
-                    .map_err(|_| integrity("wiki chunk_refs contains an invalid UUID"))?,
-            );
-        }
-        refs.insert(row.get("id"), parsed);
+    Ok((id, parsed))
+}
+
+fn wiki_signal_chunk_ids(
+    row: &sqlx::postgres::PgRow,
+) -> Result<(Uuid, Vec<Uuid>), KnowledgeRetrievalError> {
+    let value = row.get::<Value, _>("chunk_refs");
+    let array = value
+        .as_array()
+        .ok_or_else(|| integrity("wiki chunk_refs is not an array"))?;
+    let mut parsed = Vec::with_capacity(array.len());
+    for item in array {
+        let text = item
+            .as_str()
+            .ok_or_else(|| integrity("wiki chunk_refs contains a non-string"))?;
+        parsed.push(
+            Uuid::parse_str(text)
+                .map_err(|_| integrity("wiki chunk_refs contains an invalid UUID"))?,
+        );
     }
-    Ok(refs)
+    Ok((row.get("id"), parsed))
 }
 
 fn fold_signal(
