@@ -196,7 +196,7 @@ fn revision_source(
     let previous_content: String = row.try_get("content")?;
     let context_header: String = row.try_get("context_header")?;
     let title: String = match faq_question {
-        Some(question) => format!("FAQ: {}", question.chars().take(80).collect::<String>()),
+        Some(question) => faq_document_title(question),
         None => row.try_get("title")?,
     };
     if revised == previous_content.trim() {
@@ -767,7 +767,7 @@ pub async fn create_faq_entry(
     let content = format_faq_content(q, a);
     let sha = platform::sha256_hex(content.as_bytes());
     let object_ref = platform::object_ref(&sha);
-    let title = format!("FAQ: {}", q.chars().take(80).collect::<String>());
+    let title = faq_document_title(q);
     let file_name = format!("faq-{faq_id}.txt");
     let (vector_on, keyword_on) = version_indexing_flags(pool, version_id).await?;
     let chunk = Chunk {
@@ -903,6 +903,138 @@ pub async fn list_faq_entries(
     Ok(entries)
 }
 
+/// Fields an update may change. Omitted inputs keep the stored value.
+/// A supplied question or answer is trimmed, and an empty value is rejected.
+struct FaqEdit {
+    question: String,
+    answer: String,
+    citations: Vec<String>,
+    enabled: bool,
+}
+
+fn faq_edit(
+    stored: &FaqEntry,
+    question: Option<&str>,
+    answer: Option<&str>,
+    citations: Option<&[String]>,
+    enabled: Option<bool>,
+) -> Result<FaqEdit, MaintenanceError> {
+    let question = question
+        .map(str::trim)
+        .unwrap_or(stored.question.as_str())
+        .to_string();
+    let answer = answer
+        .map(str::trim)
+        .unwrap_or(stored.answer.as_str())
+        .to_string();
+    if question.is_empty() || answer.is_empty() {
+        return Err(MaintenanceError::validation(
+            "FAQ question and answer must be non-empty",
+        ));
+    }
+    Ok(FaqEdit {
+        question,
+        answer,
+        citations: citations
+            .map(|items| items.to_vec())
+            .unwrap_or_else(|| stored.standard_citations.clone()),
+        enabled: enabled.unwrap_or(stored.enabled),
+    })
+}
+
+/// Document title shown for an FAQ. Only the first 80 characters of the question are kept.
+fn faq_document_title(question: &str) -> String {
+    format!("FAQ: {}", question.chars().take(80).collect::<String>())
+}
+
+/// Index a question or answer change before the FAQ row is updated.
+/// Unchanged text returns `None`. A failed embedding is stored as a revision
+/// and returned here, so the FAQ row stays as it was.
+async fn prepare_faq_text_change(
+    pool: &PgPool,
+    owner_user_id: Uuid,
+    stored: &FaqEntry,
+    edit: &FaqEdit,
+) -> Result<Option<PreparedChunkRevision>, MaintenanceError> {
+    if edit.question == stored.question && edit.answer == stored.answer {
+        return Ok(None);
+    }
+    let content = format_faq_content(&edit.question, &edit.answer);
+    let prepared = prepare_chunk_revision(
+        pool,
+        owner_user_id,
+        stored.document_id,
+        stored.chunk_id,
+        &content,
+        Some(&edit.question),
+    )
+    .await?;
+    if prepared.vector.is_err() {
+        return Err(MaintenanceError::internal(
+            record_failed_faq_revision(pool, prepared).await?,
+        ));
+    }
+    Ok(Some(prepared))
+}
+
+/// Commit the failed refresh, then return the message the caller surfaces.
+async fn record_failed_faq_revision(
+    pool: &PgPool,
+    prepared: PreparedChunkRevision,
+) -> Result<String, MaintenanceError> {
+    let mut tx = pool.begin().await?;
+    let failed = write_chunk_revision(&mut tx, prepared, "FAQ update").await?;
+    tx.commit().await?;
+    Ok(failed
+        .revision
+        .refresh_error
+        .unwrap_or_else(|| "FAQ index refresh failed".into()))
+}
+
+async fn update_faq_row(
+    tx: &mut Transaction<'_, Postgres>,
+    faq_id: Uuid,
+    edit: &FaqEdit,
+    previous_update: DateTime<Utc>,
+) -> Result<DateTime<Utc>, MaintenanceError> {
+    sqlx::query_scalar(
+        "UPDATE knowledge_faq_entries
+         SET question = $2, answer = $3, standard_citations = $4, enabled = $5, updated_at = clock_timestamp()
+         WHERE id = $1 AND updated_at = $6
+         RETURNING updated_at",
+    )
+    .bind(faq_id)
+    .bind(&edit.question)
+    .bind(&edit.answer)
+    .bind(serde_json::json!(&edit.citations))
+    .bind(edit.enabled)
+    .bind(previous_update)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or_else(|| MaintenanceError::conflict("FAQ changed during index preparation"))
+}
+
+async fn apply_faq_document_state(
+    tx: &mut Transaction<'_, Postgres>,
+    document_id: Uuid,
+    question: &str,
+    enabled: bool,
+) -> Result<(), MaintenanceError> {
+    let enable_status = if enabled { "enabled" } else { "disabled" };
+    sqlx::query(
+        "UPDATE knowledge_documents
+         SET enable_status = $2, index_ready = $3, title = $4, updated_at = now()
+         WHERE id = $1",
+    )
+    .bind(document_id)
+    .bind(enable_status)
+    .bind(enabled)
+    .bind(faq_document_title(question))
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 pub async fn update_faq_entry(
     pool: &PgPool,
     scope: VersionScope,
@@ -913,111 +1045,35 @@ pub async fn update_faq_entry(
     enabled: Option<bool>,
 ) -> Result<FaqEntry, MaintenanceError> {
     require_owned_version(pool, scope).await?;
-    let version_id = scope.version_id;
-    let row = sqlx::query(faq_entry_sql!("WHERE id = $1 AND product_version_id = $2"))
+    let stored = sqlx::query(faq_entry_sql!("WHERE id = $1 AND product_version_id = $2"))
         .bind(faq_id)
-        .bind(version_id)
+        .bind(scope.version_id)
         .fetch_optional(pool)
         .await?
         .ok_or_else(|| MaintenanceError::not_found("FAQ entry not found"))?;
-    let entry = faq_entry_from_row(row)?;
-    let doc_id = entry.document_id;
-    let chunk_id = entry.chunk_id;
-    let old_q = entry.question;
-    let old_a = entry.answer;
-    let old_citations = entry.standard_citations;
-    let old_enabled = entry.enabled;
-    let created_by = entry.created_by;
-    let created_at = entry.created_at;
-    let previous_update = entry.updated_at;
-
-    let new_q = question.map(str::trim).unwrap_or(old_q.as_str());
-    let new_a = answer.map(str::trim).unwrap_or(old_a.as_str());
-    if new_q.is_empty() || new_a.is_empty() {
-        return Err(MaintenanceError::validation(
-            "FAQ question and answer must be non-empty",
-        ));
-    }
-    let new_citations = standard_citations
-        .map(|s| s.to_vec())
-        .unwrap_or(old_citations);
-    let new_enabled = enabled.unwrap_or(old_enabled);
-
-    let prepared = if new_q != old_q || new_a != old_a {
-        let new_content = format_faq_content(new_q, new_a);
-        let prepared = prepare_chunk_revision(
-            pool,
-            scope.owner_user_id,
-            doc_id,
-            chunk_id,
-            &new_content,
-            Some(new_q),
-        )
-        .await?;
-        if prepared.vector.is_err() {
-            let mut tx = pool.begin().await?;
-            let failed = write_chunk_revision(&mut tx, prepared, "FAQ update").await?;
-            tx.commit().await?;
-            return Err(MaintenanceError::internal(
-                failed
-                    .revision
-                    .refresh_error
-                    .unwrap_or_else(|| "FAQ index refresh failed".into()),
-            ));
-        }
-        Some(prepared)
-    } else {
-        None
-    };
+    let stored = faq_entry_from_row(stored)?;
+    let edit = faq_edit(&stored, question, answer, standard_citations, enabled)?;
+    let prepared = prepare_faq_text_change(pool, scope.owner_user_id, &stored, &edit).await?;
 
     let mut tx = pool.begin().await?;
-    let updated_at: DateTime<Utc> = sqlx::query_scalar(
-        "UPDATE knowledge_faq_entries
-         SET question = $2, answer = $3, standard_citations = $4, enabled = $5, updated_at = clock_timestamp()
-         WHERE id = $1 AND updated_at = $6
-         RETURNING updated_at",
-    )
-    .bind(faq_id)
-    .bind(new_q)
-    .bind(new_a)
-    .bind(serde_json::json!(&new_citations))
-    .bind(new_enabled)
-    .bind(previous_update)
-    .fetch_optional(&mut *tx)
-    .await?
-    .ok_or_else(|| MaintenanceError::conflict("FAQ changed during index preparation"))?;
+    let updated_at = update_faq_row(&mut tx, faq_id, &edit, stored.updated_at).await?;
     if let Some(prepared) = prepared {
         write_chunk_revision(&mut tx, prepared, "FAQ update").await?;
     }
-    let enable_str = if new_enabled { "enabled" } else { "disabled" };
-    sqlx::query(
-        "UPDATE knowledge_documents
-         SET enable_status = $2, index_ready = $3, title = $4, updated_at = now()
-         WHERE id = $1",
-    )
-    .bind(doc_id)
-    .bind(enable_str)
-    .bind(new_enabled)
-    .bind(format!(
-        "FAQ: {}",
-        new_q.chars().take(80).collect::<String>()
-    ))
-    .execute(&mut *tx)
-    .await?;
-
+    apply_faq_document_state(&mut tx, stored.document_id, &edit.question, edit.enabled).await?;
     tx.commit().await?;
 
     Ok(FaqEntry {
         id: faq_id,
-        product_version_id: version_id,
-        document_id: doc_id,
-        chunk_id,
-        question: new_q.to_string(),
-        answer: new_a.to_string(),
-        standard_citations: new_citations,
-        enabled: new_enabled,
-        created_by,
-        created_at,
+        product_version_id: scope.version_id,
+        document_id: stored.document_id,
+        chunk_id: stored.chunk_id,
+        question: edit.question,
+        answer: edit.answer,
+        standard_citations: edit.citations,
+        enabled: edit.enabled,
+        created_by: stored.created_by,
+        created_at: stored.created_at,
         updated_at,
     })
 }
