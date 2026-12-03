@@ -85,19 +85,30 @@ pub fn protected_spans(text: &str) -> Vec<Span> {
             }
         }
     }
-    if all.is_empty() {
+    keep_outer_protected_spans(all)
+}
+
+/// Earliest start wins. The same start keeps the longer match, so a table
+/// header is not also kept as a row. A match that begins inside a kept span
+/// is dropped.
+fn keep_outer_protected_spans(mut matches: Vec<(usize, usize)>) -> Vec<Span> {
+    if matches.is_empty() {
         return Vec::new();
     }
-    all.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| (b.1 - b.0).cmp(&(a.1 - a.0))));
-    let mut result = Vec::new();
+    matches.sort_by(|left, right| {
+        let left_len = left.1 - left.0;
+        let right_len = right.1 - right.0;
+        left.0.cmp(&right.0).then(right_len.cmp(&left_len))
+    });
+    let mut kept = Vec::new();
     let mut last_end = 0usize;
-    for (start, end) in all {
+    for (start, end) in matches {
         if start >= last_end {
-            result.push(Span { start, end });
+            kept.push(Span { start, end });
             last_end = end;
         }
     }
-    result
+    kept
 }
 
 pub fn protected_spans_rune(text: &str, byte_spans: &[Span]) -> Vec<Span> {
