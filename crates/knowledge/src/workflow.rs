@@ -1111,6 +1111,25 @@ async fn delete_replaced_embeddings(
     Ok(())
 }
 
+/// Capture the document, run one status statement, record that change, and commit.
+/// A failed statement rolls the record back with the statement.
+async fn commit_recorded_document_status<T>(
+    pool: &PgPool,
+    document_id: Uuid,
+    update: impl AsyncFnOnce(&mut Transaction<'_, Postgres>) -> Result<T, String>,
+) -> Result<T, String> {
+    let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+    let before = capture_document_state(&mut tx, document_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    let result = update(&mut tx).await?;
+    record_document_change(&mut tx, document_id, before)
+        .await
+        .map_err(|e| e.to_string())?;
+    tx.commit().await.map_err(|e| e.to_string())?;
+    Ok(result)
+}
+
 pub async fn update_status(
     pool: &PgPool,
     document_id: Uuid,
@@ -1118,31 +1137,31 @@ pub async fn update_status(
     status: crate::ParseStatus,
     error: &str,
 ) -> Result<(), String> {
-    let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
-    let before = capture_document_state(&mut tx, document_id)
-        .await
-        .map_err(|e| e.to_string())?;
-    sqlx::query("UPDATE knowledge_documents SET parse_status=$3,error_message=$4,updated_at=now() WHERE id=$1 AND attempt=$2 AND deleted_at IS NULL AND parse_status IN ('pending','processing','finalizing','failed')")
-        .bind(document_id).bind(attempt).bind(status).bind(error).execute(&mut *tx).await.map_err(|e|e.to_string())?;
-    record_document_change(&mut tx, document_id, before)
-        .await
-        .map_err(|e| e.to_string())?;
-    tx.commit().await.map_err(|e| e.to_string())?;
-    Ok(())
+    commit_recorded_document_status(pool, document_id, async move |tx| {
+        sqlx::query("UPDATE knowledge_documents SET parse_status=$3,error_message=$4,updated_at=now() WHERE id=$1 AND attempt=$2 AND deleted_at IS NULL AND parse_status IN ('pending','processing','finalizing','failed')")
+            .bind(document_id)
+            .bind(attempt)
+            .bind(status)
+            .bind(error)
+            .execute(&mut **tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    })
+    .await
 }
 
 pub async fn publish_empty(pool: &PgPool, document_id: Uuid, attempt: i32) -> Result<(), String> {
-    let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
-    let before = capture_document_state(&mut tx, document_id)
-        .await
-        .map_err(|e| e.to_string())?;
-    sqlx::query("UPDATE knowledge_documents SET parse_status='completed',active_generation=$2,index_ready=true,enable_status='enabled',updated_at=now() WHERE id=$1 AND attempt=$2 AND parse_status='processing' AND deleted_at IS NULL")
-        .bind(document_id).bind(attempt).execute(&mut *tx).await.map_err(|e|e.to_string())?;
-    record_document_change(&mut tx, document_id, before)
-        .await
-        .map_err(|e| e.to_string())?;
-    tx.commit().await.map_err(|e| e.to_string())?;
-    Ok(())
+    commit_recorded_document_status(pool, document_id, async move |tx| {
+        sqlx::query("UPDATE knowledge_documents SET parse_status='completed',active_generation=$2,index_ready=true,enable_status='enabled',updated_at=now() WHERE id=$1 AND attempt=$2 AND parse_status='processing' AND deleted_at IS NULL")
+            .bind(document_id)
+            .bind(attempt)
+            .execute(&mut **tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    })
+    .await
 }
 
 /// A published generation stays until a newer one replaces it.
