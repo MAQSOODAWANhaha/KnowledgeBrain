@@ -344,41 +344,57 @@ pub fn parse_citation_json(raw: &str) -> CitationParse {
     let trimmed = raw.trim();
     let json = extract_json_object(trimmed).unwrap_or(trimmed);
     let parsed: CitationFile = serde_json::from_str(json).unwrap_or_default();
-    let mut news = Vec::new();
-    for n in parsed.new_slugs {
-        if n.name.trim().is_empty() {
-            continue;
-        }
-        let mut page_type = n.page_type;
-        if page_type.is_empty() {
-            page_type = if n.slug.starts_with("concept/") {
-                PAGE_CONCEPT.into()
-            } else {
-                PAGE_ENTITY.into()
-            };
-        }
-        let slug = if n.slug.contains('/') {
-            n.slug
-        } else if n.slug.is_empty() {
-            typed_slug(&page_type, &n.name)
-        } else {
-            format!("{page_type}/{}", n.slug)
-        };
-        news.push((
-            ExtractedItem {
-                name: n.name,
-                slug,
-                aliases: n.aliases,
-                description: n.description,
-                details: n.details,
-                page_type,
-            },
-            n.source_chunks,
-        ));
-    }
     CitationParse {
         citations: parsed.citations,
-        new_slugs: news,
+        new_slugs: parsed
+            .new_slugs
+            .into_iter()
+            .filter_map(accepted_new_slug)
+            .collect(),
+    }
+}
+
+/// A blank name is not a page. An empty type is `concept` only when the slug
+/// already starts with `concept/`; otherwise it is `entity`. A slug containing
+/// `/` is kept. An empty slug is derived from the type and name. Any other
+/// slug is prefixed with that type.
+fn accepted_new_slug(item: NewSlugItem) -> Option<(ExtractedItem, Vec<String>)> {
+    if item.name.trim().is_empty() {
+        return None;
+    }
+    let page_type = citation_page_type(&item.page_type, &item.slug);
+    let slug = citation_slug(&page_type, &item.name, &item.slug);
+    Some((
+        ExtractedItem {
+            name: item.name,
+            slug,
+            aliases: item.aliases,
+            description: item.description,
+            details: item.details,
+            page_type,
+        },
+        item.source_chunks,
+    ))
+}
+
+fn citation_page_type(page_type: &str, slug: &str) -> String {
+    if !page_type.is_empty() {
+        return page_type.to_string();
+    }
+    if slug.starts_with("concept/") {
+        PAGE_CONCEPT.into()
+    } else {
+        PAGE_ENTITY.into()
+    }
+}
+
+fn citation_slug(page_type: &str, name: &str, slug: &str) -> String {
+    if slug.contains('/') {
+        slug.to_string()
+    } else if slug.is_empty() {
+        typed_slug(page_type, name)
+    } else {
+        format!("{page_type}/{slug}")
     }
 }
 
