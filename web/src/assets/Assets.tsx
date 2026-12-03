@@ -106,6 +106,39 @@ function selectedAsset(route: AssetRoute): { productId: string | null; versionId
   return { productId: null, versionId: undefined };
 }
 
+function routeFolder(folders: Product[], route: AssetRoute): Product | null {
+  const folderId =
+    route.kind === "folder"
+      ? route.folderId
+      : route.kind === "doc" && "folderId" in route
+        ? route.folderId
+        : "";
+  return folders.find((item) => item.id === folderId) ?? null;
+}
+
+function routeLine(lines: Workspace[], route: AssetRoute): Workspace | null {
+  if (!("lineId" in route)) return null;
+  return lines.find((item) => item.id === route.lineId) ?? null;
+}
+
+function routeProduct(
+  line: Workspace | null,
+  productsByLine: Record<string, Product[]>,
+  route: AssetRoute,
+): Product | null {
+  const showsProduct =
+    route.kind === "product" ||
+    route.kind === "version" ||
+    (route.kind === "doc" && "productId" in route);
+  if (!line || !showsProduct || !("productId" in route)) return null;
+  return (productsByLine[line.id] ?? []).find((item) => item.id === route.productId) ?? null;
+}
+
+/** An explicit version wins. Otherwise the current one, then the first live row. */
+function listedVersionId(selectedVersionId: string | undefined, versions: Version[]): string | undefined {
+  return selectedVersionId ?? versions.find((version) => version.current)?.id ?? versions[0]?.id;
+}
+
 function versionIdsToLoad(route: AssetRoute, open: Set<string>): string[] {
   const ids: string[] = [];
   if (route.kind === "folder") ids.push(route.folderId);
@@ -405,7 +438,7 @@ export function Assets({ email, route }: { email: string; route: AssetRoute }) {
   const reloadCurrentDocs = useCallback(async () => {
     if (!selectedProductId) return;
     const versions = await ensureVersions(selectedProductId);
-    const versionId = selectedVersionId ?? versions.find((version) => version.current)?.id ?? versions[0]?.id;
+    const versionId = listedVersionId(selectedVersionId, versions);
     if (!versionId) return;
     setDocs(await api.documents(selectedProductId, versionId).catch(() => []));
   }, [selectedProductId, selectedVersionId, ensureVersions]);
@@ -418,7 +451,7 @@ export function Assets({ email, route }: { email: string; route: AssetRoute }) {
         return;
       }
       const versions = await ensureVersions(selectedProductId);
-      const versionId = selectedVersionId ?? versions.find((version) => version.current)?.id ?? versions[0]?.id;
+      const versionId = listedVersionId(selectedVersionId, versions);
       if (!versionId) {
         setDocs([]);
         return;
@@ -480,13 +513,9 @@ export function Assets({ email, route }: { email: string; route: AssetRoute }) {
     }
   }
 
-  const folder =
-    folders.find((item) => item.id === (route.kind === "folder" ? route.folderId : route.kind === "doc" && "folderId" in route ? route.folderId : "")) ?? null;
-  const line = lines.find((item) => "lineId" in route && item.id === route.lineId) ?? null;
-  const product =
-    line && (route.kind === "product" || route.kind === "version" || (route.kind === "doc" && "productId" in route))
-      ? (productsByLine[line.id] ?? []).find((item) => item.id === ("productId" in route ? route.productId : "")) ?? null
-      : null;
+  const folder = routeFolder(folders, route);
+  const line = routeLine(lines, route);
+  const product = routeProduct(line, productsByLine, route);
   const versions = selectedProductId ? (versionsByProduct[selectedProductId] ?? []) : [];
   const version = selectedVersionId
     ? versions.find((item) => item.id === selectedVersionId) ?? null
