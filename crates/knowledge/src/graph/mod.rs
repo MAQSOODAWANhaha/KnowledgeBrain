@@ -30,68 +30,85 @@ pub fn extract_chunk_on_job(
     chunk_id: Uuid,
     job_attempt: i32,
 ) -> Result<ExtractOutcome, String> {
-    let _document_id = job.document.id;
     let doc = job.document.clone();
     if crate::enrichment::attempt_superseded(doc.attempt, job_attempt) {
         return Ok(ExtractOutcome::Superseded);
     }
     if doc.parse_status.is_aborted() {
-        job.finalize_subtask();
-        return Ok(ExtractOutcome::Done);
+        return Ok(close_extract(job));
     }
-    let version = job.version.clone();
-    if !version.extract_enabled {
-        job.finalize_subtask();
-        return Ok(ExtractOutcome::Done);
+    if !job.version.extract_enabled {
+        return Ok(close_extract(job));
     }
-    let Some(ch) = job.chunks.get(&chunk_id).cloned() else {
-        job.finalize_subtask();
-        return Ok(ExtractOutcome::Done);
+    let Some(chunk) = job.chunks.get(&chunk_id).cloned() else {
+        return Ok(close_extract(job));
     };
+    let graph = extracted_graph(&chunk.content, &job.version)?;
+    if !job.chunks.contains_key(&chunk_id) {
+        return Ok(close_extract(job));
+    }
+    remember_extracted_graph(job, &chunk, &graph);
+    Ok(close_extract(job))
+}
 
-    let tags = prompt::DEFAULT_RELATION_TAGS;
+/// Close this extract subtask. A superseded attempt must not call this.
+fn close_extract(job: &mut crate::DocJob) -> ExtractOutcome {
+    job.finalize_subtask();
+    ExtractOutcome::Done
+}
+
+/// Model graph for one chunk. An unconfigured stub model falls back to local names.
+fn extracted_graph(
+    content: &str,
+    version: &crate::ProductVersion,
+) -> Result<parse::GraphData, String> {
     let (system, user) = prompt::render_extract_messages(
-        &ch.content,
-        tags,
+        content,
+        prompt::DEFAULT_RELATION_TAGS,
         &version.extract_custom_instructions,
         prompt::DEFAULT_EXAMPLE_TEXT,
         &prompt::default_example_nodes(),
         &prompt::default_example_rels(),
     );
     let raw = crate::enrichment::chat_complete(&system, &user, &version.summary_model_id)?;
-    let graph = match parse::parse_graph(&raw) {
-        Ok(g) => g,
+    match parse::parse_graph(&raw) {
+        Ok(graph) => Ok(graph),
         Err(_) if is_stub_chat(&version.summary_model_id) => {
-            parse::parse_graph(&parse::stub_extract_json(&ch.content)).unwrap_or_default()
+            Ok(parse::parse_graph(&parse::stub_extract_json(content)).unwrap_or_default())
         }
-        Err(e) => return Err(e),
-    };
-
-    if !job.chunks.contains_key(&chunk_id) {
-        job.finalize_subtask();
-        return Ok(ExtractOutcome::Done);
+        Err(error) => Err(error),
     }
+}
 
-    for n in &graph.nodes {
-        if n.name.trim().is_empty() {
+/// Blank entity names and blank relation endpoints are not stored.
+fn remember_extracted_graph(
+    job: &mut crate::DocJob,
+    chunk: &crate::Chunk,
+    graph: &parse::GraphData,
+) {
+    for node in &graph.nodes {
+        if node.name.trim().is_empty() {
             continue;
         }
-        job.upsert_node(ch.product_version_id, ch.document_id, &n.name, ch.id);
+        job.upsert_node(
+            chunk.product_version_id,
+            chunk.document_id,
+            &node.name,
+            chunk.id,
+        );
     }
-    for r in &graph.relations {
-        if r.node1.trim().is_empty() || r.node2.trim().is_empty() {
+    for relation in &graph.relations {
+        if relation.node1.trim().is_empty() || relation.node2.trim().is_empty() {
             continue;
         }
         job.upsert_rel(
-            ch.product_version_id,
-            ch.document_id,
-            &r.node1,
-            &r.node2,
-            &r.rel_type,
+            chunk.product_version_id,
+            chunk.document_id,
+            &relation.node1,
+            &relation.node2,
+            &relation.rel_type,
         );
     }
-    job.finalize_subtask();
-    Ok(ExtractOutcome::Done)
 }
 
 fn is_stub_chat(model_id: &str) -> bool {
