@@ -65,12 +65,7 @@ pub struct TextChunk {
 
 impl TextChunk {
     pub fn embedding_content(&self) -> String {
-        let body = self.content.trim();
-        if self.context_header.is_empty() {
-            body.to_string()
-        } else {
-            format!("{}\n\n{body}", self.context_header)
-        }
+        crate::store::context_embedding_text(&self.context_header, &self.content)
     }
 }
 

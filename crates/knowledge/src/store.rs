@@ -261,14 +261,21 @@ pub struct Chunk {
     pub source_locator: Option<serde_json::Value>,
 }
 
+/// Context header and trimmed body, separated by a blank line.
+/// An empty header contributes only the body. Stored chunks and splitter
+/// pieces both embed this text, so the join lives in one place.
+pub(crate) fn context_embedding_text(context_header: &str, content: &str) -> String {
+    let body = content.trim();
+    if context_header.is_empty() {
+        body.to_string()
+    } else {
+        format!("{context_header}\n\n{body}")
+    }
+}
+
 impl Chunk {
     pub fn embedding_content(&self) -> String {
-        let body = self.content.trim();
-        if self.context_header.is_empty() {
-            body.to_string()
-        } else {
-            format!("{}\n\n{body}", self.context_header)
-        }
+        context_embedding_text(&self.context_header, &self.content)
     }
 
     pub fn index_content(&self, title: &str) -> String {
