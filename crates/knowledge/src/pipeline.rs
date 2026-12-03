@@ -253,23 +253,9 @@ pub async fn run_image(
     if !workflow::pending(pool, document_id, attempt, &key).await? {
         return Ok(());
     }
-    let ws: Option<Uuid> = crate::document_workspace_id(pool, document_id)
-        .await
-        .map_err(|e| e.to_string())?;
-    let Some(_ws) = ws else {
+    let Some(mut job) = image_job(pool, document_id).await? else {
         return Ok(());
     };
-    let Some(mut job) = crate::DocJob::from_pool(pool, document_id)
-        .await
-        .map_err(|e| e.to_string())?
-    else {
-        return Ok(());
-    };
-    job.version.embedding_model_id =
-        crate::freeze_version_embedding_model(pool, job.version.id).await?;
-    if job.document.parse_status == crate::ParseStatus::Pending {
-        job.document.parse_status = crate::ParseStatus::Processing;
-    }
     let outcome = crate::enrichment::process_image_on_job(
         &mut job,
         image_key,
@@ -291,22 +277,70 @@ pub async fn run_image(
     )
     .await?;
     outcome?;
-    let waiting:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM knowledge_job_outbox WHERE document_id=$1 AND attempt=$2 AND payload->>'kind'='image' AND state<>'complete')")
-        .bind(document_id).bind(attempt).fetch_one(pool).await.map_err(|e|e.to_string())?;
-    if !waiting {
-        crate::finish_span(
-            pool,
-            document_id,
-            attempt,
-            crate::obs::SPAN_MULTIMODAL,
-            crate::obs::STATUS_DONE,
-            None,
-        )
-        .await
-        .map_err(|e| e.to_string())?;
+    if !image_outbox_open(pool, document_id, attempt).await? {
+        finish_multimodal_span(pool, document_id, attempt).await?;
         maybe_start_postprocess(pool, document_id, job.document.product_version_id, attempt).await;
     }
     Ok(())
+}
+
+/// In-memory job for one image. A document with no workspace is skipped.
+/// The embedding model is frozen before OCR. Pending becomes processing only
+/// on this job; the document row is not updated here.
+async fn image_job(pool: &PgPool, document_id: Uuid) -> Result<Option<crate::DocJob>, String> {
+    let workspace = crate::document_workspace_id(pool, document_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    if workspace.is_none() {
+        return Ok(None);
+    }
+    let Some(mut job) = crate::DocJob::from_pool(pool, document_id)
+        .await
+        .map_err(|error| error.to_string())?
+    else {
+        return Ok(None);
+    };
+    job.version.embedding_model_id =
+        crate::freeze_version_embedding_model(pool, job.version.id).await?;
+    if job.document.parse_status == crate::ParseStatus::Pending {
+        job.document.parse_status = crate::ParseStatus::Processing;
+    }
+    Ok(Some(job))
+}
+
+/// This attempt still has an image outbox row that is not complete.
+async fn image_outbox_open(pool: &PgPool, document_id: Uuid, attempt: i32) -> Result<bool, String> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1 FROM knowledge_job_outbox
+             WHERE document_id = $1
+               AND attempt = $2
+               AND payload->>'kind' = 'image'
+               AND state <> 'complete'
+         )",
+    )
+    .bind(document_id)
+    .bind(attempt)
+    .fetch_one(pool)
+    .await
+    .map_err(|error| error.to_string())
+}
+
+async fn finish_multimodal_span(
+    pool: &PgPool,
+    document_id: Uuid,
+    attempt: i32,
+) -> Result<(), String> {
+    crate::finish_span(
+        pool,
+        document_id,
+        attempt,
+        crate::obs::SPAN_MULTIMODAL,
+        crate::obs::STATUS_DONE,
+        None,
+    )
+    .await
+    .map_err(|error| error.to_string())
 }
 
 /// Last-retry DECR so a dead image cannot pin `multimodal:pending`.
