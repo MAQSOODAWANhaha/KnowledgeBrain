@@ -37,6 +37,22 @@ struct SplitUnit {
     end: usize,
 }
 
+impl SplitUnit {
+    /// A table header copied onto the next chunk. The empty span keeps the
+    /// overlapped source offsets unchanged.
+    fn copied_header(text: String, at: usize) -> Self {
+        Self {
+            text,
+            start: at,
+            end: at,
+        }
+    }
+
+    fn is_copied_header(&self) -> bool {
+        self.start == self.end
+    }
+}
+
 pub fn rune_len(s: &str) -> usize {
     s.chars().count()
 }
@@ -375,11 +391,7 @@ impl UnitMerge {
             .unwrap_or(budget.next.start);
         self.open.insert(
             0,
-            SplitUnit {
-                text: budget.headers.to_string(),
-                start,
-                end: start,
-            },
+            SplitUnit::copied_header(budget.headers.to_string(), start),
         );
         self.open_len += budget.headers_len;
     }
@@ -421,31 +433,36 @@ fn compute_overlap(
     let mut overlap_len = 0usize;
     let mut start_idx = current.len();
     for i in (0..current.len()).rev() {
-        let u_len = rune_len(&current[i].text);
-        if overlap_len + u_len > chunk_overlap {
+        let unit_len = rune_len(&current[i].text);
+        if overlap_len + unit_len > chunk_overlap || overlap_len + unit_len + next_len > chunk_size
+        {
             break;
         }
-        if overlap_len + u_len + next_len > chunk_size {
-            break;
-        }
-        overlap_len += u_len;
+        overlap_len += unit_len;
         start_idx = i;
     }
-    while start_idx < current.len() {
-        let u = &current[start_idx];
-        let is_header_marker = u.start == u.end;
-        let trimmed = u.text.trim();
-        if is_header_marker || trimmed.is_empty() || is_separator_only(&u.text) {
-            overlap_len = overlap_len.saturating_sub(rune_len(&u.text));
-            start_idx += 1;
-        } else {
-            break;
-        }
-    }
+    let (start_idx, overlap_len) = drop_noncontent_overlap_prefix(current, start_idx, overlap_len);
     if start_idx >= current.len() {
         return (Vec::new(), 0);
     }
     (current[start_idx..].to_vec(), overlap_len)
+}
+
+/// Copied headers, blanks, and separator-only units are not source text to repeat.
+fn drop_noncontent_overlap_prefix(
+    current: &[SplitUnit],
+    mut start_idx: usize,
+    mut overlap_len: usize,
+) -> (usize, usize) {
+    while start_idx < current.len() && !overlap_unit_is_content(&current[start_idx]) {
+        overlap_len = overlap_len.saturating_sub(rune_len(&current[start_idx].text));
+        start_idx += 1;
+    }
+    (start_idx, overlap_len)
+}
+
+fn overlap_unit_is_content(unit: &SplitUnit) -> bool {
+    !unit.is_copied_header() && !unit.text.trim().is_empty() && !is_separator_only(&unit.text)
 }
 
 fn is_separator_only(s: &str) -> bool {
