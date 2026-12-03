@@ -642,35 +642,47 @@ async fn graph_hits_for_version(
             code: "INTERNAL",
             message: e.to_string(),
         })?;
-    let mut hits = Vec::new();
-    for row in rows {
-        let ks = keyword_score(query, &row.name);
-        if ks < kth && !query.to_lowercase().contains(&row.name.to_lowercase()) {
-            continue;
-        }
-        let score = if ks >= kth { ks } else { kth };
-        hits.push(Hit {
-            id: row.chunk_id,
-            content: format!("{}: {}", row.name, row.content),
-            score,
-            match_type: "graph".into(),
-            chunk_type: "entity".into(),
-            document_id: row.document_id,
-            document_title: row.document_title,
-            product_id: row.product_id,
-            product_kind: row.product_kind,
-            version_id: row.version_id,
-            version_label: row.version_label,
-            is_current: row.is_current,
-            tag_ids: row.tag_ids,
-            tag_slugs: row.tag_slugs,
-            start_at: row.start_at,
-            end_at: row.end_at,
-            image_object_ref: None,
-            evidence: None,
-        });
+    Ok(rows
+        .into_iter()
+        .filter_map(|row| graph_search_hit(row, query, kth))
+        .collect())
+}
+
+/// A keyword score at or above the threshold keeps that score.
+/// A lower score still matches when the query contains the entity name, and
+/// then the score is the threshold. Anything else is not a hit.
+/// The hit text is `name: content`, with match type `graph` and chunk type `entity`.
+fn graph_search_hit(row: crate::PgGraphHit, query: &str, keyword_threshold: f64) -> Option<Hit> {
+    let keyword = keyword_score(query, &row.name);
+    let name_in_query = query.to_lowercase().contains(&row.name.to_lowercase());
+    if keyword < keyword_threshold && !name_in_query {
+        return None;
     }
-    Ok(hits)
+    let score = if keyword >= keyword_threshold {
+        keyword
+    } else {
+        keyword_threshold
+    };
+    Some(Hit {
+        id: row.chunk_id,
+        content: format!("{}: {}", row.name, row.content),
+        score,
+        match_type: "graph".into(),
+        chunk_type: "entity".into(),
+        document_id: row.document_id,
+        document_title: row.document_title,
+        product_id: row.product_id,
+        product_kind: row.product_kind,
+        version_id: row.version_id,
+        version_label: row.version_label,
+        is_current: row.is_current,
+        tag_ids: row.tag_ids,
+        tag_slugs: row.tag_slugs,
+        start_at: row.start_at,
+        end_at: row.end_at,
+        image_object_ref: None,
+        evidence: None,
+    })
 }
 
 /// Matching when the workspace index lives in Postgres, not the in-memory store.
@@ -1467,6 +1479,56 @@ mod tests {
             .max_connections(16)
             .connect_with(options)
             .await
+    }
+
+    #[test]
+    fn graph_search_hit_keeps_keyword_score_or_contained_name() {
+        let document_id = Uuid::new_v4();
+        let chunk_id = Uuid::new_v4();
+        let product_id = Uuid::new_v4();
+        let version_id = Uuid::new_v4();
+        let tag_id = Uuid::new_v4();
+        let row = |name: &str| crate::PgGraphHit {
+            name: name.into(),
+            document_id,
+            document_title: "Doc".into(),
+            chunk_id,
+            content: "body".into(),
+            start_at: 3,
+            end_at: 9,
+            product_id,
+            product_kind: "product".into(),
+            version_id,
+            version_label: "v1".into(),
+            is_current: true,
+            tag_ids: vec![tag_id],
+            tag_slugs: vec!["ops".into()],
+        };
+
+        let keyword = graph_search_hit(row("Alpha"), "alpha beta", 0.5).expect("keyword score");
+        assert_eq!(keyword.score, 0.5);
+        assert_eq!(keyword.content, "Alpha: body");
+        assert_eq!(keyword.match_type, "graph");
+        assert_eq!(keyword.chunk_type, "entity");
+        assert_eq!(keyword.id, chunk_id);
+        assert_eq!(keyword.document_id, document_id);
+        assert_eq!(keyword.document_title, "Doc");
+        assert_eq!(keyword.product_id, product_id);
+        assert_eq!(keyword.product_kind, "product");
+        assert_eq!(keyword.version_id, version_id);
+        assert_eq!(keyword.version_label, "v1");
+        assert!(keyword.is_current);
+        assert_eq!(keyword.tag_ids, vec![tag_id]);
+        assert_eq!(keyword.tag_slugs, vec!["ops".to_string()]);
+        assert_eq!(keyword.start_at, 3);
+        assert_eq!(keyword.end_at, 9);
+        assert!(keyword.image_object_ref.is_none());
+        assert!(keyword.evidence.is_none());
+
+        let contained = graph_search_hit(row("Widget"), "preWidget", 1.0).expect("name contained");
+        assert_eq!(contained.score, 1.0);
+        assert_eq!(contained.content, "Widget: body");
+        assert!(graph_search_hit(row("Other"), "alpha", 0.5).is_none());
     }
 
     #[test]
