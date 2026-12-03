@@ -1026,51 +1026,69 @@ pub fn cap_folders(paths: &[Vec<String>], max: usize) -> Vec<Vec<String>> {
     }
 }
 
-/// Brain `selectRelevantFolders`: small trees go whole; large trees keep every
-/// level-1 anchor and the deeper folders nearest each item (cosine).
+/// Brain `selectRelevantFolders`. A pool of at most `TAXONOMY_FEED_ALL` paths,
+/// or a pool with no item to compare, is capped and fed whole. A larger pool
+/// keeps every first-seen level-1 name plus the deeper folders nearest each
+/// item. No path of two or more segments is also fed whole.
 pub fn select_relevant_folders(
     pool: &[Vec<String>],
     items: &[(String, String)],
 ) -> Vec<Vec<String>> {
-    if pool.len() <= TAXONOMY_FEED_ALL {
+    if pool.len() <= TAXONOMY_FEED_ALL || items.is_empty() {
         return cap_folders(pool, TAXONOMY_PROMPT_MAX);
     }
-    let mut l1_seen = std::collections::BTreeSet::new();
-    let mut l1 = Vec::new();
+    let (anchors, deeper) = level_one_and_deeper(pool);
+    if deeper.is_empty() {
+        return cap_folders(pool, TAXONOMY_PROMPT_MAX);
+    }
+    let mut selected = anchors;
+    selected.extend(nearest_deeper_folders(&deeper, items, TAXONOMY_TOP_K));
+    cap_folders(&selected, TAXONOMY_PROMPT_MAX)
+}
+
+/// Unique first segments, in first-seen order, and every path of length two or
+/// more. An empty path is ignored.
+fn level_one_and_deeper(pool: &[Vec<String>]) -> (Vec<Vec<String>>, Vec<Vec<String>>) {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut anchors = Vec::new();
     let mut deeper = Vec::new();
-    for p in pool {
-        if p.is_empty() {
+    for path in pool {
+        let Some(root) = path.first() else {
             continue;
+        };
+        if seen.insert(root.clone()) {
+            anchors.push(vec![root.clone()]);
         }
-        if l1_seen.insert(p[0].clone()) {
-            l1.push(vec![p[0].clone()]);
-        }
-        if p.len() >= 2 {
-            deeper.push(p.clone());
+        if path.len() >= 2 {
+            deeper.push(path.clone());
         }
     }
-    if deeper.is_empty() || items.is_empty() {
-        return cap_folders(pool, TAXONOMY_PROMPT_MAX);
-    }
-    let folder_vecs: Vec<Vec<f32>> = deeper
-        .iter()
-        .map(|p| crate::index::embed(&p.join(" / ")))
-        .collect();
+    (anchors, deeper)
+}
+
+/// Up to `top_k` deeper folders per item, kept in pool order. Closeness is the
+/// cosine of the path joined by ` / ` and the item text.
+fn nearest_deeper_folders(
+    deeper: &[Vec<String>],
+    items: &[(String, String)],
+    top_k: usize,
+) -> Vec<Vec<String>> {
+    let folder_vecs: Vec<Vec<f32>> = deeper.iter().map(|path| folder_embed(path)).collect();
     let item_vecs: Vec<Vec<f32>> = items
         .iter()
-        .map(|(title, about)| {
-            let about: String = about.chars().take(120).collect();
-            crate::index::embed(&format!("{title} {about}"))
-        })
+        .map(|(title, about)| crate::index::embed(&taxonomy_item_text(title, about)))
         .collect();
-    let mut selected = l1;
-    selected.extend(select_folders_by_vectors(
-        &deeper,
-        &folder_vecs,
-        &item_vecs,
-        TAXONOMY_TOP_K,
-    ));
-    cap_folders(&selected, TAXONOMY_PROMPT_MAX)
+    select_folders_by_vectors(deeper, &folder_vecs, &item_vecs, top_k)
+}
+
+fn folder_embed(path: &[String]) -> Vec<f32> {
+    crate::index::embed(&path.join(" / "))
+}
+
+/// Title, a space, then at most 120 characters of about.
+fn taxonomy_item_text(title: &str, about: &str) -> String {
+    let about: String = about.chars().take(120).collect();
+    format!("{title} {about}")
 }
 
 fn select_folders_by_vectors(
@@ -1111,11 +1129,10 @@ pub fn nearest_folder(title: &str, about: &str, candidates: &[Vec<String>]) -> O
     if deeper.is_empty() {
         return None;
     }
-    let about: String = about.chars().take(120).collect();
-    let iv = crate::index::embed(&format!("{title} {about}"));
+    let iv = crate::index::embed(&taxonomy_item_text(title, about));
     deeper.into_iter().max_by(|a, b| {
-        let sa = crate::index::cosine(&iv, &crate::index::embed(&a.join(" / ")));
-        let sb = crate::index::cosine(&iv, &crate::index::embed(&b.join(" / ")));
+        let sa = crate::index::cosine(&iv, &folder_embed(a));
+        let sb = crate::index::cosine(&iv, &folder_embed(b));
         sa.partial_cmp(&sb).unwrap_or(std::cmp::Ordering::Equal)
     })
 }
