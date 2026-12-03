@@ -128,6 +128,10 @@ pub async fn product_workspace_id(
         .await
 }
 
+fn is_default_library(kind: &str, slug: &str) -> bool {
+    kind == "library" && slug == "library"
+}
+
 pub async fn delete_product(pool: &PgPool, product_id: Uuid) -> Result<(), PersistError> {
     let row = sqlx::query("SELECT kind, slug FROM knowledge_products WHERE id = $1")
         .bind(product_id)
@@ -138,13 +142,10 @@ pub async fn delete_product(pool: &PgPool, product_id: Uuid) -> Result<(), Persi
     };
     let kind: String = row.try_get("kind")?;
     let slug: String = row.try_get("slug")?;
-    if kind == "library" && slug == "library" {
+    if is_default_library(&kind, &slug) {
         return Err(PersistError::DefaultLibrary);
     }
-    sqlx::query("DELETE FROM knowledge_products WHERE id = $1")
-        .bind(product_id)
-        .execute(pool)
-        .await?;
+    delete_product_row(pool, product_id).await?;
     Ok(())
 }
 
@@ -162,15 +163,35 @@ pub async fn update_product_name(
 }
 
 pub async fn delete_empty_product(pool: &PgPool, product_id: Uuid) -> Result<bool, sqlx::Error> {
-    let left: i64 = sqlx::query_scalar(
+    if product_has_live_version(pool, product_id).await? {
+        return Ok(false);
+    }
+    // Removed versions are purged before the default library is kept.
+    purge_removed_versions(pool, product_id).await?;
+    let Some(product) = product_removal(pool, product_id).await? else {
+        return Ok(false);
+    };
+    if is_default_library(&product.kind, &product.slug) {
+        return Ok(false);
+    }
+    delete_product_row(pool, product_id).await?;
+    retire_workspace_without_products(pool, product.workspace_id).await?;
+    Ok(true)
+}
+
+async fn product_has_live_version(pool: &PgPool, product_id: Uuid) -> Result<bool, sqlx::Error> {
+    let live: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM knowledge_product_versions WHERE product_id = $1 AND deleted_at IS NULL",
     )
     .bind(product_id)
     .fetch_one(pool)
     .await?;
-    if left > 0 {
-        return Ok(false);
-    }
+    Ok(live > 0)
+}
+
+/// Drop versions that are already soft-deleted, and documents that still point
+/// at them. The product row stays for the caller to keep or delete.
+async fn purge_removed_versions(pool: &PgPool, product_id: Uuid) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE knowledge_products SET current_version_id = NULL WHERE id = $1")
         .bind(product_id)
         .execute(pool)
@@ -189,32 +210,54 @@ pub async fn delete_empty_product(pool: &PgPool, product_id: Uuid) -> Result<boo
     .bind(product_id)
     .execute(pool)
     .await?;
+    Ok(())
+}
+
+struct ProductRemoval {
+    kind: String,
+    slug: String,
+    workspace_id: Uuid,
+}
+
+async fn product_removal(
+    pool: &PgPool,
+    product_id: Uuid,
+) -> Result<Option<ProductRemoval>, sqlx::Error> {
     let row = sqlx::query("SELECT kind, slug, workspace_id FROM knowledge_products WHERE id = $1")
         .bind(product_id)
         .fetch_optional(pool)
         .await?;
     let Some(row) = row else {
-        return Ok(false);
+        return Ok(None);
     };
-    let kind: String = row.try_get("kind")?;
-    let slug: String = row.try_get("slug")?;
-    let ws: Uuid = row.try_get("workspace_id")?;
-    if kind == "library" && slug == "library" {
-        return Ok(false);
-    }
+    Ok(Some(ProductRemoval {
+        kind: row.try_get("kind")?,
+        slug: row.try_get("slug")?,
+        workspace_id: row.try_get("workspace_id")?,
+    }))
+}
+
+async fn delete_product_row(pool: &PgPool, product_id: Uuid) -> Result<(), sqlx::Error> {
     sqlx::query("DELETE FROM knowledge_products WHERE id = $1")
         .bind(product_id)
         .execute(pool)
         .await?;
+    Ok(())
+}
+
+async fn retire_workspace_without_products(
+    pool: &PgPool,
+    workspace_id: Uuid,
+) -> Result<(), sqlx::Error> {
     let products: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM knowledge_products WHERE workspace_id = $1")
-            .bind(ws)
+            .bind(workspace_id)
             .fetch_one(pool)
             .await?;
     if products == 0 {
-        retire_workspace(pool, ws).await?;
+        retire_workspace(pool, workspace_id).await?;
     }
-    Ok(true)
+    Ok(())
 }
 
 pub async fn product_name(pool: &PgPool, product_id: Uuid) -> Result<Option<String>, sqlx::Error> {
