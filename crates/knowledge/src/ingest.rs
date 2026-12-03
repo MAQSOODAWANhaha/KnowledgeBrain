@@ -951,7 +951,16 @@ async fn resolve_convert_chunks(
         source_contract.as_ref(),
     );
     let kept = crate::index::keep_nonempty_chunks(split);
-    if !crate::workflow::stage_index(pool, document_id, attempt, &kept, &[], true).await? {
+    if !crate::workflow::stage_index(
+        pool,
+        document_id,
+        attempt,
+        &kept,
+        &[],
+        crate::workflow::StagedIndex::Chunks,
+    )
+    .await?
+    {
         return Ok(None);
     }
     let _ = crate::finish_span(
@@ -1443,7 +1452,16 @@ async fn stage_and_embed(
         return Ok(PersistIndexResult::Aborted);
     }
     let kept = crate::index::keep_nonempty_chunks(chunks.to_vec());
-    if !crate::workflow::stage_index(pool, document_id, attempt, &kept, &[], true).await? {
+    if !crate::workflow::stage_index(
+        pool,
+        document_id,
+        attempt,
+        &kept,
+        &[],
+        crate::workflow::StagedIndex::Chunks,
+    )
+    .await?
+    {
         return Ok(PersistIndexResult::Aborted);
     }
     persist_document_embeddings(
@@ -1483,7 +1501,15 @@ async fn persist_document_embeddings(
     if document_was_aborted(pool, document_id).await? {
         return Ok(PersistIndexResult::Aborted);
     }
-    if !crate::workflow::stage_index(pool, document_id, attempt, chunks, &embeddings, false).await?
+    if !crate::workflow::stage_index(
+        pool,
+        document_id,
+        attempt,
+        chunks,
+        &embeddings,
+        crate::workflow::StagedIndex::Embeddings,
+    )
+    .await?
     {
         return Ok(PersistIndexResult::Aborted);
     }

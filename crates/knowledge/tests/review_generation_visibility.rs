@@ -75,17 +75,31 @@ async fn clone_must_not_promote_retained_old_generation_to_current() {
     let pool = pool().await;
     let (_, vid) = seed(&pool).await;
     let source = document(&pool, vid).await;
-    workflow::stage_index(&pool, source, 1, &[chunk(source, vid, "old")], &[], true)
-        .await
-        .unwrap();
+    workflow::stage_index(
+        &pool,
+        source,
+        1,
+        &[chunk(source, vid, "old")],
+        &[],
+        workflow::StagedIndex::Chunks,
+    )
+    .await
+    .unwrap();
     workflow::publish_empty(&pool, source, 1).await.unwrap();
     workflow::retry_document(&pool, source).await.unwrap();
     knowledge::set_parse_status(&pool, source, knowledge::ParseStatus::Processing, "")
         .await
         .unwrap();
-    workflow::stage_index(&pool, source, 2, &[chunk(source, vid, "new")], &[], true)
-        .await
-        .unwrap();
+    workflow::stage_index(
+        &pool,
+        source,
+        2,
+        &[chunk(source, vid, "new")],
+        &[],
+        workflow::StagedIndex::Chunks,
+    )
+    .await
+    .unwrap();
     workflow::publish_empty(&pool, source, 2).await.unwrap();
     let target = document(&pool, vid).await;
     knowledge::copy_document_index(&pool, source, target, vid)
@@ -124,9 +138,16 @@ async fn tombstone_must_hide_wiki_text_hosted_on_another_live_document() {
         tsv: String::new(),
     };
     sqlx::query("INSERT INTO knowledge_wiki_pages(id,product_version_id,slug,title,status,content,source_refs) VALUES($1,$2,'shared','Shared','published',$3,$4)").bind(Uuid::new_v4()).bind(vid).bind(&wiki.content).bind(serde_json::json!([source.to_string(),host.to_string()])).execute(&pool).await.unwrap();
-    workflow::stage_index(&pool, host, 1, &[wiki], &[embedding], true)
-        .await
-        .unwrap();
+    workflow::stage_index(
+        &pool,
+        host,
+        1,
+        &[wiki],
+        &[embedding],
+        workflow::StagedIndex::Chunks,
+    )
+    .await
+    .unwrap();
     workflow::publish_empty(&pool, host, 1).await.unwrap();
     let query_vector = knowledge::vector_literal(&[]);
     let before = knowledge::hybrid_search_pg(&pool, vid, "needle", &query_vector, &[], true, 10)

@@ -232,9 +232,16 @@ async fn stale_attempt_writes_and_old_cleanup_cannot_touch_new_generation() {
     let pool = pool().await;
     let (_, vid, did) = seed(&pool).await;
     let old = chunk(did, vid, "old");
-    workflow::stage_index(&pool, did, 1, std::slice::from_ref(&old), &[], true)
-        .await
-        .unwrap();
+    workflow::stage_index(
+        &pool,
+        did,
+        1,
+        std::slice::from_ref(&old),
+        &[],
+        workflow::StagedIndex::Chunks,
+    )
+    .await
+    .unwrap();
     workflow::publish_empty(&pool, did, 1).await.unwrap();
     assert_eq!(workflow::retry_document(&pool, did).await.unwrap(), 2);
     knowledge::set_parse_status(&pool, did, knowledge::ParseStatus::Processing, "")
@@ -242,14 +249,28 @@ async fn stale_attempt_writes_and_old_cleanup_cannot_touch_new_generation() {
         .unwrap();
     let new = chunk(did, vid, "new");
     assert!(
-        workflow::stage_index(&pool, did, 2, std::slice::from_ref(&new), &[], true)
-            .await
-            .unwrap()
+        workflow::stage_index(
+            &pool,
+            did,
+            2,
+            std::slice::from_ref(&new),
+            &[],
+            workflow::StagedIndex::Chunks
+        )
+        .await
+        .unwrap()
     );
     assert!(
-        !workflow::stage_index(&pool, did, 1, &[chunk(did, vid, "stale")], &[], true)
-            .await
-            .unwrap()
+        !workflow::stage_index(
+            &pool,
+            did,
+            1,
+            &[chunk(did, vid, "stale")],
+            &[],
+            workflow::StagedIndex::Chunks
+        )
+        .await
+        .unwrap()
     );
     knowledge::ingest::fail_now(&pool, did, 1, "stale failure")
         .await
@@ -317,7 +338,7 @@ async fn keyword_retrieval_and_source_reconcile_survive_deletion_without_embeddi
             vector: vec![],
             tsv: String::new(),
         };
-        workflow::stage_index(&pool, did, 1, &[c], &[e], true)
+        workflow::stage_index(&pool, did, 1, &[c], &[e], workflow::StagedIndex::Chunks)
             .await
             .unwrap();
         workflow::publish_empty(&pool, did, 1).await.unwrap();
@@ -446,7 +467,7 @@ async fn duplicate_conversion_cannot_fail_active_owner_and_stalled_owner_gets_ne
             1,
             &[chunk(did, vid, "late old provider")],
             &[],
-            true
+            workflow::StagedIndex::Chunks
         )
         .await
         .unwrap()
@@ -522,9 +543,16 @@ async fn delayed_reparse_envelope_preserves_completed_generation() {
     let pool = pool().await;
     let (_, vid, did) = seed(&pool).await;
     let c = chunk(did, vid, "new generation survives delayed envelope");
-    workflow::stage_index(&pool, did, 1, std::slice::from_ref(&c), &[], true)
-        .await
-        .unwrap();
+    workflow::stage_index(
+        &pool,
+        did,
+        1,
+        std::slice::from_ref(&c),
+        &[],
+        workflow::StagedIndex::Chunks,
+    )
+    .await
+    .unwrap();
     workflow::publish_empty(&pool, did, 1).await.unwrap();
     knowledge::ingest::run_reparse(&pool, did, 1).await.unwrap();
     let id: Uuid = sqlx::query_scalar("SELECT id FROM knowledge_chunks WHERE document_id=$1")

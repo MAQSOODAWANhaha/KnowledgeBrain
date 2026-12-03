@@ -532,9 +532,16 @@ async fn stage_preview(
         source_locator: Some(json!([{"grid":{"cells":["internal cell"]}}])),
     };
     assert!(
-        knowledge::workflow::stage_index(pool, document, attempt, &[chunk], &[], true)
-            .await
-            .unwrap()
+        knowledge::workflow::stage_index(
+            pool,
+            document,
+            attempt,
+            &[chunk],
+            &[],
+            knowledge::workflow::StagedIndex::Chunks,
+        )
+        .await
+        .unwrap()
     );
     let prefix = format!("{digest}.{document}.{attempt}");
     platform::write_blob_async(&format!("{prefix}.md"), text.as_bytes())

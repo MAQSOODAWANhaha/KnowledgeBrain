@@ -99,9 +99,16 @@ async fn keep_copies_only_active_generation_and_rebuilds_wiki() {
     let pool = pool().await;
     let (_, source_version, source, target_version) = seed(&pool).await;
     let old = chunk(source, source_version, "retained old text");
-    workflow::stage_index(&pool, source, 1, std::slice::from_ref(&old), &[], true)
-        .await
-        .unwrap();
+    workflow::stage_index(
+        &pool,
+        source,
+        1,
+        std::slice::from_ref(&old),
+        &[],
+        workflow::StagedIndex::Chunks,
+    )
+    .await
+    .unwrap();
     sqlx::query("INSERT INTO knowledge_graph_nodes(product_version_id,document_id,name,chunk_ids,generation) VALUES($1,$2,'current',ARRAY[$3::uuid],(SELECT attempt FROM knowledge_documents WHERE id=$2))")
         .bind(source_version).bind(source).bind(old.id).execute(&pool).await.unwrap();
     sqlx::query("INSERT INTO knowledge_graph_relations(product_version_id,document_id,source_node_name,target_node_name,relation_type,generation) VALUES($1,$2,'current','current','old',1)")
@@ -115,9 +122,16 @@ async fn keep_copies_only_active_generation_and_rebuilds_wiki() {
     let mut wiki = chunk(source, source_version, "old source-set wiki");
     wiki.chunk_type = "wiki_page".into();
     wiki.context_header = "source-wiki".into();
-    workflow::stage_index(&pool, source, 2, &[current.clone(), wiki], &[], true)
-        .await
-        .unwrap();
+    workflow::stage_index(
+        &pool,
+        source,
+        2,
+        &[current.clone(), wiki],
+        &[],
+        workflow::StagedIndex::Chunks,
+    )
+    .await
+    .unwrap();
     sqlx::query("INSERT INTO knowledge_graph_nodes(product_version_id,document_id,name,chunk_ids,generation) VALUES($1,$2,'current',ARRAY[$3::uuid],(SELECT attempt FROM knowledge_documents WHERE id=$2))")
         .bind(source_version).bind(source).bind(current.id).execute(&pool).await.unwrap();
     sqlx::query("INSERT INTO knowledge_graph_relations(product_version_id,document_id,source_node_name,target_node_name,relation_type,generation) VALUES($1,$2,'current','current','current',2)")
@@ -230,7 +244,7 @@ async fn failed_follow_up_insert_rolls_back_clone_index_and_object_owner() {
         1,
         &[chunk(source, source_version, "source text")],
         &[],
-        true,
+        workflow::StagedIndex::Chunks,
     )
     .await
     .unwrap();
@@ -288,7 +302,7 @@ async fn target_and_convert_cannot_be_observed_before_clone_initialization_commi
         1,
         &[chunk(source, source_version, "source text")],
         &[],
-        true,
+        workflow::StagedIndex::Chunks,
     )
     .await
     .unwrap();
@@ -365,9 +379,16 @@ async fn keep_copies_ocr_artifact_mapping_and_object_ownership() {
     let pool = pool().await;
     let (_, source_version, source, target_version) = seed(&pool).await;
     let original = chunk(source, source_version, "image evidence");
-    workflow::stage_index(&pool, source, 1, std::slice::from_ref(&original), &[], true)
-        .await
-        .unwrap();
+    workflow::stage_index(
+        &pool,
+        source,
+        1,
+        std::slice::from_ref(&original),
+        &[],
+        workflow::StagedIndex::Chunks,
+    )
+    .await
+    .unwrap();
     let artifact = Uuid::new_v4();
     let digest = platform::sha256_hex(artifact.as_bytes());
     let object_ref = format!("objects/{digest}");

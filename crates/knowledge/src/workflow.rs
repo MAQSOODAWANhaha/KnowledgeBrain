@@ -1048,13 +1048,23 @@ pub async fn commit_graph(
     Ok(true)
 }
 
+/// What this generation replaces before the new index rows are written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StagedIndex {
+    /// Delete non-wiki chunks, then write the given chunks and embeddings.
+    Chunks,
+    /// Keep the chunks. Delete embeddings and write only the given vectors.
+    Embeddings,
+}
+
+/// A generation that is no longer current writes nothing and returns false.
 pub async fn stage_index(
     pool: &PgPool,
     document_id: Uuid,
     attempt: i32,
     chunks: &[crate::Chunk],
     embeddings: &[crate::ChunkEmbedding],
-    replace_chunks: bool,
+    stage: StagedIndex,
 ) -> Result<bool, String> {
     let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
     if !lock_current(&mut tx, document_id, attempt)
@@ -1063,13 +1073,16 @@ pub async fn stage_index(
     {
         return Ok(false);
     }
-    if replace_chunks {
-        delete_replaced_chunks(&mut tx, document_id, attempt).await?;
-    } else {
-        delete_replaced_embeddings(&mut tx, document_id, attempt).await?;
-    }
-    // An embedding pass writes vectors only. The chunks were staged earlier.
-    let staged_chunks = if replace_chunks { chunks } else { &[] };
+    let staged_chunks = match stage {
+        StagedIndex::Chunks => {
+            delete_replaced_chunks(&mut tx, document_id, attempt).await?;
+            chunks
+        }
+        StagedIndex::Embeddings => {
+            delete_replaced_embeddings(&mut tx, document_id, attempt).await?;
+            &[]
+        }
+    };
     crate::catalog::chunks::append_document_chunks_tx(&mut tx, staged_chunks, embeddings, &[])
         .await
         .map_err(|e| e.to_string())?;
