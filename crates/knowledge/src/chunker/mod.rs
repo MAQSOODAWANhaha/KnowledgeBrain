@@ -129,7 +129,9 @@ pub fn split_with(
     to_domain(raw, version_id, document_id)
 }
 
-/// Brain `buildParentChildConfigs`: parent overlap = base overlap; child overlap = child_size/5.
+/// Brain `buildParentChildConfigs`. A zero size uses the built-in default.
+/// The parent keeps the base overlap and does not tokenize. The child overlap
+/// is one fifth of the child size and keeps the base token limit.
 pub fn parent_child_configs(
     base: &SplitterConfig,
     parent_size: usize,
@@ -145,23 +147,25 @@ pub fn parent_child_configs(
     } else {
         child_size
     };
-    let parent = SplitterConfig {
-        chunk_size: parent_size,
-        chunk_overlap: base.chunk_overlap,
-        separators: base.separators.clone(),
-        strategy: base.strategy.clone(),
-        token_limit: 0,
-        languages: base.languages.clone(),
-    };
-    let child = SplitterConfig {
-        chunk_size: child_size,
-        chunk_overlap: child_size / 5,
-        separators: base.separators.clone(),
-        strategy: base.strategy.clone(),
-        token_limit: base.token_limit,
-        languages: base.languages.clone(),
-    };
-    (parent, child)
+    (
+        config_with_limits(base, parent_size, base.chunk_overlap, 0),
+        config_with_limits(base, child_size, child_size / 5, base.token_limit),
+    )
+}
+
+/// Same separators, strategy, and languages. Size, overlap, and token limit change.
+fn config_with_limits(
+    base: &SplitterConfig,
+    chunk_size: usize,
+    chunk_overlap: usize,
+    token_limit: usize,
+) -> SplitterConfig {
+    SplitterConfig {
+        chunk_size,
+        chunk_overlap,
+        token_limit,
+        ..base.clone()
+    }
 }
 
 /// Parent 4096 / overlap=base overlap; child 384 / overlap=child_size/5 when `parent_child`.
