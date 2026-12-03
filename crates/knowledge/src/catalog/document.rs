@@ -198,24 +198,7 @@ pub async fn insert_ingest_document(
     .bind(process_overrides)
     .execute(&mut *tx)
     .await?;
-    platform::register_knowledge_document_object_in_tx(
-        &mut tx,
-        doc.id,
-        "application/octet-stream",
-        &format!("knowledge-document:{}", doc.id),
-    )
-    .await?;
-    for tag_id in tag_ids {
-        sqlx::query(
-            "INSERT INTO knowledge_document_tags (document_id,tag_id) VALUES ($1,$2)
-             ON CONFLICT DO NOTHING",
-        )
-        .bind(doc.id)
-        .bind(tag_id)
-        .execute(&mut *tx)
-        .await?;
-    }
-    crate::workflow::record_document_change(&mut tx, doc.id, None).await?;
+    attach_new_document(&mut tx, doc.id, tag_ids).await?;
     tx.commit().await
 }
 
@@ -236,15 +219,35 @@ pub async fn insert_document(pool: &PgPool, doc: NewDocument<'_>) -> Result<(), 
     .bind(doc.object_ref)
     .execute(&mut *tx)
     .await?;
+    attach_new_document(&mut tx, doc.id, &[]).await?;
+    tx.commit().await
+}
+
+/// Register the object, link tags, then record the empty before-image.
+/// The caller commits. Tags stay between those two steps; an empty list adds none.
+async fn attach_new_document(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    document_id: Uuid,
+    tag_ids: &[Uuid],
+) -> Result<(), sqlx::Error> {
     platform::register_knowledge_document_object_in_tx(
-        &mut tx,
-        doc.id,
+        tx,
+        document_id,
         "application/octet-stream",
-        &format!("knowledge-document:{}", doc.id),
+        &format!("knowledge-document:{document_id}"),
     )
     .await?;
-    crate::workflow::record_document_change(&mut tx, doc.id, None).await?;
-    tx.commit().await
+    for tag_id in tag_ids {
+        sqlx::query(
+            "INSERT INTO knowledge_document_tags (document_id,tag_id) VALUES ($1,$2)
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(document_id)
+        .bind(tag_id)
+        .execute(&mut **tx)
+        .await?;
+    }
+    crate::workflow::record_document_change(tx, document_id, None).await
 }
 
 /// One document statement, with its locked before-image recorded in that same
