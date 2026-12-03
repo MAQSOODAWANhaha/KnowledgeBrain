@@ -30,43 +30,49 @@ fn sync_parts<'a>(
 ) -> Result<(), String> {
     delete_document(doc.product_version_id, doc.id)?;
     let mut statements = Vec::new();
-    for n in nodes {
-        let ids: Vec<String> = n.chunk_ids.iter().map(|id| id.to_string()).collect();
-        statements.push(json!({
-            "statement":
-                "MERGE (e:KbEntity {key: $key}) \
-                 SET e.name = $name, e.version_id = $vid, e.document_id = $did, \
-                     e.chunk_ids = $ids",
-            "parameters": {
-                "key": entity_key(n.version_id, n.document_id, &n.name),
-                "name": n.name,
-                "vid": n.version_id.to_string(),
-                "did": n.document_id.to_string(),
-                "ids": ids,
-            }
-        }));
-    }
-    for r in relations {
-        statements.push(json!({
-            "statement":
-                "MATCH (a:KbEntity {key: $a}), \
-                       (b:KbEntity {key: $b}) \
-                 MERGE (a)-[rel:KB_REL {rel_type: $rel}]->(b) \
-                 SET rel.version_id = $vid, rel.document_id = $did",
-            "parameters": {
-                "a": entity_key(r.version_id, r.document_id, &r.node1),
-                "b": entity_key(r.version_id, r.document_id, &r.node2),
-                "rel": r.rel_type,
-                "vid": r.version_id.to_string(),
-                "did": r.document_id.to_string(),
-            }
-        }));
-    }
+    statements.extend(nodes.map(entity_merge_statement));
+    statements.extend(relations.map(relation_merge_statement));
     if statements.is_empty() {
         return Ok(());
     }
     cypher(&statements)?;
     Ok(())
+}
+
+/// One entity, keyed by version, document, and name. Chunk ids replace the stored list.
+fn entity_merge_statement(node: &GraphNode) -> Value {
+    let chunk_ids: Vec<String> = node.chunk_ids.iter().map(ToString::to_string).collect();
+    json!({
+        "statement":
+            "MERGE (e:KbEntity {key: $key}) \
+             SET e.name = $name, e.version_id = $vid, e.document_id = $did, \
+                 e.chunk_ids = $ids",
+        "parameters": {
+            "key": entity_key(node.version_id, node.document_id, &node.name),
+            "name": node.name,
+            "vid": node.version_id.to_string(),
+            "did": node.document_id.to_string(),
+            "ids": chunk_ids,
+        }
+    })
+}
+
+/// A relation is written only when both entity keys already exist in this batch.
+fn relation_merge_statement(relation: &GraphRelation) -> Value {
+    json!({
+        "statement":
+            "MATCH (a:KbEntity {key: $a}), \
+                   (b:KbEntity {key: $b}) \
+             MERGE (a)-[rel:KB_REL {rel_type: $rel}]->(b) \
+             SET rel.version_id = $vid, rel.document_id = $did",
+        "parameters": {
+            "a": entity_key(relation.version_id, relation.document_id, &relation.node1),
+            "b": entity_key(relation.version_id, relation.document_id, &relation.node2),
+            "rel": relation.rel_type,
+            "vid": relation.version_id.to_string(),
+            "did": relation.document_id.to_string(),
+        }
+    })
 }
 
 pub fn delete_document(version_id: Uuid, document_id: Uuid) -> Result<(), String> {
