@@ -583,6 +583,106 @@ async fn insert_new_chunk_embedding(
     Ok(())
 }
 
+/// One finished text document and its only chunk.
+/// `Faq` stores manual kind and the question list. `SyncPassage` stores
+/// passage kind and leaves generated questions at the column default `[]`.
+/// Object registration stays between those two inserts.
+struct CompletedTextDocument<'a> {
+    document_id: Uuid,
+    version_id: Uuid,
+    title: &'a str,
+    file_name: &'a str,
+    content: &'a str,
+    content_sha256: &'a str,
+    object_ref: &'a str,
+    chunk_id: Uuid,
+    end_at: i32,
+    index_text: &'a str,
+    vector: &'a [f32],
+    indexed: bool,
+    kind: CompletedTextKind<'a>,
+}
+
+enum CompletedTextKind<'a> {
+    Faq { questions: &'a serde_json::Value },
+    SyncPassage,
+}
+
+async fn insert_completed_text_document(
+    tx: &mut Transaction<'_, Postgres>,
+    doc: CompletedTextDocument<'_>,
+) -> Result<(), MaintenanceError> {
+    let CompletedTextDocument {
+        document_id,
+        version_id,
+        title,
+        file_name,
+        content,
+        content_sha256,
+        object_ref,
+        chunk_id,
+        end_at,
+        index_text,
+        vector,
+        indexed,
+        kind,
+    } = doc;
+    let (document_sql, chunk_sql) = match kind {
+        CompletedTextKind::Faq { .. } => (
+            "INSERT INTO knowledge_documents (
+                id, product_version_id, title, parse_status, enable_status, index_ready,
+                file_name, byte_length, content_sha256, object_ref, document_kind
+             ) VALUES ($1,$2,$3,'completed','enabled',true,$4,$5,$6,$7,'manual')",
+            "INSERT INTO knowledge_chunks (
+                id, product_version_id, document_id, generation, chunk_type, content,
+                context_header, start_offset, end_offset, generated_questions
+             ) VALUES ($1,$2,$3,1,'faq',$4,'',0,$5,$6)",
+        ),
+        CompletedTextKind::SyncPassage => (
+            "INSERT INTO knowledge_documents (
+                id, product_version_id, title, parse_status, enable_status, index_ready,
+                file_name, byte_length, content_sha256, object_ref, document_kind
+             ) VALUES ($1,$2,$3,'completed','enabled',true,$4,$5,$6,$7,'passage')",
+            "INSERT INTO knowledge_chunks (
+                id, product_version_id, document_id, generation, chunk_type, content,
+                context_header, start_offset, end_offset
+             ) VALUES ($1,$2,$3,1,'text',$4,'',0,$5)",
+        ),
+    };
+    sqlx::query(document_sql)
+        .bind(document_id)
+        .bind(version_id)
+        .bind(title)
+        .bind(file_name)
+        .bind(content.len() as i64)
+        .bind(content_sha256)
+        .bind(object_ref)
+        .execute(&mut **tx)
+        .await?;
+    platform::register_knowledge_document_object_in_tx(
+        tx,
+        document_id,
+        "text/plain",
+        &format!("knowledge-document:{document_id}"),
+    )
+    .await?;
+    let mut chunk_insert = sqlx::query(chunk_sql)
+        .bind(chunk_id)
+        .bind(version_id)
+        .bind(document_id)
+        .bind(content)
+        .bind(end_at);
+    if let CompletedTextKind::Faq { questions } = kind {
+        chunk_insert = chunk_insert.bind(questions);
+    }
+    chunk_insert.execute(&mut **tx).await?;
+    if indexed {
+        insert_new_chunk_embedding(tx, chunk_id, version_id, document_id, vector, index_text)
+            .await?;
+    }
+    Ok(())
+}
+
 async fn require_owned_version(pool: &PgPool, scope: VersionScope) -> Result<(), MaintenanceError> {
     let ok: bool = sqlx::query_scalar(
         "SELECT EXISTS(
@@ -659,50 +759,29 @@ pub async fn create_faq_entry(
         Vec::new()
     };
 
+    let questions = serde_json::json!([q]);
     let mut tx = pool.begin().await?;
-    sqlx::query(
-        "INSERT INTO knowledge_documents (
-            id, product_version_id, title, parse_status, enable_status, index_ready,
-            file_name, byte_length, content_sha256, object_ref, document_kind
-         ) VALUES ($1,$2,$3,'completed','enabled',true,$4,$5,$6,$7,'manual')",
-    )
-    .bind(doc_id)
-    .bind(version_id)
-    .bind(&title)
-    .bind(&file_name)
-    .bind(content.len() as i64)
-    .bind(&sha)
-    .bind(&object_ref)
-    .execute(&mut *tx)
-    .await?;
-
-    platform::register_knowledge_document_object_in_tx(
+    insert_completed_text_document(
         &mut tx,
-        doc_id,
-        "text/plain",
-        &format!("knowledge-document:{doc_id}"),
+        CompletedTextDocument {
+            document_id: doc_id,
+            version_id,
+            title: &title,
+            file_name: &file_name,
+            content: &content,
+            content_sha256: &sha,
+            object_ref: &object_ref,
+            chunk_id,
+            end_at: chunk.end_at,
+            index_text: &index_text,
+            vector: &vector,
+            indexed: vector_on || keyword_on,
+            kind: CompletedTextKind::Faq {
+                questions: &questions,
+            },
+        },
     )
     .await?;
-
-    sqlx::query(
-        "INSERT INTO knowledge_chunks (
-            id, product_version_id, document_id, generation, chunk_type, content,
-            context_header, start_offset, end_offset, generated_questions
-         ) VALUES ($1,$2,$3,1,'faq',$4,'',0,$5,$6)",
-    )
-    .bind(chunk_id)
-    .bind(version_id)
-    .bind(doc_id)
-    .bind(&content)
-    .bind(chunk.end_at)
-    .bind(serde_json::json!([q]))
-    .execute(&mut *tx)
-    .await?;
-
-    if vector_on || keyword_on {
-        insert_new_chunk_embedding(&mut tx, chunk_id, version_id, doc_id, &vector, &index_text)
-            .await?;
-    }
 
     let citations_json = serde_json::json!(standard_citations);
     let ts = sqlx::query(
@@ -1274,48 +1353,25 @@ async fn apply_sync_upserts(
             .await?;
         }
 
-        sqlx::query(
-            "INSERT INTO knowledge_documents (
-                id, product_version_id, title, parse_status, enable_status, index_ready,
-                file_name, byte_length, content_sha256, object_ref, document_kind
-             ) VALUES ($1,$2,$3,'completed','enabled',true,$4,$5,$6,$7,'passage')",
-        )
-        .bind(doc_id)
-        .bind(version_id)
-        .bind(title)
-        .bind(&file_name)
-        .bind(content.len() as i64)
-        .bind(&sha)
-        .bind(&object_ref)
-        .execute(&mut *tx)
-        .await?;
-
-        platform::register_knowledge_document_object_in_tx(
+        insert_completed_text_document(
             &mut tx,
-            doc_id,
-            "text/plain",
-            &format!("knowledge-document:{doc_id}"),
+            CompletedTextDocument {
+                document_id: doc_id,
+                version_id,
+                title,
+                file_name: &file_name,
+                content,
+                content_sha256: &sha,
+                object_ref: &object_ref,
+                chunk_id,
+                end_at: chunk.end_at,
+                index_text: &index_text,
+                vector: &vector,
+                indexed: vector_on || keyword_on,
+                kind: CompletedTextKind::SyncPassage,
+            },
         )
         .await?;
-
-        sqlx::query(
-            "INSERT INTO knowledge_chunks (
-                id, product_version_id, document_id, generation, chunk_type, content,
-                context_header, start_offset, end_offset
-             ) VALUES ($1,$2,$3,1,'text',$4,'',0,$5)",
-        )
-        .bind(chunk_id)
-        .bind(version_id)
-        .bind(doc_id)
-        .bind(content)
-        .bind(chunk.end_at)
-        .execute(&mut *tx)
-        .await?;
-
-        if vector_on || keyword_on {
-            insert_new_chunk_embedding(&mut tx, chunk_id, version_id, doc_id, &vector, &index_text)
-                .await?;
-        }
 
         let is_replace = previous_document_id.is_some();
         let visibility_reason = if is_replace {
