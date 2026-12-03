@@ -675,31 +675,74 @@ pub async fn bump_document_attempt(pool: &PgPool, document_id: Uuid) -> Result<i
 
 /// Tombstone-only cleanup. No queue envelope may turn this into a live
 /// document-wide purge; new attempts are protected by the locked status gate.
+/// Graph rows, ordinary chunks, and citing wiki pages leave together.
+/// `wiki_page` chunks stay; publication owns those. A document that is not
+/// `deleting` or `deleted` is left unchanged, and this transaction rolls back.
 pub async fn purge_document_index(pool: &PgPool, document_id: Uuid) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
-    let deleted:Option<Uuid>=sqlx::query_scalar("SELECT id FROM knowledge_documents WHERE id=$1 AND parse_status IN ('deleting','deleted') FOR UPDATE").bind(document_id).fetch_optional(&mut *tx).await?;
-    if deleted.is_none() {
+    if !locked_deleting_document(&mut tx, document_id).await? {
         return Ok(());
     }
+    delete_purged_graph(&mut tx, document_id).await?;
+    delete_purged_chunks(&mut tx, document_id).await?;
+    delete_citing_wiki_pages(&mut tx, document_id).await?;
+    tx.commit().await
+}
+
+/// Lock the row so a concurrent status change cannot pass the check.
+async fn locked_deleting_document(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    document_id: Uuid,
+) -> Result<bool, sqlx::Error> {
+    let id: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM knowledge_documents WHERE id=$1 AND parse_status IN ('deleting','deleted') FOR UPDATE",
+    )
+    .bind(document_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(id.is_some())
+}
+
+/// Relations go before nodes. A later statement must not see a dangling edge.
+async fn delete_purged_graph(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    document_id: Uuid,
+) -> Result<(), sqlx::Error> {
     sqlx::query("DELETE FROM knowledge_graph_relations WHERE document_id=$1")
         .bind(document_id)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
     sqlx::query("DELETE FROM knowledge_graph_nodes WHERE document_id=$1")
         .bind(document_id)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
+    Ok(())
+}
+
+/// Wiki page chunks are version publications, not this document's own index.
+async fn delete_purged_chunks(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    document_id: Uuid,
+) -> Result<(), sqlx::Error> {
     sqlx::query("DELETE FROM knowledge_chunks WHERE document_id=$1 AND chunk_type<>'wiki_page'")
         .bind(document_id)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
+    Ok(())
+}
+
+/// `source_refs` stores document ids as text, so the bind is the uuid string.
+async fn delete_citing_wiki_pages(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    document_id: Uuid,
+) -> Result<(), sqlx::Error> {
     sqlx::query(
         "DELETE FROM knowledge_wiki_pages WHERE source_refs @> jsonb_build_array($1::text)",
     )
     .bind(document_id.to_string())
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
-    tx.commit().await
+    Ok(())
 }
 
 pub async fn copy_document_index(
