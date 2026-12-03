@@ -1008,6 +1008,33 @@ pub async fn record_semantic_index_intent_v2(
     .await
 }
 
+/// Retryable, terminal, and superseded are the only recorded dispositions.
+/// The code is 1-96 bytes and the detail is 1-512 bytes.
+fn accepted_semantic_index_error(
+    disposition: &str,
+    error_code: &str,
+    error_detail: &str,
+) -> Result<(), sqlx::Error> {
+    let known = matches!(disposition, "retryable" | "terminal" | "superseded");
+    let code_len = (1..=96).contains(&error_code.len());
+    let detail_len = (1..=512).contains(&error_detail.len());
+    if known && code_len && detail_len {
+        Ok(())
+    } else {
+        Err(sqlx::Error::Protocol(
+            "invalid semantic index error disposition".into(),
+        ))
+    }
+}
+
+/// A retryable failure stays pending. Terminal and superseded take that status.
+const RECORD_SEMANTIC_INDEX_ERROR_SQL: &str = "\
+UPDATE knowledge_semantic_index_intents
+   SET status = CASE WHEN $3 = 'retryable' THEN status ELSE $3 END,
+       last_error_code = $4,
+       last_error_detail = $5
+ WHERE id = $1 AND target_revision = $2 AND status = 'pending'";
+
 pub async fn record_semantic_index_error_v2(
     pool: &PgPool,
     intent_id: Uuid,
@@ -1016,19 +1043,17 @@ pub async fn record_semantic_index_error_v2(
     error_code: &str,
     error_detail: &str,
 ) -> Result<bool, sqlx::Error> {
-    if !matches!(disposition, "retryable" | "terminal" | "superseded")
-        || !(1..=96).contains(&error_code.len())
-        || !(1..=512).contains(&error_detail.len())
-    {
-        return Err(sqlx::Error::Protocol(
-            "invalid semantic index error disposition".into(),
-        ));
-    }
-    Ok(sqlx::query("UPDATE knowledge_semantic_index_intents SET
-        status=CASE WHEN $3='retryable' THEN status ELSE $3 END,last_error_code=$4,last_error_detail=$5
-        WHERE id=$1 AND target_revision=$2 AND status='pending'")
-        .bind(intent_id).bind(target_revision).bind(disposition).bind(error_code).bind(error_detail)
-        .execute(pool).await?.rows_affected()!=0)
+    accepted_semantic_index_error(disposition, error_code, error_detail)?;
+    let updated = sqlx::query(RECORD_SEMANTIC_INDEX_ERROR_SQL)
+        .bind(intent_id)
+        .bind(target_revision)
+        .bind(disposition)
+        .bind(error_code)
+        .bind(error_detail)
+        .execute(pool)
+        .await?
+        .rows_affected();
+    Ok(updated != 0)
 }
 
 /// Rebuilds the fixed V2 keyword sidecar for one product version in PostgreSQL.
