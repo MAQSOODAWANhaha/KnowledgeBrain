@@ -96,50 +96,38 @@ macro_rules! wiki_page_row_sql {
     };
 }
 
-fn wiki_page_from_row(p: &sqlx::postgres::PgRow) -> Result<crate::WikiPage, sqlx::Error> {
-    let id: Uuid = p.try_get("id")?;
-    let vid: Uuid = p.try_get("product_version_id")?;
-    let slug: String = p.try_get("slug")?;
-    let aliases: Vec<String> = p
-        .try_get::<serde_json::Value, _>("aliases")
+/// A missing column, or a value that is not a JSON string array, is empty.
+fn stored_json_strings(row: &sqlx::postgres::PgRow, column: &str) -> Vec<String> {
+    row.try_get::<serde_json::Value, _>(column)
         .ok()
-        .and_then(|v| serde_json::from_value(v).ok())
-        .unwrap_or_default();
-    let refs: Vec<String> = p
-        .try_get::<serde_json::Value, _>("source_refs")
-        .ok()
-        .and_then(|v| serde_json::from_value(v).ok())
-        .unwrap_or_default();
-    let chunk_refs: Vec<String> = p
-        .try_get::<serde_json::Value, _>("chunk_refs")
-        .ok()
-        .and_then(|v| serde_json::from_value(v).ok())
-        .unwrap_or_default();
-    let path: Vec<String> = p
-        .try_get::<serde_json::Value, _>("category_path")
-        .ok()
-        .and_then(|v| serde_json::from_value(v).ok())
-        .unwrap_or_default();
+        .and_then(|value| serde_json::from_value(value).ok())
+        .unwrap_or_default()
+}
+
+fn stored_json_uuids(row: &sqlx::postgres::PgRow, column: &str) -> Vec<Uuid> {
+    stored_json_strings(row, column)
+        .into_iter()
+        .filter_map(|value| Uuid::parse_str(&value).ok())
+        .collect()
+}
+
+fn wiki_page_from_row(row: &sqlx::postgres::PgRow) -> Result<crate::WikiPage, sqlx::Error> {
     Ok(crate::WikiPage {
-        id,
-        product_version_id: vid,
-        slug,
-        title: p.try_get("title")?,
-        content: p.try_get("content").unwrap_or_default(),
-        page_type: p.try_get("page_type").unwrap_or_else(|_| "summary".into()),
-        status: p.try_get("status")?,
-        summary: p.try_get("summary").unwrap_or_default(),
-        aliases,
-        source_refs: refs
-            .into_iter()
-            .filter_map(|s| Uuid::parse_str(&s).ok())
-            .collect(),
-        chunk_refs: chunk_refs
-            .into_iter()
-            .filter_map(|s| Uuid::parse_str(&s).ok())
-            .collect(),
-        category_path: path,
-        folder_id: p.try_get::<Option<Uuid>, _>("folder_id").ok().flatten(),
+        id: row.try_get("id")?,
+        product_version_id: row.try_get("product_version_id")?,
+        slug: row.try_get("slug")?,
+        title: row.try_get("title")?,
+        content: row.try_get("content").unwrap_or_default(),
+        page_type: row
+            .try_get("page_type")
+            .unwrap_or_else(|_| "summary".into()),
+        status: row.try_get("status")?,
+        summary: row.try_get("summary").unwrap_or_default(),
+        aliases: stored_json_strings(row, "aliases"),
+        source_refs: stored_json_uuids(row, "source_refs"),
+        chunk_refs: stored_json_uuids(row, "chunk_refs"),
+        category_path: stored_json_strings(row, "category_path"),
+        folder_id: row.try_get::<Option<Uuid>, _>("folder_id").ok().flatten(),
     })
 }
 
