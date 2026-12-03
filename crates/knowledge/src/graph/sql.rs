@@ -179,40 +179,55 @@ pub async fn graph_hits_pg(
     rows.iter().map(graph_hit_from_row).collect()
 }
 
+type GraphNodes = std::collections::HashMap<(Uuid, Uuid, String), crate::GraphNode>;
+type GraphRelations =
+    std::collections::HashMap<(Uuid, Uuid, String, String, String), crate::GraphRelation>;
+
+/// Current-attempt nodes and relations. Older generations stay stored and are
+/// not part of the document working set.
 pub async fn load_graph_for_document(
     pool: &PgPool,
     document_id: Uuid,
-) -> Result<
-    (
-        std::collections::HashMap<(Uuid, Uuid, String), crate::GraphNode>,
-        std::collections::HashMap<(Uuid, Uuid, String, String, String), crate::GraphRelation>,
-    ),
-    sqlx::Error,
-> {
-    let mut graph = std::collections::HashMap::new();
-    let nodes = sqlx::query(
+) -> Result<(GraphNodes, GraphRelations), sqlx::Error> {
+    Ok((
+        graph_nodes_for_attempt(pool, document_id).await?,
+        graph_relations_for_attempt(pool, document_id).await?,
+    ))
+}
+
+async fn graph_nodes_for_attempt(
+    pool: &PgPool,
+    document_id: Uuid,
+) -> Result<GraphNodes, sqlx::Error> {
+    let rows = sqlx::query(
         "SELECT product_version_id, document_id, name, chunk_ids
          FROM knowledge_graph_nodes WHERE document_id = $1 AND generation=(SELECT attempt FROM knowledge_documents WHERE id=$1)",
     )
     .bind(document_id)
     .fetch_all(pool)
     .await?;
-    for row in nodes {
-        let version_id: Uuid = row.try_get("product_version_id")?;
-        let document_id: Uuid = row.try_get("document_id")?;
-        let name: String = row.try_get("name")?;
-        let chunk_ids: Vec<Uuid> = row.try_get("chunk_ids").unwrap_or_default();
-        graph.insert(
-            (version_id, document_id, name.clone()),
-            crate::GraphNode {
-                version_id,
-                document_id,
-                name,
-                chunk_ids,
-            },
-        );
+    let mut nodes = GraphNodes::new();
+    for row in &rows {
+        let node = graph_node_from_row(row)?;
+        nodes.insert((node.version_id, node.document_id, node.name.clone()), node);
     }
-    let mut relations = std::collections::HashMap::new();
+    Ok(nodes)
+}
+
+fn graph_node_from_row(row: &sqlx::postgres::PgRow) -> Result<crate::GraphNode, sqlx::Error> {
+    Ok(crate::GraphNode {
+        version_id: row.try_get("product_version_id")?,
+        document_id: row.try_get("document_id")?,
+        name: row.try_get("name")?,
+        // A null or unreadable array is an empty list, not a failed load.
+        chunk_ids: row.try_get("chunk_ids").unwrap_or_default(),
+    })
+}
+
+async fn graph_relations_for_attempt(
+    pool: &PgPool,
+    document_id: Uuid,
+) -> Result<GraphRelations, sqlx::Error> {
     let rows = sqlx::query(
         "SELECT product_version_id, document_id, source_node_name AS node1, target_node_name AS node2, relation_type AS rel_type
          FROM knowledge_graph_relations WHERE document_id = $1 AND generation=(SELECT attempt FROM knowledge_documents WHERE id=$1)",
@@ -220,28 +235,31 @@ pub async fn load_graph_for_document(
     .bind(document_id)
     .fetch_all(pool)
     .await?;
-    for row in rows {
-        let version_id: Uuid = row.try_get("product_version_id")?;
-        let document_id: Uuid = row.try_get("document_id")?;
-        let node1: String = row.try_get("node1")?;
-        let node2: String = row.try_get("node2")?;
-        let rel_type: String = row.try_get("rel_type")?;
+    let mut relations = GraphRelations::new();
+    for row in &rows {
+        let relation = graph_relation_from_row(row)?;
         relations.insert(
             (
-                version_id,
-                document_id,
-                node1.clone(),
-                node2.clone(),
-                rel_type.clone(),
+                relation.version_id,
+                relation.document_id,
+                relation.node1.clone(),
+                relation.node2.clone(),
+                relation.rel_type.clone(),
             ),
-            crate::GraphRelation {
-                version_id,
-                document_id,
-                node1,
-                node2,
-                rel_type,
-            },
+            relation,
         );
     }
-    Ok((graph, relations))
+    Ok(relations)
+}
+
+fn graph_relation_from_row(
+    row: &sqlx::postgres::PgRow,
+) -> Result<crate::GraphRelation, sqlx::Error> {
+    Ok(crate::GraphRelation {
+        version_id: row.try_get("product_version_id")?,
+        document_id: row.try_get("document_id")?,
+        node1: row.try_get("node1")?,
+        node2: row.try_get("node2")?,
+        rel_type: row.try_get("rel_type")?,
+    })
 }
