@@ -838,6 +838,23 @@ pub async fn publish_empty(pool: &PgPool, document_id: Uuid, attempt: i32) -> Re
     Ok(())
 }
 
+/// A published generation stays until a newer one replaces it.
+/// The current attempt is removed only after the document is deleting or deleted.
+fn generation_may_be_purged(
+    generation: i32,
+    current_attempt: i32,
+    active_generation: i32,
+    status: crate::ParseStatus,
+) -> bool {
+    let stale_unpublished = generation < current_attempt && generation != active_generation;
+    let current_tombstone = generation == current_attempt
+        && matches!(
+            status,
+            crate::ParseStatus::Deleting | crate::ParseStatus::Deleted
+        );
+    stale_unpublished || current_tombstone
+}
+
 /// Old document-wide delete envelopes can never purge a live generation.
 pub async fn delete_generation(
     pool: &PgPool,
@@ -852,13 +869,8 @@ pub async fn delete_generation(
     .fetch_optional(&mut *tx)
     .await
     .map_err(|e| e.to_string())?;
-    if let Some((current, active, status)) = row
-        && (attempt < current && attempt != active
-            || (attempt == current
-                && matches!(
-                    status,
-                    crate::ParseStatus::Deleting | crate::ParseStatus::Deleted
-                )))
+    if let Some((current_attempt, active_generation, status)) = row
+        && generation_may_be_purged(attempt, current_attempt, active_generation, status)
     {
         sqlx::query(
             "DELETE FROM knowledge_chunks WHERE document_id=$1 AND generation=$2 AND chunk_type<>'wiki_page'",
