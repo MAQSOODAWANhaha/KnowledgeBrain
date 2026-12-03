@@ -1238,6 +1238,14 @@ pub struct SyncSource {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Columns decoded by `sync_source_from_row`. Register's `RETURNING` list and
+/// the source list share this projection so a field cannot be added to only one.
+macro_rules! sync_source_columns {
+    () => {
+        "id, product_version_id, source_key, display_name, delete_policy, cursor, last_synced_at, created_at, updated_at"
+    };
+}
+
 fn sync_source_from_row(row: PgRow) -> Result<SyncSource, MaintenanceError> {
     Ok(SyncSource {
         id: row.try_get("id")?,
@@ -1310,16 +1318,16 @@ pub async fn register_sync_source(
     }
     let policy = validate_delete_policy(delete_policy)?;
     let id = Uuid::new_v4();
-    let row = sqlx::query(
+    let row = sqlx::query(concat!(
         "INSERT INTO knowledge_sync_sources (id, product_version_id, source_key, display_name, delete_policy)
          VALUES ($1, $2, $3, $4, $5)
          ON CONFLICT (product_version_id, source_key) DO UPDATE SET
             display_name = EXCLUDED.display_name,
             delete_policy = EXCLUDED.delete_policy,
             updated_at = now()
-         RETURNING id, product_version_id, source_key, display_name, delete_policy,
-                   cursor, last_synced_at, created_at, updated_at",
-    )
+         RETURNING ",
+        sync_source_columns!()
+    ))
     .bind(id)
     .bind(scope.version_id)
     .bind(key)
@@ -1336,13 +1344,13 @@ pub async fn list_sync_sources(
     scope: VersionScope,
 ) -> Result<Vec<SyncSource>, MaintenanceError> {
     require_owned_version(pool, scope).await?;
-    let rows = sqlx::query(
-        "SELECT id, product_version_id, source_key, display_name, delete_policy,
-                cursor, last_synced_at, created_at, updated_at
-         FROM knowledge_sync_sources
+    let rows = sqlx::query(concat!(
+        "SELECT ",
+        sync_source_columns!(),
+        " FROM knowledge_sync_sources
          WHERE product_version_id = $1
-         ORDER BY created_at ASC",
-    )
+         ORDER BY created_at ASC"
+    ))
     .bind(scope.version_id)
     .fetch_all(pool)
     .await?;
