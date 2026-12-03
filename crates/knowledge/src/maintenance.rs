@@ -1552,94 +1552,123 @@ async fn write_sync_passage(
     Ok(())
 }
 
+/// How a tracked external id leaves search.
+/// `soft_delete` tombstones the document. `retain` leaves it searchable.
+/// `disable` drops it from live search. Any other policy only records the
+/// item as disabled and does not change the document.
+struct SyncDeletion {
+    status: &'static str,
+    visibility_reason: &'static str,
+    document_update: Option<&'static str>,
+}
+
+impl SyncDeletion {
+    fn for_policy(policy: &str) -> Self {
+        match policy {
+            "soft_delete" => Self {
+                status: "deleted_soft",
+                visibility_reason: "source_deleted_soft_deleted",
+                document_update: Some(
+                    "UPDATE knowledge_documents
+                         SET deleted_at = now(), parse_status = 'deleted', enable_status = 'disabled',
+                             index_ready = false, updated_at = now()
+                         WHERE id = $1",
+                ),
+            },
+            "retain" => Self {
+                status: "deleted_retained",
+                visibility_reason: "source_deleted_retained_by_policy",
+                document_update: None,
+            },
+            policy => Self {
+                status: "deleted_disabled",
+                visibility_reason: "source_deleted_disabled_from_live_search",
+                document_update: (policy == "disable").then_some(
+                    "UPDATE knowledge_documents
+                         SET enable_status = 'disabled', index_ready = false, updated_at = now()
+                         WHERE id = $1",
+                ),
+            },
+        }
+    }
+}
+
 async fn apply_sync_deletions(
     pool: &PgPool,
     deletes: &[String],
     basis: &SyncBasis,
     receipt: &mut SyncBatchReceipt,
 ) -> Result<(), MaintenanceError> {
-    let source_id = receipt.source_id;
-    let cursor = receipt.cursor.as_str();
-    for raw_ext_id in deletes {
-        let ext_id = raw_ext_id.trim();
-        if ext_id.is_empty() {
+    for raw_external_id in deletes {
+        let external_id = raw_external_id.trim();
+        if external_id.is_empty() {
             continue;
         }
-        let mut tx = pool.begin().await?;
-        basis.lock(&mut tx).await?;
-        let existing = sqlx::query(
-            "SELECT id, document_id FROM knowledge_sync_items
-             WHERE sync_source_id = $1 AND external_id = $2",
-        )
-        .bind(source_id)
-        .bind(ext_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        let Some(ex) = existing else {
-            receipt.items.push(SyncItemOutcome {
-                external_id: ext_id.to_string(),
-                action: "not_found".into(),
-                document_id: None,
-                previous_document_id: None,
-                status: "missing".into(),
-                visibility_reason: "external_id_not_tracked".into(),
-            });
-            continue;
-        };
-        let item_id: Uuid = ex.try_get("id")?;
-        let doc_id: Option<Uuid> = ex.try_get("document_id")?;
-        let (new_status, visibility_reason, document_update) = match receipt.delete_policy.as_str() {
-            "soft_delete" => (
-                "deleted_soft",
-                "source_deleted_soft_deleted",
-                Some(
-                    "UPDATE knowledge_documents
-                         SET deleted_at = now(), parse_status = 'deleted', enable_status = 'disabled',
-                             index_ready = false, updated_at = now()
-                         WHERE id = $1",
-                ),
-            ),
-            "retain" => ("deleted_retained", "source_deleted_retained_by_policy", None),
-            policy => (
-                "deleted_disabled",
-                "source_deleted_disabled_from_live_search",
-                (policy == "disable").then_some(
-                    "UPDATE knowledge_documents
-                         SET enable_status = 'disabled', index_ready = false, updated_at = now()
-                         WHERE id = $1",
-                ),
-            ),
-        };
-        if let (Some(document_id), Some(update)) = (doc_id, document_update) {
-            sqlx::query(update)
-                .bind(document_id)
-                .execute(&mut *tx)
-                .await?;
-        }
-        sqlx::query(
-            "UPDATE knowledge_sync_items
-             SET status = $2, visibility_reason = $3, last_cursor = $4, updated_at = now()
-             WHERE id = $1",
-        )
-        .bind(item_id)
-        .bind(new_status)
-        .bind(visibility_reason)
-        .bind(cursor)
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
-
-        receipt.deleted += 1;
-        receipt.items.push(SyncItemOutcome {
-            external_id: ext_id.to_string(),
-            action: "deleted".into(),
-            document_id: doc_id,
-            previous_document_id: None,
-            status: new_status.into(),
-            visibility_reason: visibility_reason.into(),
-        });
+        apply_one_sync_deletion(pool, basis, receipt, external_id).await?;
     }
+    Ok(())
+}
 
+/// A missing external id is recorded and its lock is released without a write.
+/// A tracked id always advances the cursor, then applies the source policy.
+async fn apply_one_sync_deletion(
+    pool: &PgPool,
+    basis: &SyncBasis,
+    receipt: &mut SyncBatchReceipt,
+    external_id: &str,
+) -> Result<(), MaintenanceError> {
+    let mut tx = pool.begin().await?;
+    basis.lock(&mut tx).await?;
+    let existing = sqlx::query(
+        "SELECT id, document_id FROM knowledge_sync_items
+         WHERE sync_source_id = $1 AND external_id = $2",
+    )
+    .bind(receipt.source_id)
+    .bind(external_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(row) = existing else {
+        receipt.items.push(SyncItemOutcome {
+            external_id: external_id.to_string(),
+            action: "not_found".into(),
+            document_id: None,
+            previous_document_id: None,
+            status: "missing".into(),
+            visibility_reason: "external_id_not_tracked".into(),
+        });
+        return Ok(());
+    };
+    let item_id: Uuid = row.try_get("id")?;
+    let document_id: Option<Uuid> = row.try_get("document_id")?;
+    let deletion = SyncDeletion::for_policy(&receipt.delete_policy);
+    if let (Some(document_id), Some(update)) = (document_id, deletion.document_update) {
+        sqlx::query(update)
+            .bind(document_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    sqlx::query(
+        "UPDATE knowledge_sync_items
+         SET status = $2, visibility_reason = $3, last_cursor = $4, updated_at = now()
+         WHERE id = $1",
+    )
+    .bind(item_id)
+    .bind(deletion.status)
+    .bind(deletion.visibility_reason)
+    .bind(&receipt.cursor)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    receipt.deleted += 1;
+    receipt.items.push(SyncItemOutcome {
+        external_id: external_id.to_string(),
+        action: "deleted".into(),
+        document_id,
+        previous_document_id: None,
+        status: deletion.status.into(),
+        visibility_reason: deletion.visibility_reason.into(),
+    });
     Ok(())
 }
 
