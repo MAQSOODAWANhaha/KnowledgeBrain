@@ -731,29 +731,54 @@ struct DueOutboxJob {
     revision: i64,
 }
 
-async fn due_outbox_jobs(pool: &PgPool) -> Result<Vec<DueOutboxJob>, String> {
-    let rows: Vec<(Uuid, Uuid, i32, String, serde_json::Value, i32, i64)> = sqlx::query_as(
-        "SELECT document_id,product_version_id,attempt,job_key,payload,deliveries,revision FROM knowledge_job_outbox o WHERE state IN ('pending','published') AND next_delivery_at<=now() AND (job_key='reconcile' OR EXISTS(SELECT 1 FROM knowledge_documents d WHERE d.id=o.document_id AND d.attempt=o.attempt AND d.deleted_at IS NULL AND (d.parse_status IN ('pending','processing','finalizing') OR (d.parse_status='failed' AND o.job_key='convert')))) ORDER BY next_delivery_at LIMIT 100",
-    )
-    .fetch_all(pool)
-    .await
-    .map_err(|e| e.to_string())?;
-    Ok(rows
-        .into_iter()
-        .map(
-            |(document_id, product_version_id, attempt, job_key, payload, deliveries, revision)| {
-                DueOutboxJob {
-                    document_id,
-                    product_version_id,
-                    attempt,
-                    job_key,
-                    payload,
-                    deliveries,
-                    revision,
-                }
-            },
+type DueOutboxRow = (Uuid, Uuid, i32, String, serde_json::Value, i32, i64);
+
+/// Due outbox rows, oldest first, at most 100. Reconcile is always eligible.
+/// Any other key must be the document's current attempt: still pending,
+/// processing, or finalizing, or a failed convert that still owes a retry.
+/// A deleted document is not eligible.
+const DUE_OUTBOX_JOBS_SQL: &str = "\
+SELECT document_id, product_version_id, attempt, job_key, payload, deliveries, revision
+  FROM knowledge_job_outbox o
+ WHERE state IN ('pending', 'published')
+   AND next_delivery_at <= now()
+   AND (
+        job_key = 'reconcile'
+        OR EXISTS (
+            SELECT 1
+              FROM knowledge_documents d
+             WHERE d.id = o.document_id
+               AND d.attempt = o.attempt
+               AND d.deleted_at IS NULL
+               AND (
+                    d.parse_status IN ('pending', 'processing', 'finalizing')
+                    OR (d.parse_status = 'failed' AND o.job_key = 'convert')
+               )
         )
-        .collect())
+   )
+ ORDER BY next_delivery_at
+ LIMIT 100";
+
+async fn due_outbox_jobs(pool: &PgPool) -> Result<Vec<DueOutboxJob>, String> {
+    let rows: Vec<DueOutboxRow> = sqlx::query_as(DUE_OUTBOX_JOBS_SQL)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(rows.into_iter().map(due_outbox_job).collect())
+}
+
+fn due_outbox_job(
+    (document_id, product_version_id, attempt, job_key, payload, deliveries, revision): DueOutboxRow,
+) -> DueOutboxJob {
+    DueOutboxJob {
+        document_id,
+        product_version_id,
+        attempt,
+        job_key,
+        payload,
+        deliveries,
+        revision,
+    }
 }
 
 /// `Settled` already wrote the outbox row. `Queued` still needs a delivery attempt.
