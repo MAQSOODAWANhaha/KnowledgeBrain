@@ -158,69 +158,97 @@ pub async fn find_duplicate_document(
     .await
 }
 
-pub async fn insert_ingest_document(
+/// One pending, disabled document. Absent JSON is SQL NULL.
+/// An ingest with no passages stores JSON null, not SQL NULL.
+struct PendingDocumentInsert<'a> {
+    document: NewDocument<'a>,
+    kind: &'a str,
+    source_passages: Option<serde_json::Value>,
+    process_overrides: Option<serde_json::Value>,
+    tag_ids: &'a [Uuid],
+}
+
+/// The casts keep a plain file's NULL parameters typed as jsonb.
+async fn insert_pending_document(
     pool: &PgPool,
-    input: NewIngestDocument<'_>,
+    insert: PendingDocumentInsert<'_>,
 ) -> Result<(), sqlx::Error> {
-    let NewIngestDocument {
-        document: doc,
-        doc_type,
+    let PendingDocumentInsert {
+        document,
+        kind,
         source_passages,
         process_overrides,
         tag_ids,
-    } = input;
-    let source_passages = if source_passages.is_empty() {
-        serde_json::Value::Null
-    } else {
-        serde_json::json!(source_passages)
-    };
-    let process_overrides = process_overrides
-        .map(serde_json::to_value)
-        .transpose()
-        .map_err(|error| sqlx::Error::Encode(Box::new(error)))?;
+    } = insert;
     let mut tx = pool.begin().await?;
     sqlx::query(
         "INSERT INTO knowledge_documents (
             id, product_version_id, title, parse_status, enable_status,
             file_name, byte_length, content_sha256, object_ref, document_kind,
             source_passages, process_overrides
-         ) VALUES ($1,$2,$3,'pending','disabled',$4,$5,$6,$7,$8,$9,$10)",
+         ) VALUES ($1,$2,$3,'pending','disabled',$4,$5,$6,$7,$8,$9::jsonb,$10::jsonb)",
     )
-    .bind(doc.id)
-    .bind(doc.product_version_id)
-    .bind(doc.title)
-    .bind(doc.file_name)
-    .bind(doc.file_size)
-    .bind(doc.file_hash)
-    .bind(doc.object_ref)
-    .bind(doc_type)
+    .bind(document.id)
+    .bind(document.product_version_id)
+    .bind(document.title)
+    .bind(document.file_name)
+    .bind(document.file_size)
+    .bind(document.file_hash)
+    .bind(document.object_ref)
+    .bind(kind)
     .bind(source_passages)
     .bind(process_overrides)
     .execute(&mut *tx)
     .await?;
-    attach_new_document(&mut tx, doc.id, tag_ids).await?;
+    attach_new_document(&mut tx, document.id, tag_ids).await?;
     tx.commit().await
 }
 
-pub async fn insert_document(pool: &PgPool, doc: NewDocument<'_>) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    sqlx::query(
-        "INSERT INTO knowledge_documents (
-            id, product_version_id, title, parse_status, enable_status,
-            file_name, byte_length, content_sha256, object_ref, document_kind
-         ) VALUES ($1, $2, $3, 'pending', 'disabled', $4, $5, $6, $7, 'file')",
+pub async fn insert_ingest_document(
+    pool: &PgPool,
+    input: NewIngestDocument<'_>,
+) -> Result<(), sqlx::Error> {
+    let NewIngestDocument {
+        document,
+        doc_type,
+        source_passages,
+        process_overrides,
+        tag_ids,
+    } = input;
+    let source_passages = if source_passages.is_empty() {
+        Some(serde_json::Value::Null)
+    } else {
+        Some(serde_json::json!(source_passages))
+    };
+    let process_overrides = process_overrides
+        .map(serde_json::to_value)
+        .transpose()
+        .map_err(|error| sqlx::Error::Encode(Box::new(error)))?;
+    insert_pending_document(
+        pool,
+        PendingDocumentInsert {
+            document,
+            kind: doc_type,
+            source_passages,
+            process_overrides,
+            tag_ids,
+        },
     )
-    .bind(doc.id)
-    .bind(doc.product_version_id)
-    .bind(doc.title)
-    .bind(doc.file_name)
-    .bind(doc.file_size)
-    .bind(doc.file_hash)
-    .bind(doc.object_ref)
-    .execute(&mut *tx)
-    .await?;
-    attach_new_document(&mut tx, doc.id, &[]).await?;
-    tx.commit().await
+    .await
+}
+
+pub async fn insert_document(pool: &PgPool, document: NewDocument<'_>) -> Result<(), sqlx::Error> {
+    insert_pending_document(
+        pool,
+        PendingDocumentInsert {
+            document,
+            kind: "file",
+            source_passages: None,
+            process_overrides: None,
+            tag_ids: &[],
+        },
+    )
+    .await
 }
 
 /// Register the object, link tags, then record the empty before-image.
