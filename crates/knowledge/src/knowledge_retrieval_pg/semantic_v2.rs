@@ -97,55 +97,83 @@ impl StrictEmbeddingClientV2 {
         if !validated.revision.endpoint_identity.starts_with("https://") {
             return Err(invalid("embedding endpoint must use https"));
         }
-        let credential = self
-            .credentials
-            .resolve(&validated.credential_ref)
-            .await
-            .map_err(|error| match error {
-                KnowledgeRetrievalError::InvalidRequest(_)
-                | KnowledgeRetrievalError::Unavailable(_)
-                | KnowledgeRetrievalError::PolicyRevoked(_)
-                | KnowledgeRetrievalError::DigestMismatch(_) => error,
-                KnowledgeRetrievalError::QuotaExceeded(_)
-                | KnowledgeRetrievalError::InvalidHit(_) => {
-                    invalid("embedding credential resolver returned an invalid error variant")
-                }
-            })?;
-        if credential.is_empty() {
-            return Err(invalid(
-                "embedding credential resolution returned an empty credential",
-            ));
-        }
-        let response = self
-            .http
-            .post(&validated.revision.endpoint_identity)
-            .bearer_auth(credential)
-            .json(&serde_json::json!({
-                "model": validated.revision.provider_model_identifier,
-                "input": [requirement_text],
-                "dimensions": EMBEDDING_DIMENSION_V2,
-                "request_config_sha256": validated.revision.request_config_sha256,
-            }))
-            .send()
-            .await
-            .map_err(|error| integrity(format!("embedding provider request failed: {error}")))?;
-        if !response.status().is_success() {
-            return Err(embedding_status_error(response.status()));
-        }
-        let response = super::http_v2::read_bounded_response_body_v2(
-            response,
-            super::http_v2::STRICT_V2_MAX_RESPONSE_BYTES,
+        let credential =
+            embedding_credential(self.credentials.as_ref(), &validated.credential_ref).await?;
+        let bytes = query_embedding_bytes(
+            &self.http,
+            &validated.revision,
+            &credential,
+            requirement_text,
         )
+        .await?;
+        parse_embedding_response(&bytes, &validated.revision)
+    }
+}
+
+/// Quota and hit errors are not credential outcomes. An empty secret is invalid.
+async fn embedding_credential(
+    credentials: &dyn EmbeddingCredentialResolverV2,
+    credential_ref: &str,
+) -> Result<String, KnowledgeRetrievalError> {
+    let credential = credentials
+        .resolve(credential_ref)
         .await
         .map_err(|error| match error {
-            super::http_v2::BoundedBodyErrorV2::TooLarge => {
-                integrity("embedding provider response exceeds byte limit")
-            }
-            super::http_v2::BoundedBodyErrorV2::Transport(error) => {
-                integrity(format!("embedding provider response failed: {error}"))
+            KnowledgeRetrievalError::InvalidRequest(_)
+            | KnowledgeRetrievalError::Unavailable(_)
+            | KnowledgeRetrievalError::PolicyRevoked(_)
+            | KnowledgeRetrievalError::DigestMismatch(_) => error,
+            KnowledgeRetrievalError::QuotaExceeded(_) | KnowledgeRetrievalError::InvalidHit(_) => {
+                invalid("embedding credential resolver returned an invalid error variant")
             }
         })?;
-        parse_embedding_response(&response.bytes, &validated.revision)
+    if credential.is_empty() {
+        return Err(invalid(
+            "embedding credential resolution returned an empty credential",
+        ));
+    }
+    Ok(credential)
+}
+
+/// One query vector. The revision owns the endpoint, model, dimensions, and request identity.
+async fn query_embedding_bytes(
+    http: &reqwest::Client,
+    revision: &EmbeddingRevisionV2,
+    credential: &str,
+    requirement_text: &str,
+) -> Result<Vec<u8>, KnowledgeRetrievalError> {
+    let response = http
+        .post(&revision.endpoint_identity)
+        .bearer_auth(credential)
+        .json(&serde_json::json!({
+            "model": revision.provider_model_identifier,
+            "input": [requirement_text],
+            "dimensions": EMBEDDING_DIMENSION_V2,
+            "request_config_sha256": revision.request_config_sha256,
+        }))
+        .send()
+        .await
+        .map_err(|error| integrity(format!("embedding provider request failed: {error}")))?;
+    if !response.status().is_success() {
+        return Err(embedding_status_error(response.status()));
+    }
+    let response = super::http_v2::read_bounded_response_body_v2(
+        response,
+        super::http_v2::STRICT_V2_MAX_RESPONSE_BYTES,
+    )
+    .await
+    .map_err(embedding_body_error)?;
+    Ok(response.bytes)
+}
+
+fn embedding_body_error(error: super::http_v2::BoundedBodyErrorV2) -> KnowledgeRetrievalError {
+    match error {
+        super::http_v2::BoundedBodyErrorV2::TooLarge => {
+            integrity("embedding provider response exceeds byte limit")
+        }
+        super::http_v2::BoundedBodyErrorV2::Transport(error) => {
+            integrity(format!("embedding provider response failed: {error}"))
+        }
     }
 }
 
