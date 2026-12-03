@@ -95,11 +95,17 @@ pub fn search_names(version_id: Uuid, query: &str) -> Result<Vec<NeoNode>, Strin
     if !configured() {
         return Ok(Vec::new());
     }
-    let q = query.trim();
-    if q.is_empty() {
+    let query = query.trim();
+    if query.is_empty() {
         return Ok(Vec::new());
     }
-    let body = cypher(&[json!({
+    let body = cypher(&[name_search_statement(version_id, query)])?;
+    Ok(nodes_from_name_search(&body))
+}
+
+/// Case-insensitive name containment, capped at 50 entities in one version.
+fn name_search_statement(version_id: Uuid, query: &str) -> Value {
+    json!({
         "statement":
             "MATCH (e:KbEntity {version_id: $vid}) \
              WHERE toLower(e.name) CONTAINS toLower($q) \
@@ -108,41 +114,55 @@ pub fn search_names(version_id: Uuid, query: &str) -> Result<Vec<NeoNode>, Strin
              LIMIT 50",
         "parameters": {
             "vid": version_id.to_string(),
-            "q": q,
+            "q": query,
         }
-    })])?;
-    let mut out = Vec::new();
-    let rows = body["results"][0]["data"]
+    })
+}
+
+/// The first result's `data` rows. A missing result is no nodes.
+fn nodes_from_name_search(body: &Value) -> Vec<NeoNode> {
+    body["results"][0]["data"]
         .as_array()
-        .cloned()
-        .unwrap_or_default();
-    for row in rows {
-        let cols = row["row"].as_array().cloned().unwrap_or_default();
-        if cols.len() < 3 {
-            continue;
-        }
-        let name = cols[0].as_str().unwrap_or("").to_string();
-        let did = cols[1]
-            .as_str()
-            .and_then(|s| Uuid::parse_str(s).ok())
-            .unwrap_or(Uuid::nil());
-        let chunk_ids = cols[2]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|x| x.as_str().and_then(|s| Uuid::parse_str(s).ok()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        if !name.is_empty() {
-            out.push(NeoNode {
-                name,
-                document_id: did,
-                chunk_ids,
-            });
-        }
+        .map(|rows| rows.iter().filter_map(node_from_name_search_row).collect())
+        .unwrap_or_default()
+}
+
+/// Columns are name, document id, then chunk ids.
+/// A shorter row or a blank name is not a node.
+/// An unreadable document id is nil. Unreadable chunk ids are dropped.
+fn node_from_name_search_row(row: &Value) -> Option<NeoNode> {
+    let columns = row["row"].as_array()?;
+    if columns.len() < 3 {
+        return None;
     }
-    Ok(out)
+    let name = columns[0].as_str().unwrap_or("").to_string();
+    if name.is_empty() {
+        return None;
+    }
+    Some(NeoNode {
+        name,
+        document_id: uuid_text(&columns[1]),
+        chunk_ids: uuid_list(&columns[2]),
+    })
+}
+
+fn uuid_text(value: &Value) -> Uuid {
+    value
+        .as_str()
+        .and_then(|text| Uuid::parse_str(text).ok())
+        .unwrap_or(Uuid::nil())
+}
+
+fn uuid_list(value: &Value) -> Vec<Uuid> {
+    value
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str().and_then(|text| Uuid::parse_str(text).ok()))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn entity_key(version_id: Uuid, document_id: Uuid, name: &str) -> String {
@@ -249,6 +269,32 @@ mod tests {
         delete_document(vid, did).expect("neo4j delete");
         let gone = search_names(vid, "widget").expect("neo4j search after delete");
         assert!(gone.iter().all(|n| n.document_id != did), "{gone:?}");
+    }
+
+    #[test]
+    fn name_search_rows_keep_named_entities_and_drop_unreadable_ids() {
+        let document = Uuid::new_v4();
+        let chunk = Uuid::new_v4();
+        let body = json!({
+            "results": [{
+                "data": [
+                    {"row": ["Widget", document.to_string(), [chunk.to_string(), "nope"]]},
+                    {"row": ["", document.to_string(), []]},
+                    {"row": ["OnlyName", document.to_string()]},
+                    {"row": [1, document.to_string(), []]},
+                    {"row": ["Orphan", "not-a-uuid", "not-a-list"]}
+                ]
+            }]
+        });
+        let nodes = nodes_from_name_search(&body);
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[0].name, "Widget");
+        assert_eq!(nodes[0].document_id, document);
+        assert_eq!(nodes[0].chunk_ids, vec![chunk]);
+        assert_eq!(nodes[1].name, "Orphan");
+        assert_eq!(nodes[1].document_id, Uuid::nil());
+        assert!(nodes[1].chunk_ids.is_empty());
+        assert!(nodes_from_name_search(&json!({})).is_empty());
     }
 
     #[test]
