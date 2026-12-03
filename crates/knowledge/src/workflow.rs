@@ -301,41 +301,23 @@ pub async fn begin_postprocess(
     let before = capture_document_state(&mut tx, document_id)
         .await
         .map_err(|e| e.to_string())?;
-    if !lock_current(&mut tx, document_id, attempt)
-        .await
-        .map_err(|e| e.to_string())?
-    {
-        return Ok(false);
-    }
-    let status: crate::ParseStatus =
-        sqlx::query_scalar("SELECT parse_status FROM knowledge_documents WHERE id=$1")
-            .bind(document_id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|e| e.to_string())?;
-    if status != crate::ParseStatus::Processing {
+    if !locked_processing_generation(&mut tx, document_id, attempt).await? {
         return Ok(false);
     }
     if !crate::clone::materialize_rendering(&mut tx, document_id, attempt).await? {
-        // Missing legacy blobs cannot be paired with this copied index. A fresh
-        // attempt reuses the target's registered original and durable Convert job.
-        sqlx::query("UPDATE knowledge_documents SET attempt=attempt+1,parse_status='pending',enable_status='disabled',
-                     index_ready=false,summary_status='none',pending_subtasks_count=0,error_message='',updated_at=now() WHERE id=$1 AND attempt=$2")
-            .bind(document_id).bind(attempt).execute(&mut *tx).await.map_err(|e|e.to_string())?;
+        reopen_attempt_without_rendering(&mut tx, document_id, attempt).await?;
         record_document_change(&mut tx, document_id, before)
             .await
             .map_err(|e| e.to_string())?;
         tx.commit().await.map_err(|e| e.to_string())?;
         return Ok(false);
     }
-    for w in work {
-        put_tx(&mut tx, document_id, version_id, attempt, w)
+    for item in work {
+        put_tx(&mut tx, document_id, version_id, attempt, item)
             .await
             .map_err(|e| e.to_string())?;
     }
-    let summary = work.iter().any(|w| matches!(w, Work::Summary));
-    sqlx::query("UPDATE knowledge_documents SET parse_status='finalizing', pending_subtasks_count=$3, summary_status=CASE WHEN $4 THEN 'pending' ELSE 'none' END,updated_at=now() WHERE id=$1 AND attempt=$2")
-        .bind(document_id).bind(attempt).bind(work.iter().filter(|w|w.derived()).count() as i32).bind(summary).execute(&mut *tx).await.map_err(|e|e.to_string())?;
+    mark_document_finalizing(&mut tx, document_id, attempt, work).await?;
     complete_tx(&mut tx, document_id, attempt, "postprocess")
         .await
         .map_err(|e| e.to_string())?;
@@ -344,6 +326,82 @@ pub async fn begin_postprocess(
         .map_err(|e| e.to_string())?;
     tx.commit().await.map_err(|e| e.to_string())?;
     Ok(true)
+}
+
+/// False when this attempt is not the locked live generation, or it is no longer
+/// processing. The row lock stays inside the caller's transaction.
+async fn locked_processing_generation(
+    tx: &mut Transaction<'_, Postgres>,
+    document_id: Uuid,
+    attempt: i32,
+) -> Result<bool, String> {
+    if !lock_current(tx, document_id, attempt)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        return Ok(false);
+    }
+    let status: crate::ParseStatus =
+        sqlx::query_scalar("SELECT parse_status FROM knowledge_documents WHERE id=$1")
+            .bind(document_id)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(|e| e.to_string())?;
+    Ok(status == crate::ParseStatus::Processing)
+}
+
+/// Missing legacy blobs cannot be paired with this copied index. A fresh
+/// attempt reuses the target's registered original and durable Convert job.
+async fn reopen_attempt_without_rendering(
+    tx: &mut Transaction<'_, Postgres>,
+    document_id: Uuid,
+    attempt: i32,
+) -> Result<(), String> {
+    sqlx::query(
+        "UPDATE knowledge_documents
+            SET attempt = attempt + 1,
+                parse_status = 'pending',
+                enable_status = 'disabled',
+                index_ready = false,
+                summary_status = 'none',
+                pending_subtasks_count = 0,
+                error_message = '',
+                updated_at = now()
+          WHERE id = $1 AND attempt = $2",
+    )
+    .bind(document_id)
+    .bind(attempt)
+    .execute(&mut **tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Derived jobs are the pending count. Summary stays `none` unless that job was planned.
+async fn mark_document_finalizing(
+    tx: &mut Transaction<'_, Postgres>,
+    document_id: Uuid,
+    attempt: i32,
+    work: &[Work],
+) -> Result<(), String> {
+    let derived = work.iter().filter(|item| item.derived()).count() as i32;
+    let summary = work.iter().any(|item| matches!(item, Work::Summary));
+    sqlx::query(
+        "UPDATE knowledge_documents
+            SET parse_status = 'finalizing',
+                pending_subtasks_count = $3,
+                summary_status = CASE WHEN $4 THEN 'pending' ELSE 'none' END,
+                updated_at = now()
+          WHERE id = $1 AND attempt = $2",
+    )
+    .bind(document_id)
+    .bind(attempt)
+    .bind(derived)
+    .bind(summary)
+    .execute(&mut **tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// Selectors for one generated-chunk commit. Empty `parent_ids` matches every
