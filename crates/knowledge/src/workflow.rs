@@ -660,28 +660,65 @@ fn outbox_max_deliveries() -> i32 {
 
 async fn recover_stale_converts(pool: &PgPool) -> Result<(), String> {
     let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
-    let stale: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT d.id FROM knowledge_documents d WHERE d.parse_status='processing' AND d.deleted_at IS NULL AND d.updated_at<now()-make_interval(secs=>$1::double precision) AND EXISTS(SELECT 1 FROM knowledge_job_outbox o WHERE o.document_id=d.id AND o.attempt=d.attempt AND o.job_key='convert' AND o.state IN ('pending','published')) ORDER BY d.id FOR UPDATE",
-    )
-    .bind(platform::HOUSEKEEP_STALE_SECS)
-    .fetch_all(&mut *tx)
-    .await
-    .map_err(|e| e.to_string())?;
-    for id in stale {
-        let before = capture_document_state(&mut tx, id)
-            .await
-            .map_err(|e| e.to_string())?;
-        sqlx::query("UPDATE knowledge_documents SET attempt=attempt+1,parse_status='pending',enable_status='disabled',index_ready=false,pending_subtasks_count=0,summary_status='none',error_message='',updated_at=now() WHERE id=$1")
-            .bind(id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| e.to_string())?;
-        record_document_change(&mut tx, id, before)
-            .await
-            .map_err(|e| e.to_string())?;
+    for id in stale_convert_ids(&mut tx).await? {
+        reopen_stale_convert(&mut tx, id).await?;
     }
     tx.commit().await.map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// Processing converts whose outbox row is still due, but whose document has
+/// not moved within the housekeeping window. Locked in id order.
+async fn stale_convert_ids(tx: &mut Transaction<'_, Postgres>) -> Result<Vec<Uuid>, String> {
+    sqlx::query_scalar(
+        "SELECT d.id FROM knowledge_documents d
+          WHERE d.parse_status = 'processing'
+            AND d.deleted_at IS NULL
+            AND d.updated_at < now() - make_interval(secs => $1::double precision)
+            AND EXISTS (
+                SELECT 1 FROM knowledge_job_outbox o
+                 WHERE o.document_id = d.id
+                   AND o.attempt = d.attempt
+                   AND o.job_key = 'convert'
+                   AND o.state IN ('pending', 'published')
+            )
+          ORDER BY d.id
+          FOR UPDATE",
+    )
+    .bind(platform::HOUSEKEEP_STALE_SECS)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// The timed-out worker must not publish into this generation. The next
+/// attempt starts pending, disabled, and not index-ready.
+async fn reopen_stale_convert(
+    tx: &mut Transaction<'_, Postgres>,
+    document_id: Uuid,
+) -> Result<(), String> {
+    let before = capture_document_state(&mut *tx, document_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    sqlx::query(
+        "UPDATE knowledge_documents
+            SET attempt = attempt + 1,
+                parse_status = 'pending',
+                enable_status = 'disabled',
+                index_ready = false,
+                pending_subtasks_count = 0,
+                summary_status = 'none',
+                error_message = '',
+                updated_at = now()
+          WHERE id = $1",
+    )
+    .bind(document_id)
+    .execute(&mut **tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    record_document_change(&mut *tx, document_id, before)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 struct DueOutboxJob {
