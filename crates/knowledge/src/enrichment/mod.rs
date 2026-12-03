@@ -227,13 +227,18 @@ fn language_for_job(job: &DocJob) -> String {
 }
 
 fn drop_prior_summary_chunks_job(job: &mut DocJob) {
-    let drop: Vec<uuid::Uuid> = job
+    drop_job_chunks(job, |chunk| chunk.chunk_type == "summary");
+}
+
+/// Ids are collected before mutation. The embedding map uses the same ids.
+fn drop_job_chunks(job: &mut DocJob, drop: impl Fn(&Chunk) -> bool) {
+    let ids: Vec<Uuid> = job
         .chunks
         .values()
-        .filter(|c| c.chunk_type == "summary")
-        .map(|c| c.id)
+        .filter(|chunk| drop(chunk))
+        .map(|chunk| chunk.id)
         .collect();
-    for id in drop {
+    for id in ids {
         job.chunks.remove(&id);
         job.embeddings.remove(&id);
     }
@@ -414,20 +419,13 @@ fn neighbor_content_in(
 }
 
 fn drop_prior_question_chunks_job(job: &mut DocJob, parent_ids: &[Uuid]) {
-    let drop: Vec<Uuid> = job
-        .chunks
-        .values()
-        .filter(|c| {
-            (c.chunk_type == "question"
-                || (c.chunk_type == "text" && c.generated_questions.is_empty()))
-                && c.parent_chunk_id.is_some_and(|p| parent_ids.contains(&p))
-        })
-        .map(|c| c.id)
-        .collect();
-    for id in drop {
-        job.chunks.remove(&id);
-        job.embeddings.remove(&id);
-    }
+    drop_job_chunks(job, |chunk| {
+        (chunk.chunk_type == "question"
+            || (chunk.chunk_type == "text" && chunk.generated_questions.is_empty()))
+            && chunk
+                .parent_chunk_id
+                .is_some_and(|parent| parent_ids.contains(&parent))
+    });
 }
 
 fn fallback_questions(stem: &str, want: usize) -> Vec<String> {
@@ -656,21 +654,12 @@ fn parent_text_chunk_job(job: &DocJob, image_key: &str) -> Option<uuid::Uuid> {
 }
 
 fn drop_prior_image_chunks_job(job: &mut DocJob, image_key: &str) {
-    let drop: Vec<uuid::Uuid> = job
-        .chunks
-        .values()
-        .filter(|c| {
-            matches!(
-                c.chunk_type.as_str(),
-                "image_ocr" | "image_caption" | "image_ocr_partial"
-            ) && c.context_header == image_key
-        })
-        .map(|c| c.id)
-        .collect();
-    for id in drop {
-        job.chunks.remove(&id);
-        job.embeddings.remove(&id);
-    }
+    drop_job_chunks(job, |chunk| {
+        matches!(
+            chunk.chunk_type.as_str(),
+            "image_ocr" | "image_caption" | "image_ocr_partial"
+        ) && chunk.context_header == image_key
+    });
 }
 
 /// `scanned_pdf` only when the file is a PDF whose real text is image-dominated.
