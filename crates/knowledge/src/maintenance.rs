@@ -500,13 +500,61 @@ async fn insert_chunk_revision(
     })
 }
 
+/// Oldest revision first. With no stored revision, the live content is the original.
 pub async fn list_chunk_revisions(
     pool: &PgPool,
     owner_user_id: Uuid,
     document_id: Uuid,
     chunk_id: Uuid,
 ) -> Result<ChunkRevisionHistory, MaintenanceError> {
-    let chunk_row = sqlx::query(
+    let OwnedChunkHistory {
+        content: current_content,
+        chunk_type,
+    } = owned_chunk_history(pool, owner_user_id, document_id, chunk_id).await?;
+    let rows = sqlx::query(
+        "SELECT id, chunk_id, document_id, product_version_id, revision_no,
+                original_content, previous_content, revised_content, reason,
+                editor_user_id, index_refresh_status, refresh_error, created_at
+         FROM knowledge_chunk_revisions
+         WHERE chunk_id = $1
+         ORDER BY revision_no ASC",
+    )
+    .bind(chunk_id)
+    .fetch_all(pool)
+    .await?;
+    let mut revisions = Vec::with_capacity(rows.len());
+    for row in rows {
+        revisions.push(chunk_revision_from_row(row)?);
+    }
+    let original_content = revisions
+        .first()
+        .map(|revision| revision.original_content.clone())
+        .unwrap_or_else(|| current_content.clone());
+    Ok(ChunkRevisionHistory {
+        chunk_id,
+        document_id,
+        chunk_type,
+        original_content,
+        current_content,
+        revisions,
+    })
+}
+
+/// Content and type of an owned chunk. A missing owner match is not found.
+/// Unlike `owned_live_chunk_row`, history stays readable after the document
+/// leaves the editable set: generation and parse status are not filtered.
+struct OwnedChunkHistory {
+    content: String,
+    chunk_type: String,
+}
+
+async fn owned_chunk_history(
+    pool: &PgPool,
+    owner_user_id: Uuid,
+    document_id: Uuid,
+    chunk_id: Uuid,
+) -> Result<OwnedChunkHistory, MaintenanceError> {
+    let row = sqlx::query(
         "SELECT c.content, c.chunk_type
          FROM knowledge_chunks c
          JOIN knowledge_documents d ON d.id = c.document_id AND d.product_version_id = c.product_version_id
@@ -522,51 +570,27 @@ pub async fn list_chunk_revisions(
     .fetch_optional(pool)
     .await?
     .ok_or_else(|| MaintenanceError::not_found("chunk not found"))?;
+    Ok(OwnedChunkHistory {
+        content: row.try_get("content")?,
+        chunk_type: row.try_get("chunk_type")?,
+    })
+}
 
-    let current_content: String = chunk_row.try_get("content")?;
-    let chunk_type: String = chunk_row.try_get("chunk_type")?;
-    let rows = sqlx::query(
-        "SELECT id, chunk_id, document_id, product_version_id, revision_no,
-                original_content, previous_content, revised_content, reason,
-                editor_user_id, index_refresh_status, refresh_error, created_at
-         FROM knowledge_chunk_revisions
-         WHERE chunk_id = $1
-         ORDER BY revision_no ASC",
-    )
-    .bind(chunk_id)
-    .fetch_all(pool)
-    .await?;
-
-    let mut revisions = Vec::with_capacity(rows.len());
-    for r in rows {
-        revisions.push(ChunkRevisionRecord {
-            id: r.try_get("id")?,
-            chunk_id: r.try_get("chunk_id")?,
-            document_id: r.try_get("document_id")?,
-            product_version_id: r.try_get("product_version_id")?,
-            revision_no: r.try_get("revision_no")?,
-            original_content: r.try_get("original_content")?,
-            previous_content: r.try_get("previous_content")?,
-            revised_content: r.try_get("revised_content")?,
-            reason: r.try_get("reason")?,
-            editor_user_id: r.try_get("editor_user_id")?,
-            index_refresh_status: r.try_get("index_refresh_status")?,
-            refresh_error: r.try_get("refresh_error")?,
-            created_at: r.try_get("created_at")?,
-        });
-    }
-    let original_content = revisions
-        .first()
-        .map(|r| r.original_content.clone())
-        .unwrap_or_else(|| current_content.clone());
-
-    Ok(ChunkRevisionHistory {
-        chunk_id,
-        document_id,
-        chunk_type,
-        original_content,
-        current_content,
-        revisions,
+fn chunk_revision_from_row(row: PgRow) -> Result<ChunkRevisionRecord, sqlx::Error> {
+    Ok(ChunkRevisionRecord {
+        id: row.try_get("id")?,
+        chunk_id: row.try_get("chunk_id")?,
+        document_id: row.try_get("document_id")?,
+        product_version_id: row.try_get("product_version_id")?,
+        revision_no: row.try_get("revision_no")?,
+        original_content: row.try_get("original_content")?,
+        previous_content: row.try_get("previous_content")?,
+        revised_content: row.try_get("revised_content")?,
+        reason: row.try_get("reason")?,
+        editor_user_id: row.try_get("editor_user_id")?,
+        index_refresh_status: row.try_get("index_refresh_status")?,
+        refresh_error: row.try_get("refresh_error")?,
+        created_at: row.try_get("created_at")?,
     })
 }
 
