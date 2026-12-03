@@ -984,18 +984,47 @@ async fn verify_complete_semantic_generation(
     Ok(())
 }
 
+/// Chunk alias `c` joined to its document, version, product, and workspace.
+macro_rules! chunk_catalog_joins {
+    () => {
+        "JOIN knowledge_documents d
+    ON d.id = c.document_id AND d.product_version_id = c.product_version_id
+  JOIN knowledge_product_versions pv ON pv.id = c.product_version_id
+  JOIN knowledge_products p ON p.id = pv.product_id
+  JOIN knowledge_workspaces w ON w.id = p.workspace_id"
+    };
+}
+
+/// `$1` workspace kind, `$2` version ids. Caller has already joined `c` and `w`.
+macro_rules! chunk_version_scope {
+    () => {
+        "w.kind = $1
+   AND c.product_version_id = ANY($2::uuid[])"
+    };
+}
+
+/// Vector sidecar for chunk `c`. `$4` is the embedding revision.
+macro_rules! chunk_vector_index_join {
+    () => {
+        "JOIN knowledge_chunk_vector_indexes v
+    ON v.chunk_id = c.id
+   AND v.product_version_id = c.product_version_id
+   AND v.embedding_revision_sha256 = $4"
+    };
+}
+
 /// Live indexed chunks for one workspace kind and version set.
 /// `$1` workspace kind, `$2` version ids, `$3` chunk types.
 const LIVE_INDEXED_CHUNKS_SQL: &str = concat!(
     "SELECT c.id, c.product_version_id, c.document_id, c.chunk_type, c.content,
        c.context_header, c.parent_chunk_id, p.id AS product_id, d.file_name
   FROM knowledge_chunks c
-  JOIN knowledge_documents d ON d.id = c.document_id AND d.product_version_id = c.product_version_id
-  JOIN knowledge_product_versions pv ON pv.id = c.product_version_id
-  JOIN knowledge_products p ON p.id = pv.product_id
-  JOIN knowledge_workspaces w ON w.id = p.workspace_id
- WHERE w.kind = $1
-   AND c.product_version_id = ANY($2::uuid[])
+  ",
+    chunk_catalog_joins!(),
+    "
+ WHERE ",
+    chunk_version_scope!(),
+    "
    AND ",
     live_indexed_chunk_filter!("$3")
 );
@@ -1112,16 +1141,15 @@ scored AS (
            floor(least(1.0::real, greatest(0.0::real, ts_rank_cd(k.tsv, q.value, 32))) * 1000000)::bigint AS score
       FROM query_value q
       JOIN knowledge_chunks c ON true
-      JOIN knowledge_documents d
-        ON d.id = c.document_id AND d.product_version_id = c.product_version_id
-      JOIN knowledge_product_versions pv ON pv.id = c.product_version_id
-      JOIN knowledge_products p ON p.id = pv.product_id
-      JOIN knowledge_workspaces w ON w.id = p.workspace_id
+      ",
+    chunk_catalog_joins!(),
+    "
       JOIN knowledge_chunk_keyword_indexes k
         ON k.chunk_id = c.id AND k.tokenizer = $4 AND k.tokenizer_version = $5
      WHERE q.value IS NOT NULL
-       AND w.kind = $1
-       AND c.product_version_id = ANY($2::uuid[])
+       AND ",
+    chunk_version_scope!(),
+    "
        AND ",
     live_indexed_chunk_filter!("$8"),
     "
@@ -1141,17 +1169,15 @@ SELECT id, rank FROM chosen WHERE rank <= $7 ORDER BY rank"
 const NON_FINITE_DISTANCE_SQL: &str = concat!(
     "SELECT count(*)
   FROM knowledge_chunks c
-  JOIN knowledge_documents d
-    ON d.id = c.document_id AND d.product_version_id = c.product_version_id
-  JOIN knowledge_product_versions pv ON pv.id = c.product_version_id
-  JOIN knowledge_products p ON p.id = pv.product_id
-  JOIN knowledge_workspaces w ON w.id = p.workspace_id
-  JOIN knowledge_chunk_vector_indexes v
-    ON v.chunk_id = c.id
-   AND v.product_version_id = c.product_version_id
-   AND v.embedding_revision_sha256 = $4
- WHERE w.kind = $1
-   AND c.product_version_id = ANY($2::uuid[])
+  ",
+    chunk_catalog_joins!(),
+    "
+  ",
+    chunk_vector_index_join!(),
+    "
+ WHERE ",
+    chunk_version_scope!(),
+    "
    AND ",
     live_indexed_chunk_filter!("$5"),
     "
@@ -1164,17 +1190,15 @@ const VECTOR_RANK_SQL: &str = concat!(
     SELECT c.id, p.id AS product_id, c.product_version_id, c.document_id,
            (v.embedding <=> CAST($3 AS vector))::float8 AS distance
       FROM knowledge_chunks c
-      JOIN knowledge_documents d
-        ON d.id = c.document_id AND d.product_version_id = c.product_version_id
-      JOIN knowledge_product_versions pv ON pv.id = c.product_version_id
-      JOIN knowledge_products p ON p.id = pv.product_id
-      JOIN knowledge_workspaces w ON w.id = p.workspace_id
-      JOIN knowledge_chunk_vector_indexes v
-        ON v.chunk_id = c.id
-       AND v.product_version_id = c.product_version_id
-       AND v.embedding_revision_sha256 = $4
-     WHERE w.kind = $1
-       AND c.product_version_id = ANY($2::uuid[])
+      ",
+    chunk_catalog_joins!(),
+    "
+      ",
+    chunk_vector_index_join!(),
+    "
+     WHERE ",
+    chunk_version_scope!(),
+    "
        AND ",
     live_indexed_chunk_filter!("$7"),
     "
