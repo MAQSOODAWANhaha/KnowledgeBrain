@@ -251,13 +251,51 @@ async fn write_chunk_revision(
         vector,
         indexed,
     } = prepared;
-    let Chunk {
-        id: chunk_id,
-        document_id,
-        product_version_id,
-        content: revised,
-        ..
-    } = &chunk;
+    require_unchanged_chunk(tx, chunk.id, chunk.document_id, &previous_content).await?;
+    let (revision_no, original_content) =
+        next_chunk_revision(tx, chunk.id, &previous_content).await?;
+    let refreshed = refresh_revised_chunk(
+        tx,
+        ChunkRefresh {
+            chunk: &chunk,
+            index_text: &index_text,
+            indexed,
+            vector,
+            previous_content: &previous_content,
+        },
+    )
+    .await?;
+    let revision = insert_chunk_revision(
+        tx,
+        ChunkRevisionInsert {
+            id: Uuid::new_v4(),
+            chunk: &chunk,
+            revision_no,
+            original_content: &original_content,
+            previous_content: &previous_content,
+            reason: reason.trim(),
+            editor,
+            refresh_status: &refreshed.status,
+            refresh_error: refreshed.error.as_deref(),
+        },
+    )
+    .await?;
+    Ok(ReviseChunkResult {
+        chunk_id: chunk.id,
+        document_id: chunk.document_id,
+        current_content: refreshed.current_content,
+        revision,
+    })
+}
+
+/// The prepared content must still be the locked live generation. A concurrent
+/// edit is a conflict, not a silent overwrite.
+async fn require_unchanged_chunk(
+    tx: &mut Transaction<'_, Postgres>,
+    chunk_id: Uuid,
+    document_id: Uuid,
+    previous_content: &str,
+) -> Result<(), MaintenanceError> {
     let current: Option<String> = sqlx::query_scalar(
         "SELECT c.content FROM knowledge_chunks c JOIN knowledge_documents d ON d.id=c.document_id
          WHERE c.id=$1 AND d.id=$2 AND c.generation=d.active_generation AND d.deleted_at IS NULL
@@ -267,11 +305,21 @@ async fn write_chunk_revision(
     .bind(document_id)
     .fetch_optional(&mut **tx)
     .await?;
-    if current.as_deref() != Some(&previous_content) {
+    if current.as_deref() != Some(previous_content) {
         return Err(MaintenanceError::conflict(
             "chunk changed during index preparation",
         ));
     }
+    Ok(())
+}
+
+/// Revision 1 records this content as the original. Later revisions keep the
+/// original already stored on the latest row.
+async fn next_chunk_revision(
+    tx: &mut Transaction<'_, Postgres>,
+    chunk_id: Uuid,
+    previous_content: &str,
+) -> Result<(i32, String), MaintenanceError> {
     let prev_rev = sqlx::query(
         "SELECT revision_no, original_content
          FROM knowledge_chunk_revisions
@@ -282,23 +330,49 @@ async fn write_chunk_revision(
     .bind(chunk_id)
     .fetch_optional(&mut **tx)
     .await?;
-
-    let (revision_no, original_content) = match prev_rev {
-        Some(r) => (
-            r.try_get::<i32, _>("revision_no")? + 1,
-            r.try_get::<String, _>("original_content")?,
+    Ok(match prev_rev {
+        Some(row) => (
+            row.try_get::<i32, _>("revision_no")? + 1,
+            row.try_get::<String, _>("original_content")?,
         ),
-        None => (1, previous_content.clone()),
-    };
+        None => (1, previous_content.to_string()),
+    })
+}
 
-    let rev_id = Uuid::new_v4();
-    let (refresh_status, refresh_error, current_content) = match vector {
+struct ChunkRefresh<'a> {
+    chunk: &'a Chunk,
+    index_text: &'a str,
+    indexed: bool,
+    vector: Result<Vec<f32>, String>,
+    previous_content: &'a str,
+}
+
+struct RefreshedChunk {
+    status: String,
+    error: Option<String>,
+    current_content: String,
+}
+
+/// Embedding failure leaves the stored chunk unchanged. Success replaces the
+/// content and upserts the embedding when this version indexes the chunk.
+async fn refresh_revised_chunk(
+    tx: &mut Transaction<'_, Postgres>,
+    refresh: ChunkRefresh<'_>,
+) -> Result<RefreshedChunk, MaintenanceError> {
+    let ChunkRefresh {
+        chunk,
+        index_text,
+        indexed,
+        vector,
+        previous_content,
+    } = refresh;
+    Ok(match vector {
         Ok(vec_data) => {
             sqlx::query(
                 "UPDATE knowledge_chunks SET content = $2, generated_questions = $3 WHERE id = $1",
             )
-            .bind(chunk_id)
-            .bind(revised)
+            .bind(chunk.id)
+            .bind(&chunk.content)
             .bind(serde_json::json!(chunk.generated_questions))
             .execute(&mut **tx)
             .await?;
@@ -313,23 +387,44 @@ async fn write_chunk_revision(
                         tsv = EXCLUDED.tsv,
                         content = EXCLUDED.content",
                 )
-                .bind(chunk_id)
-                .bind(product_version_id)
-                .bind(document_id)
+                .bind(chunk.id)
+                .bind(chunk.product_version_id)
+                .bind(chunk.document_id)
                 .bind(&lit)
-                .bind(&index_text)
+                .bind(index_text)
                 .execute(&mut **tx)
                 .await?;
             }
-            ("refreshed".to_string(), None, revised.to_string())
+            RefreshedChunk {
+                status: "refreshed".to_string(),
+                error: None,
+                current_content: chunk.content.clone(),
+            }
         }
-        Err(err_msg) => (
-            "failed".to_string(),
-            Some(err_msg),
-            previous_content.clone(),
-        ),
-    };
+        Err(err_msg) => RefreshedChunk {
+            status: "failed".to_string(),
+            error: Some(err_msg),
+            current_content: previous_content.to_string(),
+        },
+    })
+}
 
+struct ChunkRevisionInsert<'a> {
+    id: Uuid,
+    chunk: &'a Chunk,
+    revision_no: i32,
+    original_content: &'a str,
+    previous_content: &'a str,
+    reason: &'a str,
+    editor: Uuid,
+    refresh_status: &'a str,
+    refresh_error: Option<&'a str>,
+}
+
+async fn insert_chunk_revision(
+    tx: &mut Transaction<'_, Postgres>,
+    revision: ChunkRevisionInsert<'_>,
+) -> Result<ChunkRevisionRecord, MaintenanceError> {
     let created_at: DateTime<Utc> = sqlx::query_scalar(
         "INSERT INTO knowledge_chunk_revisions (
             id, chunk_id, product_version_id, document_id, revision_no,
@@ -338,40 +433,34 @@ async fn write_chunk_revision(
          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
          RETURNING created_at",
     )
-    .bind(rev_id)
-    .bind(chunk_id)
-    .bind(product_version_id)
-    .bind(document_id)
-    .bind(revision_no)
-    .bind(&original_content)
-    .bind(&previous_content)
-    .bind(revised)
-    .bind(reason.trim())
-    .bind(editor)
-    .bind(&refresh_status)
-    .bind(&refresh_error)
+    .bind(revision.id)
+    .bind(revision.chunk.id)
+    .bind(revision.chunk.product_version_id)
+    .bind(revision.chunk.document_id)
+    .bind(revision.revision_no)
+    .bind(revision.original_content)
+    .bind(revision.previous_content)
+    .bind(&revision.chunk.content)
+    .bind(revision.reason)
+    .bind(revision.editor)
+    .bind(revision.refresh_status)
+    .bind(revision.refresh_error)
     .fetch_one(&mut **tx)
     .await?;
-
-    Ok(ReviseChunkResult {
-        chunk_id: *chunk_id,
-        document_id: *document_id,
-        current_content,
-        revision: ChunkRevisionRecord {
-            id: rev_id,
-            chunk_id: *chunk_id,
-            document_id: *document_id,
-            product_version_id: *product_version_id,
-            revision_no,
-            original_content,
-            previous_content,
-            revised_content: revised.to_string(),
-            reason: reason.trim().to_string(),
-            editor_user_id: editor,
-            index_refresh_status: refresh_status,
-            refresh_error,
-            created_at,
-        },
+    Ok(ChunkRevisionRecord {
+        id: revision.id,
+        chunk_id: revision.chunk.id,
+        document_id: revision.chunk.document_id,
+        product_version_id: revision.chunk.product_version_id,
+        revision_no: revision.revision_no,
+        original_content: revision.original_content.to_string(),
+        previous_content: revision.previous_content.to_string(),
+        revised_content: revision.chunk.content.clone(),
+        reason: revision.reason.to_string(),
+        editor_user_id: revision.editor,
+        index_refresh_status: revision.refresh_status.to_string(),
+        refresh_error: revision.refresh_error.map(str::to_string),
+        created_at,
     })
 }
 
