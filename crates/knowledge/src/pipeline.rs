@@ -500,41 +500,38 @@ async fn run_wiki_ingest_locked(
     }
     let mut job = load_wiki_job(pool, version_id).await?;
     ensure_wiki_document(&mut job, version_id, document_id);
-    let before_pages = job.wiki.clone();
-    let before_folders = job.wiki_folders.clone();
-    if operation == crate::wiki::OP_INGEST && attempt > 1 {
-        retract_prior_ingest(&mut job, version_id, document_id)?;
-    }
-    if operation == crate::wiki::OP_RETRACT {
-        crate::wiki::enqueue_retract_on_job(&mut job, version_id, document_id, "");
+    let receipt = if operation == crate::wiki::OP_INGEST {
+        "wiki"
     } else {
-        crate::wiki::enqueue_ingest_on_job(&mut job, version_id, document_id);
-    }
-    crate::wiki::process_ingest_on_job(&mut job, version_id)?;
-    crate::wiki::process_finalize_on_job(&mut job, version_id)?;
-    if !job.wiki_ops.is_empty() {
-        return Err("Wiki reducer has unfinished work; retry required".into());
-    }
-    persist_wiki_job(
+        "wiki-retract"
+    };
+    reduce_and_publish_wiki(
         pool,
+        &mut job,
         WikiCommitVersion { version_id },
         WikiGenerationReceipt {
             document_id,
             attempt,
-            receipt: if operation == crate::wiki::OP_INGEST {
-                "wiki"
-            } else {
-                "wiki-retract"
-            },
+            receipt,
         },
-        WikiPublicationSnapshots {
-            before_pages: &before_pages,
-            before_folders: &before_folders,
-            after_job: &job,
+        |job| {
+            if operation == crate::wiki::OP_INGEST && attempt > 1 {
+                retract_prior_ingest(job, version_id, document_id)?;
+            }
+            if operation == crate::wiki::OP_RETRACT {
+                crate::wiki::enqueue_retract_on_job(job, version_id, document_id, "");
+            } else {
+                crate::wiki::enqueue_ingest_on_job(job, version_id, document_id);
+            }
+            crate::wiki::process_ingest_on_job(job, version_id)?;
+            crate::wiki::process_finalize_on_job(job, version_id)?;
+            if !job.wiki_ops.is_empty() {
+                return Err("Wiki reducer has unfinished work; retry required".into());
+            }
+            Ok(())
         },
     )
-    .await?;
-    schedule_semantic_index_v2_if_ready(pool, version_id).await
+    .await
 }
 
 /// Execute one idempotent Wiki finalize job derived from its immutable document identity.
@@ -557,41 +554,71 @@ async fn run_wiki_finalize_locked(
     attempt: i32,
 ) -> Result<(), String> {
     let mut job = load_wiki_job(pool, version_id).await?;
-    let before_pages = job.wiki.clone();
-    let before_folders = job.wiki_folders.clone();
-    crate::wiki::enqueue_finalize_op_on_job(
-        &mut job,
-        version_id,
-        crate::wiki::OP_SLUG,
-        &document_id.to_string(),
-        "",
-    );
-    crate::wiki::enqueue_finalize_op_on_job(&mut job, version_id, crate::wiki::OP_CHANGE, "", "");
-    crate::wiki::enqueue_finalize_op_on_job(
-        &mut job,
-        version_id,
-        crate::wiki::OP_FOLDER_PRUNE,
-        "",
-        "",
-    );
-    crate::wiki::process_finalize_on_job(&mut job, version_id)?;
-    if job.wiki_ops.iter().any(|operation| {
-        operation.lane == platform::TYPE_WIKI_FINALIZE && operation.version_id == version_id
-    }) {
-        return Err("Wiki finalize business lock is busy".into());
-    }
-    persist_wiki_job(
+    reduce_and_publish_wiki(
         pool,
+        &mut job,
         WikiCommitVersion { version_id },
         WikiGenerationReceipt {
             document_id,
             attempt,
             receipt: "wiki-finalize",
         },
+        |job| {
+            crate::wiki::enqueue_finalize_op_on_job(
+                job,
+                version_id,
+                crate::wiki::OP_SLUG,
+                &document_id.to_string(),
+                "",
+            );
+            crate::wiki::enqueue_finalize_op_on_job(
+                job,
+                version_id,
+                crate::wiki::OP_CHANGE,
+                "",
+                "",
+            );
+            crate::wiki::enqueue_finalize_op_on_job(
+                job,
+                version_id,
+                crate::wiki::OP_FOLDER_PRUNE,
+                "",
+                "",
+            );
+            crate::wiki::process_finalize_on_job(job, version_id)?;
+            if job.wiki_ops.iter().any(|operation| {
+                operation.lane == platform::TYPE_WIKI_FINALIZE && operation.version_id == version_id
+            }) {
+                return Err("Wiki finalize business lock is busy".into());
+            }
+            Ok(())
+        },
+    )
+    .await
+}
+
+/// Snapshot pages and folders, run the reducer, then publish that delta.
+/// A reducer error publishes nothing. The semantic index is scheduled only
+/// after the publication commit.
+async fn reduce_and_publish_wiki(
+    pool: &PgPool,
+    job: &mut crate::WikiJob,
+    version: WikiCommitVersion,
+    receipt: WikiGenerationReceipt<'_>,
+    reduce: impl FnOnce(&mut crate::WikiJob) -> Result<(), String>,
+) -> Result<(), String> {
+    let before_pages = job.wiki.clone();
+    let before_folders = job.wiki_folders.clone();
+    reduce(job)?;
+    let version_id = version.version_id;
+    persist_wiki_job(
+        pool,
+        version,
+        receipt,
         WikiPublicationSnapshots {
             before_pages: &before_pages,
             before_folders: &before_folders,
-            after_job: &job,
+            after_job: job,
         },
     )
     .await?;
