@@ -1317,6 +1317,14 @@ async fn convert_stored_document(
     }))
 }
 
+/// A missing document is not aborted. A status read error stays an error.
+async fn document_was_aborted(pool: &PgPool, document_id: Uuid) -> Result<bool, String> {
+    Ok(crate::document_parse_status(pool, document_id)
+        .await
+        .map_err(|error| error.to_string())?
+        .is_some_and(crate::ParseStatus::is_aborted))
+}
+
 async fn stage_and_embed(
     pool: &PgPool,
     document_id: Uuid,
@@ -1326,11 +1334,7 @@ async fn stage_and_embed(
     keyword_on: bool,
     title: &str,
 ) -> Result<PersistIndexResult, String> {
-    if crate::document_parse_status(pool, document_id)
-        .await
-        .map_err(|error| error.to_string())?
-        .is_some_and(crate::ParseStatus::is_aborted)
-    {
+    if document_was_aborted(pool, document_id).await? {
         return Ok(PersistIndexResult::Aborted);
     }
     let kept = crate::index::keep_nonempty_chunks(chunks.to_vec());
@@ -1358,11 +1362,7 @@ async fn persist_document_embeddings(
     keyword_on: bool,
     title: &str,
 ) -> Result<PersistIndexResult, String> {
-    if crate::document_parse_status(pool, document_id)
-        .await
-        .map_err(|error| error.to_string())?
-        .is_some_and(crate::ParseStatus::is_aborted)
-    {
+    if document_was_aborted(pool, document_id).await? {
         return Ok(PersistIndexResult::Aborted);
     }
     if vector_on {
@@ -1375,11 +1375,7 @@ async fn persist_document_embeddings(
         crate::freeze_version_embedding_model(pool, version_id).await?;
     }
     let embeddings = crate::index::index_chunks(chunks, title, vector_on, keyword_on)?;
-    if crate::document_parse_status(pool, document_id)
-        .await
-        .map_err(|error| error.to_string())?
-        .is_some_and(crate::ParseStatus::is_aborted)
-    {
+    if document_was_aborted(pool, document_id).await? {
         return Ok(PersistIndexResult::Aborted);
     }
     if !crate::workflow::stage_index(pool, document_id, attempt, chunks, &embeddings, false).await?
