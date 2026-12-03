@@ -459,15 +459,17 @@ fn stub_complete(user: &str) -> String {
     }
 }
 
+const CONTENT_OMIT: &str = "\n\n[...content omitted...]\n\n";
+
 /// Brain `sampleLongContent`: head 60% / middle 20% / tail 20%.
+/// Two omit markers sit between the bands. Fewer than 100 usable characters
+/// keeps only a head prefix, because the markers would crowd out the sample.
 pub fn sample_long_content(content: &str, max_chars: usize) -> String {
     let runes: Vec<char> = content.chars().collect();
     if runes.len() <= max_chars {
         return content.to_string();
     }
-    const OMIT: &str = "\n\n[...content omitted...]\n\n";
-    let omit_n = OMIT.chars().count();
-    let usable = max_chars.saturating_sub(2 * omit_n);
+    let usable = max_chars.saturating_sub(2 * CONTENT_OMIT.chars().count());
     if usable < 100 {
         return runes.into_iter().take(max_chars).collect();
     }
@@ -476,17 +478,22 @@ pub fn sample_long_content(content: &str, max_chars: usize) -> String {
     let mid_len = usable - head_len - tail_len;
     let head: String = runes[..head_len].iter().collect();
     let tail: String = runes[runes.len() - tail_len..].iter().collect();
-    let mut mid_start = runes.len() / 2 - mid_len / 2;
-    if mid_start < head_len {
-        mid_start = head_len;
+    let middle = middle_sample(&runes, head_len, mid_len, tail_len);
+    format!("{head}{CONTENT_OMIT}{middle}{CONTENT_OMIT}{tail}")
+}
+
+/// Center the middle band, then slide it clear of the reserved head and tail.
+fn middle_sample(runes: &[char], head_len: usize, mid_len: usize, tail_len: usize) -> String {
+    let mut start = runes.len() / 2 - mid_len / 2;
+    if start < head_len {
+        start = head_len;
     }
-    let mut mid_end = mid_start + mid_len;
-    if mid_end > runes.len() - tail_len {
-        mid_end = runes.len() - tail_len;
-        mid_start = mid_end.saturating_sub(mid_len).max(head_len);
+    let mut end = start + mid_len;
+    if end > runes.len() - tail_len {
+        end = runes.len() - tail_len;
+        start = end.saturating_sub(mid_len).max(head_len);
     }
-    let middle: String = runes[mid_start..mid_end].iter().collect();
-    format!("{head}{OMIT}{middle}{OMIT}{tail}")
+    runes[start..end].iter().collect()
 }
 
 pub fn attempt_superseded(current: i32, job_attempt: i32) -> bool {
