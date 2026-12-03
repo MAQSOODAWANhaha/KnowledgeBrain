@@ -1535,6 +1535,35 @@ fn database_unavailable(error: sqlx::Error) -> KnowledgeRetrievalError {
     KnowledgeRetrievalError::Unavailable(error.to_string())
 }
 
+/// Zero is unset. A value above `max` exceeds that contract's cap.
+fn outside_positive_cap(value: u64, max: u64) -> bool {
+    value == 0 || value > max
+}
+
+fn v2_request_quota_invalid(policy: &RetrievalPolicyIdentityV1) -> bool {
+    outside_positive_cap(u64::from(policy.max_hits), u64::from(V2_MAX_HITS))
+        || outside_positive_cap(
+            u64::from(policy.max_chunk_bytes),
+            u64::from(V2_MAX_CHUNK_BYTES),
+        )
+        || outside_positive_cap(policy.max_total_bytes, V2_MAX_TOTAL_BYTES)
+}
+
+fn request_quota_invalid(max_hits: u32, max_chunk_bytes: u32, max_total_bytes: u64) -> bool {
+    outside_positive_cap(u64::from(max_hits), u64::from(ABSOLUTE_MAX_HITS))
+        || outside_positive_cap(
+            u64::from(max_chunk_bytes),
+            u64::from(ABSOLUTE_MAX_CHUNK_BYTES),
+        )
+        || outside_positive_cap(max_total_bytes, ABSOLUTE_MAX_TOTAL_BYTES)
+}
+
+/// An exact version list cannot repeat an id or use the nil uuid.
+fn selected_versions_invalid(selected_versions: &[Uuid]) -> bool {
+    let ids: HashSet<Uuid> = selected_versions.iter().copied().collect();
+    ids.len() != selected_versions.len() || ids.contains(&Uuid::nil())
+}
+
 fn validate_request_v2(
     request_schema_version: u16,
     requirement_sha256: &str,
@@ -1542,20 +1571,13 @@ fn validate_request_v2(
     selected_versions: &[Uuid],
     policy: &RetrievalPolicyIdentityV1,
 ) -> Result<(), KnowledgeRetrievalError> {
-    let selected_version_ids = selected_versions.iter().copied().collect::<HashSet<_>>();
     if request_schema_version != KNOWLEDGE_EVIDENCE_SCHEMA_V1
         || policy.contract_version != KNOWLEDGE_EVIDENCE_CONTRACT_V2
         || !is_sha256(requirement_sha256)
         || !is_sha256(&policy.policy_sha256)
         || normalize_exact_v2(requirement_text).is_empty()
-        || policy.max_hits == 0
-        || policy.max_hits > V2_MAX_HITS
-        || policy.max_chunk_bytes == 0
-        || policy.max_chunk_bytes > V2_MAX_CHUNK_BYTES
-        || policy.max_total_bytes == 0
-        || policy.max_total_bytes > V2_MAX_TOTAL_BYTES
-        || selected_version_ids.len() != selected_versions.len()
-        || selected_version_ids.contains(&Uuid::nil())
+        || v2_request_quota_invalid(policy)
+        || selected_versions_invalid(selected_versions)
     {
         return Err(KnowledgeRetrievalError::InvalidRequest(
             "invalid v2 evidence scope, policy, or quota".into(),
@@ -1577,12 +1599,7 @@ fn validate_request(
         || !is_sha256(policy_sha256)
         || requirement_text.trim().is_empty()
         || contract_version.is_empty()
-        || max_hits == 0
-        || max_hits > ABSOLUTE_MAX_HITS
-        || max_chunk_bytes == 0
-        || max_chunk_bytes > ABSOLUTE_MAX_CHUNK_BYTES
-        || max_total_bytes == 0
-        || max_total_bytes > ABSOLUTE_MAX_TOTAL_BYTES
+        || request_quota_invalid(max_hits, max_chunk_bytes, max_total_bytes)
     {
         return Err(KnowledgeRetrievalError::InvalidRequest(
             "invalid evidence scope, policy, or quota".into(),
