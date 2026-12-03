@@ -167,53 +167,58 @@ fn build_units_with_protection(
     let mut byte_pos = 0usize;
     let mut rune_pos = 0usize;
 
-    for p in protected {
-        if p.start > byte_pos {
-            let pre = &text[byte_pos..p.start];
-            let parts = split_by_separators(pre, separators, chunk_size);
-            let mut rune_offset = rune_pos;
-            for part in parts {
-                let n = rune_len(&part);
-                units.push(SplitUnit {
-                    text: part,
-                    start: rune_offset,
-                    end: rune_offset + n,
-                });
-                rune_offset += n;
-            }
-            rune_pos += rune_len(pre);
+    for span in protected {
+        if span.start > byte_pos {
+            let gap = &text[byte_pos..span.start];
+            append_separator_units(&mut units, gap, separators, chunk_size, rune_pos);
+            rune_pos += rune_len(gap);
         }
 
-        let prot_text = &text[p.start..p.end];
-        let prot_rune_len = rune_len(prot_text);
-        if prot_rune_len > HARD_CAP {
-            units.extend(force_split_runes(prot_text, rune_pos));
+        let protected_text = &text[span.start..span.end];
+        let protected_len = rune_len(protected_text);
+        if protected_len > HARD_CAP {
+            units.extend(force_split_runes(protected_text, rune_pos));
         } else {
             units.push(SplitUnit {
-                text: prot_text.to_string(),
+                text: protected_text.to_string(),
                 start: rune_pos,
-                end: rune_pos + prot_rune_len,
+                end: rune_pos + protected_len,
             });
         }
-        rune_pos += prot_rune_len;
-        byte_pos = p.end;
+        rune_pos += protected_len;
+        byte_pos = span.end;
     }
 
     if byte_pos < text.len() {
-        let remaining = &text[byte_pos..];
-        let parts = split_by_separators(remaining, separators, chunk_size);
-        let mut rune_offset = rune_pos;
-        for part in parts {
-            let n = rune_len(&part);
-            units.push(SplitUnit {
-                text: part,
-                start: rune_offset,
-                end: rune_offset + n,
-            });
-            rune_offset += n;
-        }
+        append_separator_units(
+            &mut units,
+            &text[byte_pos..],
+            separators,
+            chunk_size,
+            rune_pos,
+        );
     }
     units
+}
+
+/// Separator pieces of one unprotected gap. Rune offsets continue from `rune_pos`.
+fn append_separator_units(
+    units: &mut Vec<SplitUnit>,
+    text: &str,
+    separators: &[&str],
+    chunk_size: usize,
+    rune_pos: usize,
+) {
+    let mut rune_offset = rune_pos;
+    for part in split_by_separators(text, separators, chunk_size) {
+        let len = rune_len(&part);
+        units.push(SplitUnit {
+            text: part,
+            start: rune_offset,
+            end: rune_offset + len,
+        });
+        rune_offset += len;
+    }
 }
 
 fn force_split_runes(text: &str, base: usize) -> Vec<SplitUnit> {
