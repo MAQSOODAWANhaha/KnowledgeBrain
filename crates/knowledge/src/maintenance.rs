@@ -136,22 +136,21 @@ struct PreparedChunkRevision {
     indexed: bool,
 }
 
-async fn prepare_chunk_revision(
+struct RevisionSource {
+    chunk: Chunk,
+    previous_content: String,
+    title: String,
+}
+
+/// Owner's live generation of this chunk. Cancelled, deleting, and deleted
+/// documents are not revisable, and are reported as not found.
+async fn owned_live_chunk_row(
     pool: &PgPool,
     owner_user_id: Uuid,
     document_id: Uuid,
     chunk_id: Uuid,
-    revised_content: &str,
-    faq_question: Option<&str>,
-) -> Result<PreparedChunkRevision, MaintenanceError> {
-    let revised = revised_content.trim();
-    if revised.is_empty() {
-        return Err(MaintenanceError::validation(
-            "revised chunk content cannot be empty",
-        ));
-    }
-
-    let row = sqlx::query(
+) -> Result<PgRow, MaintenanceError> {
+    sqlx::query(
         "SELECT c.id, c.product_version_id, c.document_id, c.chunk_type, c.content,
                 c.context_header, c.start_offset, c.end_offset, c.parent_chunk_id,
                 c.generated_questions, c.source_locator, d.title
@@ -173,8 +172,20 @@ async fn prepare_chunk_revision(
     .bind(owner_user_id)
     .fetch_optional(pool)
     .await?
-    .ok_or_else(|| MaintenanceError::not_found("chunk not found"))?;
+    .ok_or_else(|| MaintenanceError::not_found("chunk not found"))
+}
 
+/// Editable chunk whose trimmed content actually changes.
+/// An FAQ update titles the document from the new question and stores that
+/// question as the only generated question. Other edits keep the stored title
+/// and questions. A missing questions value is an empty list, not an error.
+fn revision_source(
+    row: &PgRow,
+    chunk_id: Uuid,
+    document_id: Uuid,
+    revised: &str,
+    faq_question: Option<&str>,
+) -> Result<RevisionSource, MaintenanceError> {
     let chunk_type: String = row.try_get("chunk_type")?;
     if !EDITABLE_CHUNK_TYPES.contains(&chunk_type.as_str()) {
         return Err(MaintenanceError::validation(format!(
@@ -193,33 +204,59 @@ async fn prepare_chunk_revision(
             "revised content matches current chunk content",
         ));
     }
-
-    let (vector_on, keyword_on) = version_indexing_flags(pool, product_version_id).await?;
-    let updated_chunk = Chunk {
-        id: chunk_id,
-        document_id,
-        product_version_id,
-        chunk_type: chunk_type.clone(),
-        content: revised.to_string(),
-        context_header,
-        start_at: row.try_get("start_offset")?,
-        end_at: row.try_get("end_offset")?,
-        parent_chunk_id: row.try_get("parent_chunk_id")?,
-        generated_questions: match faq_question {
-            Some(question) => vec![question.to_string()],
-            None => row
-                .try_get::<serde_json::Value, _>("generated_questions")
-                .ok()
-                .and_then(|v| serde_json::from_value(v).ok())
-                .unwrap_or_default(),
+    Ok(RevisionSource {
+        chunk: Chunk {
+            id: chunk_id,
+            document_id,
+            product_version_id,
+            chunk_type,
+            content: revised.to_string(),
+            context_header,
+            start_at: row.try_get("start_offset")?,
+            end_at: row.try_get("end_offset")?,
+            parent_chunk_id: row.try_get("parent_chunk_id")?,
+            generated_questions: match faq_question {
+                Some(question) => vec![question.to_string()],
+                None => row
+                    .try_get::<serde_json::Value, _>("generated_questions")
+                    .ok()
+                    .and_then(|value| serde_json::from_value(value).ok())
+                    .unwrap_or_default(),
+            },
+            source_locator: row.try_get("source_locator")?,
         },
-        source_locator: row.try_get("source_locator")?,
-    };
-    let index_text = updated_chunk.index_content(&title);
+        previous_content,
+        title,
+    })
+}
 
-    let embedded_vector: Result<Vec<f32>, String> = if vector_on {
+async fn prepare_chunk_revision(
+    pool: &PgPool,
+    owner_user_id: Uuid,
+    document_id: Uuid,
+    chunk_id: Uuid,
+    revised_content: &str,
+    faq_question: Option<&str>,
+) -> Result<PreparedChunkRevision, MaintenanceError> {
+    let revised = revised_content.trim();
+    if revised.is_empty() {
+        return Err(MaintenanceError::validation(
+            "revised chunk content cannot be empty",
+        ));
+    }
+    let row = owned_live_chunk_row(pool, owner_user_id, document_id, chunk_id).await?;
+    let RevisionSource {
+        chunk,
+        previous_content,
+        title,
+    } = revision_source(&row, chunk_id, document_id, revised, faq_question)?;
+    let (vector_on, keyword_on) = version_indexing_flags(pool, chunk.product_version_id).await?;
+    let index_text = chunk.index_content(&title);
+    // Freeze failure rejects the edit. An embedding failure is stored on the
+    // revision and leaves the live chunk unchanged.
+    let vector = if vector_on {
         if index::embedding_http_configured() {
-            crate::freeze_version_embedding_model(pool, product_version_id)
+            crate::freeze_version_embedding_model(pool, chunk.product_version_id)
                 .await
                 .map_err(MaintenanceError::conflict)?;
         }
@@ -227,13 +264,12 @@ async fn prepare_chunk_revision(
     } else {
         Ok(Vec::new())
     };
-
     Ok(PreparedChunkRevision {
         editor: owner_user_id,
-        chunk: updated_chunk,
+        chunk,
         previous_content,
         index_text,
-        vector: embedded_vector,
+        vector,
         indexed: vector_on || keyword_on,
     })
 }
