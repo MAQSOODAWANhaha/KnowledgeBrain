@@ -103,7 +103,11 @@ pub(super) async fn supported_binding(
         .is_some_and(|(sha, state)| sha == revision && state == crate::SupportState::Supported))
 }
 
-fn intent(row: sqlx::postgres::PgRow) -> Result<SemanticIndexIntentV2, sqlx::Error> {
+/// Columns of one `knowledge_semantic_index_intents` row.
+/// Inserts, locks, and id lookups share this decoder.
+pub(super) fn intent_from_row(
+    row: sqlx::postgres::PgRow,
+) -> Result<SemanticIndexIntentV2, sqlx::Error> {
     Ok(SemanticIndexIntentV2 {
         id: row.get("id"),
         product_version_id: row.get("product_version_id"),
@@ -209,7 +213,7 @@ async fn intents_for_snapshot(
     .bind(settled.snapshot)
     .fetch_all(&mut *conn)
     .await?;
-    rows.into_iter().map(intent).collect()
+    rows.into_iter().map(intent_from_row).collect()
 }
 
 /// Supported bindings consult generations before reusing Completed.
@@ -268,9 +272,9 @@ async fn insert_snapshot_intent(
     .fetch_one(conn)
     .await?;
     Ok(if supported {
-        SemanticIndexPreparationV2::Enqueue(intent(row)?)
+        SemanticIndexPreparationV2::Enqueue(intent_from_row(row)?)
     } else {
-        SemanticIndexPreparationV2::Terminal(intent(row)?)
+        SemanticIndexPreparationV2::Terminal(intent_from_row(row)?)
     })
 }
 
@@ -359,7 +363,7 @@ async fn lock_intent_for_preflight(
     Ok(Some(LockedIntent {
         version,
         live,
-        intent: intent(row)?,
+        intent: intent_from_row(row)?,
     }))
 }
 

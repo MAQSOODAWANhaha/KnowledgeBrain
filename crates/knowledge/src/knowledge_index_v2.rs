@@ -889,18 +889,7 @@ async fn load_semantic_index_intent_v2(
     .bind(intent_id)
     .fetch_optional(pool)
     .await?
-    .map(|row| {
-        Ok(SemanticIndexIntentV2 {
-            id: row.get("id"),
-            product_version_id: row.get("product_version_id"),
-            embedding_revision_sha256: row.get("embedding_revision_sha256"),
-            source_snapshot_sha256: row.get("source_snapshot_sha256"),
-            target_revision: row.get("target_revision"),
-            status: row.try_get("status")?,
-            generation_marker_sha256: row.get("generation_marker_sha256"),
-            last_error_code: row.get("last_error_code"),
-        })
-    })
+    .map(storage::intent_from_row)
     .transpose()
 }
 
