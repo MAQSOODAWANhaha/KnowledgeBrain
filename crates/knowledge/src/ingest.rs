@@ -1173,6 +1173,80 @@ async fn convert_stored_document(
         .await?;
         return Ok(None);
     }
+    let result = match read_stored_content(
+        pool,
+        StoredRead {
+            document_id,
+            attempt,
+            file_name,
+            ext,
+            parser_engine,
+            asr_enabled,
+            asr_model_id,
+            overrides,
+            cancel,
+            is_url,
+            url: &url,
+            bytes,
+        },
+    )
+    .await?
+    {
+        StoredContent::Recorded(stopped) => return Ok(stopped),
+        StoredContent::Parsed(result) => result,
+    };
+    publish_converted_read(
+        pool,
+        PublishedRead {
+            document_id,
+            attempt,
+            file_hash,
+            engine,
+            is_url,
+            result,
+        },
+    )
+    .await
+}
+
+struct StoredRead<'a> {
+    document_id: Uuid,
+    attempt: i32,
+    file_name: &'a str,
+    ext: &'a str,
+    parser_engine: &'a str,
+    asr_enabled: bool,
+    asr_model_id: &'a str,
+    overrides: Option<&'a crate::ProcessOverrides>,
+    cancel: &'a CancellationToken,
+    is_url: bool,
+    url: &'a str,
+    bytes: Vec<u8>,
+}
+
+/// A finished read, or a stop already written on the docreader span.
+enum StoredContent {
+    Parsed(docparser::ReadResult),
+    Recorded(Option<ConvertedDocument>),
+}
+
+/// Docreader, then ASR when the file is audio.
+/// Configuration stops are recorded. Every other docreader or ASR failure stays retryable.
+async fn read_stored_content(pool: &PgPool, read: StoredRead<'_>) -> Result<StoredContent, String> {
+    let StoredRead {
+        document_id,
+        attempt,
+        file_name,
+        ext,
+        parser_engine,
+        asr_enabled,
+        asr_model_id,
+        overrides,
+        cancel,
+        is_url,
+        url,
+        bytes,
+    } = read;
     let engine_overrides = overrides
         .map(|o| o.parser_engine_overrides.clone())
         .unwrap_or_default();
@@ -1183,7 +1257,7 @@ async fn convert_stored_document(
             file_type: ext,
             is_url,
             bytes: if is_url { Vec::new() } else { bytes },
-            url: &url,
+            url,
             title: file_name,
             overrides: &engine_overrides,
         },
@@ -1191,42 +1265,73 @@ async fn convert_stored_document(
     )
     .await
     {
-        Ok(r) => r,
-        Err(e) => {
+        Ok(result) => result,
+        Err(error) => {
             return fail_stage_retryable(
                 pool,
                 document_id,
                 attempt,
                 crate::obs::SPAN_DOCREADER,
-                &e.0,
+                &error.0,
             )
             .await
-            .map(|()| None);
+            .map(|()| StoredContent::Recorded(None));
         }
     };
     if !result.error.is_empty() {
-        return finish_docreader_error(pool, document_id, attempt, &result.error).await;
+        return finish_docreader_error(pool, document_id, attempt, &result.error)
+            .await
+            .map(StoredContent::Recorded);
     }
-    if result.is_audio {
-        let cfg = docparser::AsrSettings::from_version(asr_enabled, asr_model_id);
-        result = match docparser::apply_asr(result, file_name, &cfg).await {
-            Ok(r) => r,
-            Err(e) => {
-                return fail_stage_retryable(
-                    pool,
-                    document_id,
-                    attempt,
-                    crate::obs::SPAN_DOCREADER,
-                    &e,
-                )
-                .await
-                .map(|()| None);
-            }
-        };
-        if !result.error.is_empty() {
-            return finish_docreader_error(pool, document_id, attempt, &result.error).await;
+    if !result.is_audio {
+        return Ok(StoredContent::Parsed(result));
+    }
+    let settings = docparser::AsrSettings::from_version(asr_enabled, asr_model_id);
+    result = match docparser::apply_asr(result, file_name, &settings).await {
+        Ok(result) => result,
+        Err(error) => {
+            return fail_stage_retryable(
+                pool,
+                document_id,
+                attempt,
+                crate::obs::SPAN_DOCREADER,
+                &error,
+            )
+            .await
+            .map(|()| StoredContent::Recorded(None));
         }
+    };
+    if !result.error.is_empty() {
+        return finish_docreader_error(pool, document_id, attempt, &result.error)
+            .await
+            .map(StoredContent::Recorded);
     }
+    Ok(StoredContent::Parsed(result))
+}
+
+struct PublishedRead<'a> {
+    document_id: Uuid,
+    attempt: i32,
+    file_hash: &'a str,
+    engine: &'a str,
+    is_url: bool,
+    result: docparser::ReadResult,
+}
+
+/// Rewrite images, reject a changed source digest, then store the manifest and markdown.
+/// The docreader span closes only after both blobs are written.
+async fn publish_converted_read(
+    pool: &PgPool,
+    published: PublishedRead<'_>,
+) -> Result<Option<ConvertedDocument>, String> {
+    let PublishedRead {
+        document_id,
+        attempt,
+        file_hash,
+        engine,
+        is_url,
+        mut result,
+    } = published;
     tracing::info!(
         document_id = %document_id,
         parser = result.metadata.get("parser").map(String::as_str).unwrap_or(engine),
