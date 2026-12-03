@@ -1,6 +1,6 @@
 use super::{
     PostgresKnowledgeRetrievalAdapter, RetrievalPolicyIdentityV1, RetrievalPolicyV2,
-    ValidatedSemanticPolicyV2, normalize_exact_v2,
+    ValidatedSemanticPolicyV2, normalize_exact_v2, require_unique_selected_versions,
 };
 use crate::knowledge_retrieval::{
     EmbeddingRevisionV2, KnowledgeRetrievalError, KnowledgeSourceTypeV2,
@@ -395,15 +395,10 @@ impl PostgresKnowledgeRetrievalAdapter {
         if !matches!(workspace_kind, "product_line" | "company") {
             return Err(invalid("unsupported semantic workspace kind"));
         }
-        if normalize_exact_v2(requirement_text).is_empty() {
-            return Err(invalid(
-                "semantic requirement must not be empty or whitespace",
-            ));
-        }
-        let selected = selected_versions.iter().copied().collect::<HashSet<_>>();
-        if selected.len() != selected_versions.len() || selected.contains(&Uuid::nil()) {
-            return Err(invalid("selected versions must be unique, non-nil UUIDs"));
-        }
+        // Blank text matches semantic recall. A repeated or nil version matches
+        // lexical retrieval. Both are refused before any provider call.
+        normalized_semantic_requirement(requirement_text)?;
+        require_unique_selected_versions(selected_versions)?;
 
         // Validate the immutable registry artifacts before the network request,
         // but do not retain a database lock while waiting on the provider.
