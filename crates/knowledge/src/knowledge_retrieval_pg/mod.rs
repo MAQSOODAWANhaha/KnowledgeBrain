@@ -268,6 +268,26 @@ struct LexicalScope {
     candidates: Vec<LexicalCandidate>,
 }
 
+/// The version on this row stays eligible even when the row has no chunk.
+/// The first row wins. Its frozen display name is the version id.
+fn remember_eligible_version(
+    eligible_versions: &mut BTreeMap<(Uuid, Uuid), EligibleEvidenceVersionV1>,
+    row: &sqlx::postgres::PgRow,
+    workspace_kind: &str,
+) -> (Uuid, Uuid) {
+    let product_id = row.get::<Uuid, _>("product_id");
+    let product_version_id = row.get::<Uuid, _>("product_version_id");
+    eligible_versions
+        .entry((product_id, product_version_id))
+        .or_insert_with(|| EligibleEvidenceVersionV1 {
+            product_id,
+            product_version_id,
+            workspace_kind: workspace_kind.to_string(),
+            frozen_display_name: product_version_id.to_string(),
+        });
+    (product_id, product_version_id)
+}
+
 fn fold_lexical_candidates(
     rows: Vec<sqlx::postgres::PgRow>,
     workspace_kind: &str,
@@ -276,16 +296,8 @@ fn fold_lexical_candidates(
     let mut candidates = Vec::new();
     let mut eligible_versions = BTreeMap::new();
     for row in rows {
-        let product_id = row.get::<Uuid, _>("product_id");
-        let product_version_id = row.get::<Uuid, _>("product_version_id");
-        eligible_versions
-            .entry((product_id, product_version_id))
-            .or_insert_with(|| EligibleEvidenceVersionV1 {
-                product_id,
-                product_version_id,
-                workspace_kind: workspace_kind.to_string(),
-                frozen_display_name: product_version_id.to_string(),
-            });
+        let (product_id, product_version_id) =
+            remember_eligible_version(&mut eligible_versions, &row, workspace_kind);
         let Some(chunk_utf8) = row.get::<Option<String>, _>("content") else {
             continue;
         };
@@ -864,16 +876,8 @@ fn fold_exact_scope_rows(
     let mut eligible_versions = BTreeMap::new();
     let mut candidates = Vec::new();
     for row in rows {
-        let product_id = row.get::<Uuid, _>("product_id");
-        let product_version_id = row.get::<Uuid, _>("product_version_id");
-        eligible_versions
-            .entry((product_id, product_version_id))
-            .or_insert_with(|| EligibleEvidenceVersionV1 {
-                product_id,
-                product_version_id,
-                workspace_kind: workspace_kind.to_string(),
-                frozen_display_name: product_version_id.to_string(),
-            });
+        let (product_id, product_version_id) =
+            remember_eligible_version(&mut eligible_versions, &row, workspace_kind);
         let Some(chunk_utf8) = row.get::<Option<String>, _>("content") else {
             continue;
         };
