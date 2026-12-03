@@ -744,6 +744,171 @@ async fn require_owned_version(pool: &PgPool, scope: VersionScope) -> Result<(),
     Ok(())
 }
 
+/// Trimmed question and answer for a new FAQ.
+/// Empty text is rejected before any document or index row is created.
+struct NewFaqText {
+    question: String,
+    answer: String,
+}
+
+fn new_faq_text(question: &str, answer: &str) -> Result<NewFaqText, MaintenanceError> {
+    let question = question.trim().to_string();
+    let answer = answer.trim().to_string();
+    if question.is_empty() || answer.is_empty() {
+        return Err(MaintenanceError::validation(
+            "FAQ question and answer must be non-empty",
+        ));
+    }
+    Ok(NewFaqText { question, answer })
+}
+
+/// One FAQ document that does not exist yet.
+/// The embedding is computed before the transaction, so a model failure
+/// leaves the database unchanged.
+struct PreparedFaqDocument {
+    faq_id: Uuid,
+    document_id: Uuid,
+    chunk_id: Uuid,
+    content: String,
+    content_sha256: String,
+    object_ref: String,
+    title: String,
+    file_name: String,
+    end_at: i32,
+    index_text: String,
+    vector: Vec<f32>,
+    indexed: bool,
+    questions: serde_json::Value,
+}
+
+async fn prepare_faq_document(
+    pool: &PgPool,
+    version_id: Uuid,
+    text: &NewFaqText,
+) -> Result<PreparedFaqDocument, MaintenanceError> {
+    let faq_id = Uuid::new_v4();
+    let document_id = Uuid::new_v4();
+    let chunk_id = Uuid::new_v4();
+    let content = format_faq_content(&text.question, &text.answer);
+    let content_sha256 = platform::sha256_hex(content.as_bytes());
+    let object_ref = platform::object_ref(&content_sha256);
+    let title = faq_document_title(&text.question);
+    let file_name = format!("faq-{faq_id}.txt");
+    let (vector_on, keyword_on) = version_indexing_flags(pool, version_id).await?;
+    let chunk = Chunk {
+        id: chunk_id,
+        document_id,
+        product_version_id: version_id,
+        chunk_type: "faq".into(),
+        content: content.clone(),
+        context_header: String::new(),
+        start_at: 0,
+        end_at: content.chars().count() as i32,
+        parent_chunk_id: None,
+        generated_questions: vec![text.question.clone()],
+        source_locator: None,
+    };
+    let index_text = chunk.index_content(&title);
+    let vector = embed_new_faq(pool, version_id, vector_on, &index_text).await?;
+    Ok(PreparedFaqDocument {
+        faq_id,
+        document_id,
+        chunk_id,
+        content,
+        content_sha256,
+        object_ref,
+        title,
+        file_name,
+        end_at: chunk.end_at,
+        index_text,
+        vector,
+        indexed: vector_on || keyword_on,
+        questions: serde_json::json!([text.question]),
+    })
+}
+
+/// Freeze the version model only when a live embedding server is configured.
+/// A keyword-only version keeps an empty vector and still stores the index text.
+async fn embed_new_faq(
+    pool: &PgPool,
+    version_id: Uuid,
+    vector_on: bool,
+    index_text: &str,
+) -> Result<Vec<f32>, MaintenanceError> {
+    if !vector_on {
+        return Ok(Vec::new());
+    }
+    if index::embedding_http_configured() {
+        crate::freeze_version_embedding_model(pool, version_id)
+            .await
+            .map_err(MaintenanceError::conflict)?;
+    }
+    index::embed_index(index_text).map_err(MaintenanceError::internal)
+}
+
+impl PreparedFaqDocument {
+    fn completed_text(&self, version_id: Uuid) -> CompletedTextDocument<'_> {
+        CompletedTextDocument {
+            document_id: self.document_id,
+            version_id,
+            title: &self.title,
+            file_name: &self.file_name,
+            content: &self.content,
+            content_sha256: &self.content_sha256,
+            object_ref: &self.object_ref,
+            chunk_id: self.chunk_id,
+            end_at: self.end_at,
+            index_text: &self.index_text,
+            vector: &self.vector,
+            indexed: self.indexed,
+            kind: CompletedTextKind::Faq {
+                questions: &self.questions,
+            },
+        }
+    }
+}
+
+/// The FAQ row is written only after its document, chunk, and embedding exist.
+async fn insert_faq_entry_row(
+    tx: &mut Transaction<'_, Postgres>,
+    scope: VersionScope,
+    text: &NewFaqText,
+    prepared: &PreparedFaqDocument,
+    citations: &[String],
+) -> Result<FaqEntry, MaintenanceError> {
+    let citations_json = serde_json::json!(citations);
+    let row = sqlx::query(
+        "INSERT INTO knowledge_faq_entries (
+            id, product_version_id, document_id, chunk_id, question, answer,
+            standard_citations, enabled, created_by
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,true,$8)
+         RETURNING created_at, updated_at",
+    )
+    .bind(prepared.faq_id)
+    .bind(scope.version_id)
+    .bind(prepared.document_id)
+    .bind(prepared.chunk_id)
+    .bind(&text.question)
+    .bind(&text.answer)
+    .bind(&citations_json)
+    .bind(scope.owner_user_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(FaqEntry {
+        id: prepared.faq_id,
+        product_version_id: scope.version_id,
+        document_id: prepared.document_id,
+        chunk_id: prepared.chunk_id,
+        question: text.question.clone(),
+        answer: text.answer.clone(),
+        standard_citations: citations.to_vec(),
+        enabled: true,
+        created_by: scope.owner_user_id,
+        created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
+    })
+}
+
 pub async fn create_faq_entry(
     pool: &PgPool,
     scope: VersionScope,
@@ -752,106 +917,13 @@ pub async fn create_faq_entry(
     standard_citations: &[String],
 ) -> Result<FaqEntry, MaintenanceError> {
     require_owned_version(pool, scope).await?;
-    let version_id = scope.version_id;
-    let q = question.trim();
-    let a = answer.trim();
-    if q.is_empty() || a.is_empty() {
-        return Err(MaintenanceError::validation(
-            "FAQ question and answer must be non-empty",
-        ));
-    }
-
-    let faq_id = Uuid::new_v4();
-    let doc_id = Uuid::new_v4();
-    let chunk_id = Uuid::new_v4();
-    let content = format_faq_content(q, a);
-    let sha = platform::sha256_hex(content.as_bytes());
-    let object_ref = platform::object_ref(&sha);
-    let title = faq_document_title(q);
-    let file_name = format!("faq-{faq_id}.txt");
-    let (vector_on, keyword_on) = version_indexing_flags(pool, version_id).await?;
-    let chunk = Chunk {
-        id: chunk_id,
-        document_id: doc_id,
-        product_version_id: version_id,
-        chunk_type: "faq".into(),
-        content: content.clone(),
-        context_header: String::new(),
-        start_at: 0,
-        end_at: content.chars().count() as i32,
-        parent_chunk_id: None,
-        generated_questions: vec![q.to_string()],
-        source_locator: None,
-    };
-    let index_text = chunk.index_content(&title);
-    let vector = if vector_on {
-        if index::embedding_http_configured() {
-            crate::freeze_version_embedding_model(pool, version_id)
-                .await
-                .map_err(MaintenanceError::conflict)?;
-        }
-        index::embed_index(&index_text).map_err(MaintenanceError::internal)?
-    } else {
-        Vec::new()
-    };
-
-    let questions = serde_json::json!([q]);
+    let text = new_faq_text(question, answer)?;
+    let prepared = prepare_faq_document(pool, scope.version_id, &text).await?;
     let mut tx = pool.begin().await?;
-    insert_completed_text_document(
-        &mut tx,
-        CompletedTextDocument {
-            document_id: doc_id,
-            version_id,
-            title: &title,
-            file_name: &file_name,
-            content: &content,
-            content_sha256: &sha,
-            object_ref: &object_ref,
-            chunk_id,
-            end_at: chunk.end_at,
-            index_text: &index_text,
-            vector: &vector,
-            indexed: vector_on || keyword_on,
-            kind: CompletedTextKind::Faq {
-                questions: &questions,
-            },
-        },
-    )
-    .await?;
-
-    let citations_json = serde_json::json!(standard_citations);
-    let ts = sqlx::query(
-        "INSERT INTO knowledge_faq_entries (
-            id, product_version_id, document_id, chunk_id, question, answer,
-            standard_citations, enabled, created_by
-         ) VALUES ($1,$2,$3,$4,$5,$6,$7,true,$8)
-         RETURNING created_at, updated_at",
-    )
-    .bind(faq_id)
-    .bind(version_id)
-    .bind(doc_id)
-    .bind(chunk_id)
-    .bind(q)
-    .bind(a)
-    .bind(&citations_json)
-    .bind(scope.owner_user_id)
-    .fetch_one(&mut *tx)
-    .await?;
+    insert_completed_text_document(&mut tx, prepared.completed_text(scope.version_id)).await?;
+    let entry = insert_faq_entry_row(&mut tx, scope, &text, &prepared, standard_citations).await?;
     tx.commit().await?;
-
-    Ok(FaqEntry {
-        id: faq_id,
-        product_version_id: version_id,
-        document_id: doc_id,
-        chunk_id,
-        question: q.to_string(),
-        answer: a.to_string(),
-        standard_citations: standard_citations.to_vec(),
-        enabled: true,
-        created_by: scope.owner_user_id,
-        created_at: ts.try_get("created_at")?,
-        updated_at: ts.try_get("updated_at")?,
-    })
+    Ok(entry)
 }
 
 /// Columns decoded by `faq_entry_from_row`. List and update share this
