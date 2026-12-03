@@ -109,6 +109,21 @@ async function openPptx(el: HTMLElement | null, cancelled: () => boolean): Promi
 }
 
 type SheetGrid = { name: string; rows: string[][] };
+type SheetTableRow = { id: string; cells: string[] };
+
+function sheetTableRows(rows: string[][]): SheetTableRow[] {
+  return rows.map((cells, index) => ({ id: String(index), cells }));
+}
+
+/** One column per cell, at least one, numbered from 1. A missing cell is blank. */
+function sheetTableColumns(rows: string[][]) {
+  const count = Math.max(1, ...rows.map((row) => row.length));
+  return Array.from({ length: count }, (_, column) => ({
+    key: String(column),
+    header: String(column + 1),
+    renderCell: (row: SheetTableRow) => row.cells[column] ?? "",
+  }));
+}
 
 async function excelSheets(blob: Blob, fileName: string): Promise<SheetGrid[]> {
   const XLSX = await import("xlsx");
@@ -199,7 +214,7 @@ export function FilePreview({ fileName, objectKey }: { fileName: string; objectK
           {sheets.map((sheet) => (
             <VStack key={sheet.name} gap={2}>
               {sheets.length > 1 ? <Text weight="semibold">{sheet.name}</Text> : null}
-              <Table data={sheet.rows.map((row, index) => ({ id: String(index), cells: row }))} columns={Array.from({ length: Math.max(1, ...sheet.rows.map(row => row.length)) }, (_, column) => ({ key: String(column), header: String(column + 1), renderCell: (row: { cells: string[] }) => row.cells[column] ?? "" }))} />
+              <Table data={sheetTableRows(sheet.rows)} columns={sheetTableColumns(sheet.rows)} />
             </VStack>
           ))}
         </VStack>
