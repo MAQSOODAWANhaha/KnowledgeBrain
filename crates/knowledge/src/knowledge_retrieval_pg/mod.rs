@@ -289,6 +289,46 @@ fn remember_eligible_version(
     (product_id, product_version_id)
 }
 
+/// One chunk whose document projection is complete. No content still records
+/// the version and yields `None`. Content without a document, chunk, or file
+/// name is a broken query (`partial_message`).
+struct RetrievedChunk {
+    product_id: Uuid,
+    product_version_id: Uuid,
+    document_id: Uuid,
+    source_chunk_id: Uuid,
+    file_name: String,
+    chunk_utf8: String,
+}
+
+fn retrieved_chunk(
+    row: &sqlx::postgres::PgRow,
+    eligible_versions: &mut BTreeMap<(Uuid, Uuid), EligibleEvidenceVersionV1>,
+    workspace_kind: &str,
+    partial_message: &str,
+) -> Result<Option<RetrievedChunk>, KnowledgeRetrievalError> {
+    let (product_id, product_version_id) =
+        remember_eligible_version(eligible_versions, row, workspace_kind);
+    let Some(chunk_utf8) = row.get::<Option<String>, _>("content") else {
+        return Ok(None);
+    };
+    let (Some(document_id), Some(source_chunk_id), Some(file_name)) = (
+        row.get::<Option<Uuid>, _>("document_id"),
+        row.get::<Option<Uuid>, _>("source_chunk_id"),
+        row.get::<Option<String>, _>("file_name"),
+    ) else {
+        return Err(KnowledgeRetrievalError::Unavailable(partial_message.into()));
+    };
+    Ok(Some(RetrievedChunk {
+        product_id,
+        product_version_id,
+        document_id,
+        source_chunk_id,
+        file_name,
+        chunk_utf8,
+    }))
+}
+
 fn fold_lexical_candidates(
     rows: Vec<sqlx::postgres::PgRow>,
     workspace_kind: &str,
@@ -297,28 +337,23 @@ fn fold_lexical_candidates(
     let mut candidates = Vec::new();
     let mut eligible_versions = BTreeMap::new();
     for row in rows {
-        let (product_id, product_version_id) =
-            remember_eligible_version(&mut eligible_versions, &row, workspace_kind);
-        let Some(chunk_utf8) = row.get::<Option<String>, _>("content") else {
+        let Some(chunk) = retrieved_chunk(
+            &row,
+            &mut eligible_versions,
+            workspace_kind,
+            "retrieval query returned a partial hit projection",
+        )?
+        else {
             continue;
         };
-        let (Some(document_id), Some(source_chunk_id), Some(file_name)) = (
-            row.get::<Option<Uuid>, _>("document_id"),
-            row.get::<Option<Uuid>, _>("source_chunk_id"),
-            row.get::<Option<String>, _>("file_name"),
-        ) else {
-            return Err(KnowledgeRetrievalError::Unavailable(
-                "retrieval query returned a partial hit projection".into(),
-            ));
-        };
         candidates.push(LexicalCandidate {
-            score: lexical_score(requirement_text, &chunk_utf8),
-            product_id,
-            product_version_id,
-            document_id,
-            source_chunk_id,
-            file_name,
-            chunk_utf8,
+            score: lexical_score(requirement_text, &chunk.chunk_utf8),
+            product_id: chunk.product_id,
+            product_version_id: chunk.product_version_id,
+            document_id: chunk.document_id,
+            source_chunk_id: chunk.source_chunk_id,
+            file_name: chunk.file_name,
+            chunk_utf8: chunk.chunk_utf8,
         });
     }
     Ok(LexicalScope {
@@ -876,22 +911,21 @@ fn fold_exact_scope_rows(
     let mut eligible_versions = BTreeMap::new();
     let mut candidates = Vec::new();
     for row in rows {
-        let (product_id, product_version_id) =
-            remember_eligible_version(&mut eligible_versions, &row, workspace_kind);
-        let Some(chunk_utf8) = row.get::<Option<String>, _>("content") else {
+        let Some(chunk) = retrieved_chunk(
+            &row,
+            &mut eligible_versions,
+            workspace_kind,
+            "v2 retrieval query returned a partial hit projection",
+        )?
+        else {
             continue;
         };
-        let (Some(document_id), Some(source_chunk_id), Some(file_name), Some(chunk_type)) = (
-            row.get::<Option<Uuid>, _>("document_id"),
-            row.get::<Option<Uuid>, _>("source_chunk_id"),
-            row.get::<Option<String>, _>("file_name"),
-            row.get::<Option<String>, _>("chunk_type"),
-        ) else {
+        let Some(chunk_type) = row.get::<Option<String>, _>("chunk_type") else {
             return Err(KnowledgeRetrievalError::Unavailable(
                 "v2 retrieval query returned a partial hit projection".into(),
             ));
         };
-        if !normalize_exact_v2(&chunk_utf8).contains(&normalized_requirement) {
+        if !normalize_exact_v2(&chunk.chunk_utf8).contains(&normalized_requirement) {
             continue;
         }
         let source_type = match chunk_type.as_str() {
@@ -905,12 +939,12 @@ fn fold_exact_scope_rows(
             }
         };
         candidates.push(ExactCandidateV2 {
-            document_id,
-            source_chunk_id,
-            product_id,
-            product_version_id,
-            frozen_document_display_name: file_name,
-            chunk_utf8,
+            document_id: chunk.document_id,
+            source_chunk_id: chunk.source_chunk_id,
+            product_id: chunk.product_id,
+            product_version_id: chunk.product_version_id,
+            frozen_document_display_name: chunk.file_name,
+            chunk_utf8: chunk.chunk_utf8,
             source_type,
         });
     }
