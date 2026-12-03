@@ -271,11 +271,13 @@ pub async fn workspace_thresholds_for_product(
     Ok(thresholds_from_cfg(cfg.as_ref()))
 }
 
-pub async fn workspace_thresholds_for_version(
+/// Workspace retrieval JSON reached through one product version.
+/// A missing version and a missing config are both `None`.
+async fn version_retrieval_config(
     pool: &PgPool,
     version_id: Uuid,
-) -> Result<(f64, f64), sqlx::Error> {
-    let cfg: Option<serde_json::Value> = sqlx::query_scalar(
+) -> Result<Option<serde_json::Value>, sqlx::Error> {
+    sqlx::query_scalar(
         "SELECT w.retrieval_config FROM knowledge_workspaces w
          JOIN knowledge_products p ON p.workspace_id = w.id
          JOIN knowledge_product_versions pv ON pv.product_id = p.id
@@ -283,8 +285,16 @@ pub async fn workspace_thresholds_for_version(
     )
     .bind(version_id)
     .fetch_optional(pool)
-    .await?;
-    Ok(thresholds_from_cfg(cfg.as_ref()))
+    .await
+}
+
+pub async fn workspace_thresholds_for_version(
+    pool: &PgPool,
+    version_id: Uuid,
+) -> Result<(f64, f64), sqlx::Error> {
+    Ok(thresholds_from_cfg(
+        version_retrieval_config(pool, version_id).await?.as_ref(),
+    ))
 }
 
 pub async fn set_retrieval_config(
@@ -333,15 +343,7 @@ pub async fn workspace_top_k_for_version(
     pool: &PgPool,
     version_id: Uuid,
 ) -> Result<usize, sqlx::Error> {
-    let cfg: Option<serde_json::Value> = sqlx::query_scalar(
-        "SELECT w.retrieval_config FROM knowledge_workspaces w
-         JOIN knowledge_products p ON p.workspace_id = w.id
-         JOIN knowledge_product_versions pv ON pv.product_id = p.id
-         WHERE pv.id = $1",
-    )
-    .bind(version_id)
-    .fetch_optional(pool)
-    .await?;
+    let cfg = version_retrieval_config(pool, version_id).await?;
     let n = cfg
         .as_ref()
         .and_then(|c| c.get("embedding_top_k"))
@@ -453,6 +455,40 @@ mod tests {
         assert_eq!(loaded.retrieval.vector_threshold, 0.42);
         assert_eq!(loaded.retrieval.keyword_threshold, 0.27);
         assert_eq!(loaded.retrieval.embedding_top_k, 17);
+        assert_eq!(
+            workspace_thresholds_for_version(&pool, seeded.library_version_id)
+                .await
+                .unwrap(),
+            (0.42, 0.27)
+        );
+        assert_eq!(
+            workspace_top_k_for_version(&pool, seeded.library_version_id)
+                .await
+                .unwrap(),
+            17
+        );
+        let missing_version = Uuid::new_v4();
+        assert_eq!(
+            workspace_thresholds_for_version(&pool, missing_version)
+                .await
+                .unwrap(),
+            (0.15, 0.3)
+        );
+        assert_eq!(
+            workspace_top_k_for_version(&pool, missing_version)
+                .await
+                .unwrap(),
+            50
+        );
+        set_retrieval_config(&pool, seeded.workspace_id, 0.42, 0.27, 0)
+            .await
+            .unwrap();
+        assert_eq!(
+            workspace_top_k_for_version(&pool, seeded.library_version_id)
+                .await
+                .unwrap(),
+            1
+        );
 
         let company = listed
             .iter()
