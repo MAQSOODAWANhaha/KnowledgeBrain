@@ -51,6 +51,47 @@ function liveVersions(list: Version[]): Version[] {
   return list.filter((version) => version.status !== "archived");
 }
 
+const DEFAULT_LIBRARY_FOLDERS = ["资质证照", "体系认证", "业绩案例", "服务能力"];
+
+function productLineWorkspaces(workspaces: Workspace[]): Workspace[] {
+  return workspaces.filter(
+    (item) => item.kind === "product_line" || (item.kind !== "company" && item.slug !== "company"),
+  );
+}
+
+async function ensureCompanyWorkspace(workspaces: Workspace[]): Promise<Workspace> {
+  const existing = workspaces.find((item) => item.kind === "company" || item.slug === "company");
+  if (existing) return existing;
+  return api.createWorkspace({ name: "公司资料", slug: "company", kind: "company" });
+}
+
+async function ensureLibraryFolders(workspaceId: string): Promise<Product[]> {
+  const products = await api.products(workspaceId);
+  if (products.length > 0) return products;
+  await Promise.all(
+    DEFAULT_LIBRARY_FOLDERS.map((folder) =>
+      api.createProduct(workspaceId, { name: folder, slug: slugify(folder), kind: "library" }),
+    ),
+  );
+  return api.products(workspaceId);
+}
+
+async function productsOnLines(lines: Workspace[]): Promise<Array<readonly [string, Product[]]>> {
+  return Promise.all(
+    lines.map(async (line) => {
+      const products = (await api.products(line.id)).filter((product) => product.kind !== "library");
+      return [line.id, products] as const;
+    }),
+  );
+}
+
+async function versionsForProducts(ids: string[]): Promise<Record<string, Version[]>> {
+  const versions = await Promise.all(
+    ids.map(async (id) => [id, liveVersions(await api.versions(id))] as const),
+  );
+  return Object.fromEntries(versions);
+}
+
 type CreateKind = "folder" | "line" | "product" | "version";
 type CreateRequest = { kind: CreateKind; parentId?: string };
 
@@ -411,30 +452,20 @@ export function Assets({ email, route }: { email: string; route: AssetRoute }) {
 
   async function reloadTree() {
     const all = await api.workspaces();
-    let workspace = all.find((item) => item.kind === "company" || item.slug === "company") ?? null;
-    if (!workspace) {
-      workspace = await api.createWorkspace({ name: "公司资料", slug: "company", kind: "company" });
-    }
+    const workspace = await ensureCompanyWorkspace(all);
     setCompany(workspace);
-    let products = await api.products(workspace.id);
-    if (products.length === 0) {
-      await Promise.all(
-        ["资质证照", "体系认证", "业绩案例", "服务能力"].map((folder) =>
-          api.createProduct(workspace.id, { name: folder, slug: slugify(folder), kind: "library" }),
-        ),
-      );
-      products = await api.products(workspace.id);
-    }
+    const products = await ensureLibraryFolders(workspace.id);
     setFolders(products);
-    const productLines = all.filter((item) => item.kind === "product_line" || (item.kind !== "company" && item.slug !== "company"));
+    const productLines = productLineWorkspaces(all);
     setLines(productLines);
-    const rows = await Promise.all(
-      productLines.map(async (line) => [line.id, (await api.products(line.id)).filter((product) => product.kind !== "library")] as const),
-    );
+    const rows = await productsOnLines(productLines);
     setProductsByLine(Object.fromEntries(rows));
-    const ids = [...products.map((product) => product.id), ...rows.flatMap(([, lineProducts]) => lineProducts.map((product) => product.id))];
-    const versions = await Promise.all(ids.map(async (id) => [id, liveVersions(await api.versions(id))] as const));
-    setVersionsByProduct((current) => ({ ...current, ...Object.fromEntries(versions) }));
+    const ids = [
+      ...products.map((product) => product.id),
+      ...rows.flatMap(([, lineProducts]) => lineProducts.map((product) => product.id)),
+    ];
+    const versions = await versionsForProducts(ids);
+    setVersionsByProduct((current) => ({ ...current, ...versions }));
   }
 
   useEffect(() => {
