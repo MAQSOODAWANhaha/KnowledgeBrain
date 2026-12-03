@@ -1181,24 +1181,43 @@ pub async fn delete_faq_entry(
 ) -> Result<(), MaintenanceError> {
     require_owned_version(pool, scope).await?;
     let mut tx = pool.begin().await?;
-    let doc_id: Option<Uuid> = sqlx::query_scalar(
+    let document_id = delete_faq_row(&mut tx, faq_id, scope.version_id).await?;
+    retire_faq_document(&mut tx, document_id).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// The FAQ must belong to this version. A missing row is not found, and its
+/// document is left unchanged.
+async fn delete_faq_row(
+    tx: &mut Transaction<'_, Postgres>,
+    faq_id: Uuid,
+    version_id: Uuid,
+) -> Result<Uuid, MaintenanceError> {
+    sqlx::query_scalar(
         "DELETE FROM knowledge_faq_entries WHERE id = $1 AND product_version_id = $2 RETURNING document_id",
     )
     .bind(faq_id)
-    .bind(scope.version_id)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let doc_id = doc_id.ok_or_else(|| MaintenanceError::not_found("FAQ entry not found"))?;
+    .bind(version_id)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or_else(|| MaintenanceError::not_found("FAQ entry not found"))
+}
+
+/// The backing document leaves search: deleted, disabled, and not index-ready.
+async fn retire_faq_document(
+    tx: &mut Transaction<'_, Postgres>,
+    document_id: Uuid,
+) -> Result<(), MaintenanceError> {
     sqlx::query(
         "UPDATE knowledge_documents
          SET deleted_at = now(), parse_status = 'deleted', enable_status = 'disabled',
              index_ready = false, updated_at = now()
          WHERE id = $1",
     )
-    .bind(doc_id)
-    .execute(&mut *tx)
+    .bind(document_id)
+    .execute(&mut **tx)
     .await?;
-    tx.commit().await?;
     Ok(())
 }
 
