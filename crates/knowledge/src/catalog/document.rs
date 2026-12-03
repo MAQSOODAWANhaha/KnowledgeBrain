@@ -247,23 +247,38 @@ pub async fn insert_document(pool: &PgPool, doc: NewDocument<'_>) -> Result<(), 
     tx.commit().await
 }
 
+/// One document statement, with its locked before-image recorded in that same
+/// transaction. Callers write only the update. A failed statement rolls back
+/// the record as well.
+async fn commit_document_update<T>(
+    pool: &PgPool,
+    document_id: Uuid,
+    update: impl AsyncFnOnce(&mut sqlx::Transaction<'_, sqlx::Postgres>) -> Result<T, sqlx::Error>,
+) -> Result<T, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let before = crate::workflow::capture_document_state(&mut tx, document_id).await?;
+    let updated = update(&mut tx).await?;
+    crate::workflow::record_document_change(&mut tx, document_id, before).await?;
+    tx.commit().await?;
+    Ok(updated)
+}
+
 pub async fn set_index_ready(
     pool: &PgPool,
     document_id: Uuid,
     ready: bool,
 ) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    let before = crate::workflow::capture_document_state(&mut tx, document_id).await?;
-    sqlx::query(
-        "UPDATE knowledge_documents SET index_ready = $2, updated_at = now() WHERE id = $1",
-    )
-    .bind(document_id)
-    .bind(ready)
-    .execute(&mut *tx)
-    .await?;
-    crate::workflow::record_document_change(&mut tx, document_id, before).await?;
-    tx.commit().await?;
-    Ok(())
+    commit_document_update(pool, document_id, async move |tx| {
+        sqlx::query(
+            "UPDATE knowledge_documents SET index_ready = $2, updated_at = now() WHERE id = $1",
+        )
+        .bind(document_id)
+        .bind(ready)
+        .execute(&mut **tx)
+        .await?;
+        Ok(())
+    })
+    .await
 }
 
 pub async fn set_document_source(
@@ -421,21 +436,20 @@ pub async fn set_finalizing(
     document_id: Uuid,
     pending_subtasks_count: i32,
 ) -> Result<bool, sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    let before = crate::workflow::capture_document_state(&mut tx, document_id).await?;
-    let n = sqlx::query(
-        "UPDATE knowledge_documents SET parse_status = 'finalizing', pending_subtasks_count = $2,
+    commit_document_update(pool, document_id, async move |tx| {
+        let n = sqlx::query(
+            "UPDATE knowledge_documents SET parse_status = 'finalizing', pending_subtasks_count = $2,
                 updated_at = now()
          WHERE id = $1 AND parse_status = 'processing'",
-    )
-    .bind(document_id)
-    .bind(pending_subtasks_count)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
-    crate::workflow::record_document_change(&mut tx, document_id, before).await?;
-    tx.commit().await?;
-    Ok(n == 1)
+        )
+        .bind(document_id)
+        .bind(pending_subtasks_count)
+        .execute(&mut **tx)
+        .await?
+        .rows_affected();
+        Ok(n == 1)
+    })
+    .await
 }
 
 pub async fn set_document_progress(
@@ -444,20 +458,19 @@ pub async fn set_document_progress(
     status: crate::ParseStatus,
     pending_subtasks_count: i32,
 ) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    let before = crate::workflow::capture_document_state(&mut tx, document_id).await?;
-    sqlx::query(
-        "UPDATE knowledge_documents SET parse_status = $2, pending_subtasks_count = $3,
+    commit_document_update(pool, document_id, async move |tx| {
+        sqlx::query(
+            "UPDATE knowledge_documents SET parse_status = $2, pending_subtasks_count = $3,
                 updated_at = now() WHERE id = $1",
-    )
-    .bind(document_id)
-    .bind(status)
-    .bind(pending_subtasks_count)
-    .execute(&mut *tx)
-    .await?;
-    crate::workflow::record_document_change(&mut tx, document_id, before).await?;
-    tx.commit().await?;
-    Ok(())
+        )
+        .bind(document_id)
+        .bind(status)
+        .bind(pending_subtasks_count)
+        .execute(&mut **tx)
+        .await?;
+        Ok(())
+    })
+    .await
 }
 
 pub async fn set_summary_status(
@@ -465,18 +478,17 @@ pub async fn set_summary_status(
     document_id: Uuid,
     status: crate::SummaryStatus,
 ) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    let before = crate::workflow::capture_document_state(&mut tx, document_id).await?;
-    sqlx::query(
-        "UPDATE knowledge_documents SET summary_status = $2, updated_at = now() WHERE id = $1",
-    )
-    .bind(document_id)
-    .bind(status)
-    .execute(&mut *tx)
-    .await?;
-    crate::workflow::record_document_change(&mut tx, document_id, before).await?;
-    tx.commit().await?;
-    Ok(())
+    commit_document_update(pool, document_id, async move |tx| {
+        sqlx::query(
+            "UPDATE knowledge_documents SET summary_status = $2, updated_at = now() WHERE id = $1",
+        )
+        .bind(document_id)
+        .bind(status)
+        .execute(&mut **tx)
+        .await?;
+        Ok(())
+    })
+    .await
 }
 
 pub async fn set_parse_status(
@@ -485,19 +497,18 @@ pub async fn set_parse_status(
     status: crate::ParseStatus,
     error_message: &str,
 ) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    let before = crate::workflow::capture_document_state(&mut tx, document_id).await?;
-    sqlx::query(
-        "UPDATE knowledge_documents SET parse_status = $2, error_message = $3, updated_at = now() WHERE id = $1",
-    )
+    commit_document_update(pool, document_id, async move |tx| {
+        sqlx::query(
+            "UPDATE knowledge_documents SET parse_status = $2, error_message = $3, updated_at = now() WHERE id = $1",
+        )
         .bind(document_id)
         .bind(status)
         .bind(error_message)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
-    crate::workflow::record_document_change(&mut tx, document_id, before).await?;
-    tx.commit().await?;
-    Ok(())
+        Ok(())
+    })
+    .await
 }
 
 /// Spec 3.2: flip to `processing` only from an explicit source-state whitelist.
@@ -507,20 +518,19 @@ pub async fn set_parse_status(
 /// `housekeep_documents` (resets them to `failed`), hence `failed` — not
 /// `finalizing` — is the legal re-entry state here.
 pub async fn try_set_processing(pool: &PgPool, document_id: Uuid) -> Result<bool, sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    let before = crate::workflow::capture_document_state(&mut tx, document_id).await?;
-    let n = sqlx::query(
-        "UPDATE knowledge_documents SET parse_status = 'processing', error_message = '', updated_at = now()
+    commit_document_update(pool, document_id, async move |tx| {
+        let n = sqlx::query(
+            "UPDATE knowledge_documents SET parse_status = 'processing', error_message = '', updated_at = now()
          WHERE id = $1
            AND parse_status IN ('pending', 'failed')",
-    )
-    .bind(document_id)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
-    crate::workflow::record_document_change(&mut tx, document_id, before).await?;
-    tx.commit().await?;
-    Ok(n > 0)
+        )
+        .bind(document_id)
+        .execute(&mut **tx)
+        .await?
+        .rows_affected();
+        Ok(n > 0)
+    })
+    .await
 }
 
 pub async fn document_parse_status(
@@ -534,10 +544,9 @@ pub async fn document_parse_status(
 }
 
 pub async fn mark_reparse_queued(pool: &PgPool, document_id: Uuid) -> Result<i32, sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    let before = crate::workflow::capture_document_state(&mut tx, document_id).await?;
-    let attempt = sqlx::query_scalar(
-        "UPDATE knowledge_documents SET
+    commit_document_update(pool, document_id, async move |tx| {
+        sqlx::query_scalar(
+            "UPDATE knowledge_documents SET
             attempt = CASE
                 WHEN parse_status='pending' AND enable_status='disabled' THEN attempt
                 ELSE attempt+1
@@ -550,13 +559,12 @@ pub async fn mark_reparse_queued(pool: &PgPool, document_id: Uuid) -> Result<i32
             updated_at = now()
          WHERE id = $1 AND deleted_at IS NULL AND parse_status NOT IN ('deleting','deleted')
          RETURNING attempt",
-    )
-    .bind(document_id)
-    .fetch_one(&mut *tx)
-    .await?;
-    crate::workflow::record_document_change(&mut tx, document_id, before).await?;
-    tx.commit().await?;
-    Ok(attempt)
+        )
+        .bind(document_id)
+        .fetch_one(&mut **tx)
+        .await
+    })
+    .await
 }
 
 pub async fn cancel_active_docs_for_versions(
@@ -691,10 +699,9 @@ pub async fn set_document_description(
 }
 
 pub async fn bump_document_attempt(pool: &PgPool, document_id: Uuid) -> Result<i32, sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    let before = crate::workflow::capture_document_state(&mut tx, document_id).await?;
-    let n: i32 = sqlx::query_scalar(
-        "UPDATE knowledge_documents SET
+    commit_document_update(pool, document_id, async move |tx| {
+        sqlx::query_scalar(
+            "UPDATE knowledge_documents SET
             attempt = attempt + 1,
             parse_status = 'pending',
             enable_status = 'disabled',
@@ -704,13 +711,12 @@ pub async fn bump_document_attempt(pool: &PgPool, document_id: Uuid) -> Result<i
             updated_at = now()
          WHERE id = $1 AND deleted_at IS NULL AND parse_status NOT IN ('deleting','deleted')
          RETURNING attempt",
-    )
-    .bind(document_id)
-    .fetch_one(&mut *tx)
-    .await?;
-    crate::workflow::record_document_change(&mut tx, document_id, before).await?;
-    tx.commit().await?;
-    Ok(n)
+        )
+        .bind(document_id)
+        .fetch_one(&mut **tx)
+        .await
+    })
+    .await
 }
 
 /// Tombstone-only cleanup. No queue envelope may turn this into a live
