@@ -19,6 +19,24 @@ fn resolve_chat_model(model_id: &str) -> String {
     }
 }
 
+/// Model and base URL for one live completion.
+/// `None` stays local: the base URL is empty or the resolved model is
+/// `stub-chat`. Callers read the API key only after this returns `Some`.
+struct ConfiguredChat {
+    model: String,
+    base_url: String,
+}
+
+fn configured_chat(model_id: &str) -> Option<ConfiguredChat> {
+    let base_url = platform::chat_base_url();
+    let model = resolve_chat_model(model_id);
+    if base_url.is_empty() || model == "stub-chat" {
+        None
+    } else {
+        Some(ConfiguredChat { model, base_url })
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ChatMessage {
     pub role: String,
@@ -196,6 +214,24 @@ fn stub_chat_turn(user: &str) -> crate::models::ChatTurn {
     }
 }
 
+fn last_json_user(messages: &[serde_json::Value]) -> &str {
+    messages
+        .iter()
+        .rev()
+        .find(|message| message.get("role").and_then(|role| role.as_str()) == Some("user"))
+        .and_then(|message| message.get("content").and_then(|content| content.as_str()))
+        .unwrap_or("")
+}
+
+fn last_chat_user(messages: &[ChatMessage]) -> &str {
+    messages
+        .iter()
+        .rev()
+        .find(|message| message.role == "user")
+        .map(|message| message.content.as_str())
+        .unwrap_or("")
+}
+
 /// One cancellation-safe async transport attempt with no hidden retry or
 /// response-format fallback. Agent orchestrators own the complete physical-call
 /// budget around this function.
@@ -207,13 +243,11 @@ pub async fn chat_complete_turn_with_format_once_async(
     timeout: std::time::Duration,
     response_format: Option<&serde_json::Value>,
 ) -> Result<crate::models::ChatTurn, String> {
-    let base = platform::chat_base_url();
-    let model = resolve_chat_model(model_id);
-    if base.is_empty() || model == "stub-chat" {
+    let Some(chat) = configured_chat(model_id) else {
         return Ok(stub_chat_turn(user));
-    }
+    };
     let body = chat_turn_body(
-        &model,
+        &chat.model,
         max_tokens,
         json!([
             {"role": "system", "content": system},
@@ -223,7 +257,7 @@ pub async fn chat_complete_turn_with_format_once_async(
         response_format,
     );
     crate::models::chat_sse_turn_once_async(
-        &completions_url(&base),
+        &completions_url(&chat.base_url),
         &platform::chat_api_key(),
         body,
         timeout,
@@ -311,21 +345,13 @@ fn chat_tools_turn_inner(
     response_format: Option<&serde_json::Value>,
     retry_transport: bool,
 ) -> Result<crate::models::ChatTurn, String> {
-    let base = platform::chat_base_url();
-    let model = resolve_chat_model(model_id);
-    if base.is_empty() || model == "stub-chat" {
-        let last = messages
-            .iter()
-            .rev()
-            .find(|m| m.get("role").and_then(|v| v.as_str()) == Some("user"))
-            .and_then(|m| m.get("content").and_then(|v| v.as_str()))
-            .unwrap_or("");
-        return Ok(stub_chat_turn(last));
-    }
+    let Some(chat) = configured_chat(model_id) else {
+        return Ok(stub_chat_turn(last_json_user(messages)));
+    };
     let key = platform::chat_api_key();
-    let url = completions_url(&base);
+    let url = completions_url(&chat.base_url);
     let body = chat_turn_body(
-        &model,
+        &chat.model,
         max_tokens,
         json!(messages),
         Some(tools),
@@ -402,21 +428,13 @@ fn chat_messages_inner(
     model_id: &str,
     max_tokens: u32,
 ) -> Result<String, String> {
-    let base = platform::chat_base_url();
-    let model = resolve_chat_model(model_id);
-    if base.is_empty() || model == "stub-chat" {
-        let last = messages
-            .iter()
-            .rev()
-            .find(|m| m.role == "user")
-            .map(|m| m.content.as_str())
-            .unwrap_or("");
-        return Ok(stub_complete(last));
-    }
+    let Some(chat) = configured_chat(model_id) else {
+        return Ok(stub_complete(last_chat_user(messages)));
+    };
     let key = platform::chat_api_key();
-    let url = completions_url(&base);
+    let url = completions_url(&chat.base_url);
     let body = json!({
-        "model": model,
+        "model": chat.model,
         "temperature": 0.3,
         "max_tokens": max_tokens,
         "messages": messages
