@@ -229,38 +229,22 @@ pub(crate) fn split_for_index(
     let result = strategy::split_parent_child_with_budget(markdown, parent_cfg, child_cfg, budget);
     let mut parent_ids = Vec::new();
     let mut out = Vec::new();
-    for p in result.parents {
-        let id = Uuid::new_v4();
-        parent_ids.push(id);
-        out.push(Chunk {
-            id,
-            document_id,
-            product_version_id: version_id,
-            chunk_type: "parent_text".into(),
-            content: p.content,
-            context_header: p.context_header,
-            start_at: p.start as i32,
-            end_at: p.end as i32,
-            parent_chunk_id: None,
-            generated_questions: Vec::new(),
-            source_locator: None,
-        });
+    for piece in result.parents {
+        let parent = chunk_from_piece(version_id, document_id, "parent_text", piece, None);
+        parent_ids.push(parent.id);
+        out.push(parent);
     }
-    for c in result.children {
-        let parent_chunk_id = c.parent_index.and_then(|i| parent_ids.get(i).copied());
-        out.push(Chunk {
-            id: Uuid::new_v4(),
+    for child in result.children {
+        let parent_chunk_id = child
+            .parent_index
+            .and_then(|index| parent_ids.get(index).copied());
+        out.push(chunk_from_piece(
+            version_id,
             document_id,
-            product_version_id: version_id,
-            chunk_type: "text".into(),
-            content: c.chunk.content,
-            context_header: c.chunk.context_header,
-            start_at: c.chunk.start as i32,
-            end_at: c.chunk.end as i32,
+            "text",
+            child.chunk,
             parent_chunk_id,
-            generated_questions: Vec::new(),
-            source_locator: None,
-        });
+        ));
     }
     out
 }
@@ -542,20 +526,31 @@ pub(crate) fn split_passages(
 
 fn to_domain(raw: Vec<TextChunk>, version_id: Uuid, document_id: Uuid) -> Vec<Chunk> {
     raw.into_iter()
-        .map(|c| Chunk {
-            id: Uuid::new_v4(),
-            document_id,
-            product_version_id: version_id,
-            chunk_type: "text".into(),
-            content: c.content,
-            context_header: c.context_header,
-            start_at: c.start as i32,
-            end_at: c.end as i32,
-            parent_chunk_id: None,
-            generated_questions: Vec::new(),
-            source_locator: None,
-        })
+        .map(|piece| chunk_from_piece(version_id, document_id, "text", piece, None))
         .collect()
+}
+
+/// Stored chunk for one splitter piece. A child names its parent; other pieces do not.
+fn chunk_from_piece(
+    version_id: Uuid,
+    document_id: Uuid,
+    chunk_type: &str,
+    piece: TextChunk,
+    parent_chunk_id: Option<Uuid>,
+) -> Chunk {
+    Chunk {
+        id: Uuid::new_v4(),
+        document_id,
+        product_version_id: version_id,
+        chunk_type: chunk_type.into(),
+        content: piece.content,
+        context_header: piece.context_header,
+        start_at: piece.start as i32,
+        end_at: piece.end as i32,
+        parent_chunk_id,
+        generated_questions: Vec::new(),
+        source_locator: None,
+    }
 }
 
 #[cfg(test)]
