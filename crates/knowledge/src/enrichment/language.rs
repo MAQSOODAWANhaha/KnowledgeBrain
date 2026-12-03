@@ -60,6 +60,15 @@ pub fn language_for_document_parts(
     {
         return normalize_language_tag(tag);
     }
+    infer_output_language(&document_language_sample(title, chunks))
+}
+
+/// Title, plus text and OCR when that title has fewer than 12 Han characters.
+/// Extra chunks stop once the sample is longer than 6000 bytes.
+fn document_language_sample(
+    title: &str,
+    chunks: &std::collections::HashMap<uuid::Uuid, crate::Chunk>,
+) -> String {
     let mut sample = String::new();
     sample.push_str(title);
     sample.push('\n');
@@ -71,7 +80,7 @@ pub fn language_for_document_parts(
     {
         for chunk in chunks
             .values()
-            .filter(|c| matches!(c.chunk_type.as_str(), "text" | "image_ocr"))
+            .filter(|chunk| matches!(chunk.chunk_type.as_str(), "text" | "image_ocr"))
         {
             sample.push_str(&chunk.content);
             sample.push('\n');
@@ -80,7 +89,7 @@ pub fn language_for_document_parts(
             }
         }
     }
-    infer_output_language(&sample)
+    sample
 }
 
 #[cfg(test)]
