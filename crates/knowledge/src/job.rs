@@ -1,8 +1,8 @@
 //! Document-scoped working set for enrichment/graph jobs. Not the process catalog.
 
 use crate::{
-    Chunk, ChunkEmbedding, DeadLetter, Document, GraphNode, GraphRelation, Job, ParseStatus,
-    ProductVersion, WikiFolder, WikiPage, WikiPendingOp,
+    Chunk, ChunkEmbedding, DeadLetter, Document, GraphNode, GraphRelation, Job, ProductVersion,
+    WikiFolder, WikiPage, WikiPendingOp,
 };
 use chrono::{DateTime, Utc};
 use sqlx::{PgPool, Row};
@@ -98,14 +98,7 @@ impl DocJob {
     }
 
     pub fn finalize_subtask(&mut self) {
-        if self.document.pending_subtasks_count > 0 {
-            self.document.pending_subtasks_count -= 1;
-        }
-        if self.document.parse_status == ParseStatus::Finalizing
-            && self.document.pending_subtasks_count == 0
-        {
-            self.document.parse_status = ParseStatus::Completed;
-        }
+        self.document.settle_finished_subtask();
     }
 }
 
@@ -155,14 +148,8 @@ impl WikiJob {
     }
 
     pub fn finalize_subtask(&mut self, doc_id: Uuid) {
-        let Some(d) = self.documents.get_mut(&doc_id) else {
-            return;
-        };
-        if d.pending_subtasks_count > 0 {
-            d.pending_subtasks_count -= 1;
-        }
-        if d.parse_status == ParseStatus::Finalizing && d.pending_subtasks_count == 0 {
-            d.parse_status = ParseStatus::Completed;
+        if let Some(document) = self.documents.get_mut(&doc_id) {
+            document.settle_finished_subtask();
         }
     }
 

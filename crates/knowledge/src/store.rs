@@ -234,6 +234,16 @@ impl Document {
             index_ready: false,
         }
     }
+
+    /// One derived job finished. A finalizing document with nothing left is complete.
+    pub fn settle_finished_subtask(&mut self) {
+        if self.pending_subtasks_count > 0 {
+            self.pending_subtasks_count -= 1;
+        }
+        if self.parse_status == ParseStatus::Finalizing && self.pending_subtasks_count == 0 {
+            self.parse_status = ParseStatus::Completed;
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
