@@ -518,24 +518,70 @@ pub struct RenderSource {
     pub generation: i32,
 }
 
+/// Source rendering pinned by an index-copy clone, plus the target document
+/// hash and kind that copy is checked against.
+struct PinnedRenderSource {
+    source: sqlx::types::Json<RenderSource>,
+    content_sha256: String,
+    document_kind: String,
+}
+
+/// Copy a pinned source rendering into this generation.
+/// No pin is success: ordinary documents have nothing to copy.
+/// `false` means the pin exists but the rendering cannot be copied.
 pub(crate) async fn materialize_rendering(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     document_id: Uuid,
     attempt: i32,
 ) -> Result<bool, String> {
-    let pinned: Option<(sqlx::types::Json<RenderSource>,String,String)> = sqlx::query_as(
-        "SELECT o.payload->'render_source', d.content_sha256, d.document_kind
-         FROM knowledge_job_outbox o JOIN knowledge_documents d ON d.id=o.document_id
-         WHERE o.document_id=$1 AND o.attempt=$2 AND o.job_key='postprocess' AND o.payload ? 'render_source'")
-        .bind(document_id).bind(attempt).fetch_optional(&mut **tx).await.map_err(|e|e.to_string())?;
-    let Some((source, digest, kind)) = pinned else {
+    let Some(pinned) = pinned_render_source(tx, document_id, attempt).await? else {
         return Ok(true);
     };
+    let PinnedRenderSource {
+        source,
+        content_sha256,
+        document_kind,
+    } = pinned;
     tokio::task::spawn_blocking(move || {
-        copy_rendering(&digest, source.0, document_id, attempt, &kind)
+        copy_rendering(
+            &content_sha256,
+            source.0,
+            document_id,
+            attempt,
+            &document_kind,
+        )
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|error| error.to_string())?
+}
+
+/// The postprocess outbox pins `render_source` only for an index-copy clone.
+async fn pinned_render_source(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    document_id: Uuid,
+    attempt: i32,
+) -> Result<Option<PinnedRenderSource>, String> {
+    let row: Option<(sqlx::types::Json<RenderSource>, String, String)> = sqlx::query_as(
+        "SELECT o.payload->'render_source', d.content_sha256, d.document_kind
+         FROM knowledge_job_outbox o
+         JOIN knowledge_documents d ON d.id = o.document_id
+         WHERE o.document_id = $1
+           AND o.attempt = $2
+           AND o.job_key = 'postprocess'
+           AND o.payload ? 'render_source'",
+    )
+    .bind(document_id)
+    .bind(attempt)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|error| error.to_string())?;
+    Ok(row.map(
+        |(source, content_sha256, document_kind)| PinnedRenderSource {
+            source,
+            content_sha256,
+            document_kind,
+        },
+    ))
 }
 
 /// Read both inputs before writing either target. A legacy missing rendering
