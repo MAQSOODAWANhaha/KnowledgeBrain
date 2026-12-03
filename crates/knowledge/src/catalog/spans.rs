@@ -11,6 +11,21 @@ async fn lock_span_document(
         .bind(document_id).bind(attempt).fetch_optional(conn).await?.is_some())
 }
 
+/// Lock the live document for this attempt before a span write.
+/// A missing, aborted, or other-attempt document is `None`: the caller writes nothing.
+async fn begin_span_document(
+    pool: &PgPool,
+    document_id: Uuid,
+    attempt: i32,
+) -> Result<Option<sqlx::Transaction<'_, sqlx::Postgres>>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    if lock_span_document(&mut tx, document_id, attempt).await? {
+        Ok(Some(tx))
+    } else {
+        Ok(None)
+    }
+}
+
 pub(crate) fn span_kind(name: &str) -> &'static str {
     match name {
         "document_processing" => "root",
@@ -52,10 +67,9 @@ pub async fn open_attempt(
     )
     .await?;
     let root = lookup_span_id(pool, document_id, attempt, "document_processing").await?;
-    let mut tx = pool.begin().await?;
-    if !lock_span_document(&mut tx, document_id, attempt).await? {
+    let Some(mut tx) = begin_span_document(pool, document_id, attempt).await? else {
         return Ok(());
-    }
+    };
     for name in [
         "docreader",
         "chunking",
@@ -99,10 +113,9 @@ pub async fn start_span(
     } else {
         None
     };
-    let mut tx = pool.begin().await?;
-    if !lock_span_document(&mut tx, document_id, attempt).await? {
+    let Some(mut tx) = begin_span_document(pool, document_id, attempt).await? else {
         return Ok(());
-    }
+    };
     let kind = span_kind(name);
     sqlx::query(
         "INSERT INTO knowledge_document_processing_spans
@@ -153,10 +166,9 @@ pub async fn finish_span(
     } else {
         None
     };
-    let mut tx = pool.begin().await?;
-    if !lock_span_document(&mut tx, document_id, attempt).await? {
+    let Some(mut tx) = begin_span_document(pool, document_id, attempt).await? else {
         return Ok(());
-    }
+    };
     let n = sqlx::query(
         "UPDATE knowledge_document_processing_spans SET
             status = $4,
@@ -202,10 +214,9 @@ pub async fn skip_span(
         None,
     )
     .await?;
-    let mut tx = pool.begin().await?;
-    if !lock_span_document(&mut tx, document_id, attempt).await? {
+    let Some(mut tx) = begin_span_document(pool, document_id, attempt).await? else {
         return Ok(());
-    }
+    };
     sqlx::query(
         "UPDATE knowledge_document_processing_spans SET
             status = 'skipped',
@@ -239,10 +250,9 @@ pub async fn cancel_dependent_stages(
     if deps.is_empty() {
         return Ok(());
     }
-    let mut tx = pool.begin().await?;
-    if !lock_span_document(&mut tx, document_id, attempt).await? {
+    let Some(mut tx) = begin_span_document(pool, document_id, attempt).await? else {
         return Ok(());
-    }
+    };
     let names: Vec<String> = deps.iter().map(|s| (*s).to_string()).collect();
     sqlx::query(
         "UPDATE knowledge_document_processing_spans SET
@@ -271,10 +281,9 @@ pub async fn upsert_span(
     status: crate::SpanStatus,
     output: Option<serde_json::Value>,
 ) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    if !lock_span_document(&mut tx, document_id, attempt).await? {
+    let Some(mut tx) = begin_span_document(pool, document_id, attempt).await? else {
         return Ok(());
-    }
+    };
     upsert_span_in_tx(&mut tx, document_id, attempt, name, status, output).await?;
     tx.commit().await
 }
