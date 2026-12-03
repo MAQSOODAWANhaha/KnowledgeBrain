@@ -26,6 +26,29 @@ pub struct PgSearchHit {
     pub evidence: super::SearchEvidence,
 }
 
+/// Byte index of the span inside stored content.
+/// Only a text chunk with locations has a quote. The span is the character
+/// suffix `end_at - start_at`; a longer string keeps that prefix out of the quote.
+fn text_quote_start_byte(
+    content: &str,
+    chunk_type: &str,
+    start_at: i32,
+    end_at: i32,
+    has_locations: bool,
+) -> Option<usize> {
+    if !has_locations || !matches!(chunk_type, "text" | "parent_text") {
+        return None;
+    }
+    let span = usize::try_from(end_at.checked_sub(start_at)?).ok()?;
+    let skip = content.chars().count().checked_sub(span)?;
+    content.char_indices().nth(skip).map(|(index, _)| index)
+}
+
+/// Text is usable as written. OCR is usable only when an image link is bound.
+fn evidence_is_usable(chunk_type: &str, bound_image: bool) -> bool {
+    matches!(chunk_type, "text" | "parent_text") || (chunk_type == "image_ocr" && bound_image)
+}
+
 pub(crate) fn pg_hit_from_row(r: &sqlx::postgres::PgRow) -> Result<PgSearchHit, sqlx::Error> {
     let content: String = r.try_get("content")?;
     let chunk_type: String = r.try_get("chunk_type")?;
@@ -35,18 +58,15 @@ pub(crate) fn pg_hit_from_row(r: &sqlx::postgres::PgRow) -> Result<PgSearchHit, 
         .try_get::<Option<sqlx::types::Json<Vec<serde_json::Value>>>, _>("evidence_locations")?
         .map(|v| v.0)
         .unwrap_or_default();
-    let quote_start_byte =
-        if !locations.is_empty() && matches!(chunk_type.as_str(), "text" | "parent_text") {
-            end_at
-                .checked_sub(start_at)
-                .and_then(|length| usize::try_from(length).ok())
-                .and_then(|length| content.chars().count().checked_sub(length))
-                .and_then(|skip| content.char_indices().nth(skip).map(|(i, _)| i))
-        } else {
-            None
-        };
-    let usable = matches!(chunk_type.as_str(), "text" | "parent_text")
-        || (chunk_type == "image_ocr" && r.try_get::<bool, _>("bound_image")?);
+    let quote_start_byte = text_quote_start_byte(
+        &content,
+        &chunk_type,
+        start_at,
+        end_at,
+        !locations.is_empty(),
+    );
+    let bound_image = chunk_type == "image_ocr" && r.try_get::<bool, _>("bound_image")?;
+    let usable = evidence_is_usable(&chunk_type, bound_image);
     Ok(PgSearchHit {
         chunk_id: r.try_get("chunk_id")?,
         content,
