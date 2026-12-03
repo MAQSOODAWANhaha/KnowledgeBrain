@@ -124,6 +124,9 @@ pub async fn pending(
         .bind(document_id).bind(attempt).bind(key).fetch_one(pool).await.map_err(|e|e.to_string())
 }
 
+/// Record one job receipt, then settle the generation that receipt finishes.
+/// A duplicate receipt changes nothing. The last image receipt closes the
+/// multimodal span and queues postprocess.
 pub(crate) async fn complete_tx(
     tx: &mut Transaction<'_, Postgres>,
     document_id: Uuid,
@@ -131,26 +134,160 @@ pub(crate) async fn complete_tx(
     key: &str,
 ) -> Result<bool, sqlx::Error> {
     let before = capture_document_state(tx, document_id).await?;
-    let fresh=sqlx::query("INSERT INTO knowledge_job_receipts(document_id,attempt,job_key) VALUES($1,$2,$3) ON CONFLICT DO NOTHING")
-        .bind(document_id).bind(attempt).bind(key).execute(&mut **tx).await?.rows_affected()==1;
-    if !fresh {
+    if !insert_job_receipt(tx, document_id, attempt, key).await? {
         return Ok(false);
     }
-    sqlx::query("UPDATE knowledge_job_outbox SET state='complete',last_error=NULL WHERE document_id=$1 AND attempt=$2 AND job_key=$3")
-        .bind(document_id).bind(attempt).bind(key).execute(&mut **tx).await?;
+    mark_outbox_complete(tx, document_id, attempt, key).await?;
     if key.starts_with("image:") {
-        sqlx::query("UPDATE knowledge_document_processing_spans SET status='done',finished_at=now(),duration_ms=(EXTRACT(EPOCH FROM (now()-COALESCE(started_at,now())))*1000)::bigint WHERE document_id=$1 AND attempt=$2 AND name='multimodal' AND NOT EXISTS(SELECT 1 FROM knowledge_job_outbox WHERE document_id=$1 AND attempt=$2 AND payload->>'kind'='image' AND state<>'complete')")
-            .bind(document_id).bind(attempt).execute(&mut **tx).await?;
-        sqlx::query("INSERT INTO knowledge_job_outbox(document_id,product_version_id,attempt,job_key,payload) SELECT id,product_version_id,attempt,'postprocess','{\"kind\":\"postprocess\",\"clone_keep\":false}'::jsonb FROM knowledge_documents WHERE id=$1 AND attempt=$2 AND NOT EXISTS(SELECT 1 FROM knowledge_job_outbox WHERE document_id=$1 AND attempt=$2 AND payload->>'kind'='image' AND state<>'complete') ON CONFLICT DO NOTHING")
-            .bind(document_id).bind(attempt).execute(&mut **tx).await?;
+        settle_finished_image_lane(tx, document_id, attempt).await?;
     }
     // Derive the counter from durable obligations, never blind DECR on delivery.
-    sqlx::query("UPDATE knowledge_documents SET pending_subtasks_count=(SELECT count(*) FROM knowledge_job_outbox WHERE document_id=$1 AND attempt=$2 AND is_derived AND state<>'complete'), updated_at=now() WHERE id=$1 AND attempt=$2")
-        .bind(document_id).bind(attempt).execute(&mut **tx).await?;
-    sqlx::query("UPDATE knowledge_documents SET parse_status='completed',active_generation=$2,index_ready=true,enable_status='enabled',updated_at=now() WHERE id=$1 AND attempt=$2 AND parse_status='finalizing' AND pending_subtasks_count=0 AND summary_status NOT IN ('pending','processing','failed') AND COALESCE(error_message,'')='' ")
-        .bind(document_id).bind(attempt).execute(&mut **tx).await?;
+    recount_derived_obligations(tx, document_id, attempt).await?;
+    publish_idle_finalizing_document(tx, document_id, attempt).await?;
     record_document_change(tx, document_id, before).await?;
     Ok(true)
+}
+
+async fn insert_job_receipt(
+    tx: &mut Transaction<'_, Postgres>,
+    document_id: Uuid,
+    attempt: i32,
+    key: &str,
+) -> Result<bool, sqlx::Error> {
+    let inserted = sqlx::query(
+        "INSERT INTO knowledge_job_receipts (document_id, attempt, job_key)
+         VALUES ($1, $2, $3)
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(document_id)
+    .bind(attempt)
+    .bind(key)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected()
+        == 1;
+    Ok(inserted)
+}
+
+async fn mark_outbox_complete(
+    tx: &mut Transaction<'_, Postgres>,
+    document_id: Uuid,
+    attempt: i32,
+    key: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE knowledge_job_outbox
+            SET state = 'complete', last_error = NULL
+          WHERE document_id = $1 AND attempt = $2 AND job_key = $3",
+    )
+    .bind(document_id)
+    .bind(attempt)
+    .bind(key)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// The last unfinished image job closes multimodal and queues postprocess.
+async fn settle_finished_image_lane(
+    tx: &mut Transaction<'_, Postgres>,
+    document_id: Uuid,
+    attempt: i32,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE knowledge_document_processing_spans
+            SET status = 'done',
+                finished_at = now(),
+                duration_ms = (EXTRACT(EPOCH FROM (now() - COALESCE(started_at, now()))) * 1000)::bigint
+          WHERE document_id = $1
+            AND attempt = $2
+            AND name = 'multimodal'
+            AND NOT EXISTS (
+                SELECT 1 FROM knowledge_job_outbox
+                 WHERE document_id = $1
+                   AND attempt = $2
+                   AND payload->>'kind' = 'image'
+                   AND state <> 'complete'
+            )",
+    )
+    .bind(document_id)
+    .bind(attempt)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO knowledge_job_outbox (
+             document_id, product_version_id, attempt, job_key, payload
+         )
+         SELECT id, product_version_id, attempt, 'postprocess',
+                '{\"kind\":\"postprocess\",\"clone_keep\":false}'::jsonb
+           FROM knowledge_documents
+          WHERE id = $1
+            AND attempt = $2
+            AND NOT EXISTS (
+                SELECT 1 FROM knowledge_job_outbox
+                 WHERE document_id = $1
+                   AND attempt = $2
+                   AND payload->>'kind' = 'image'
+                   AND state <> 'complete'
+            )
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(document_id)
+    .bind(attempt)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+async fn recount_derived_obligations(
+    tx: &mut Transaction<'_, Postgres>,
+    document_id: Uuid,
+    attempt: i32,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE knowledge_documents
+            SET pending_subtasks_count = (
+                    SELECT count(*)
+                      FROM knowledge_job_outbox
+                     WHERE document_id = $1
+                       AND attempt = $2
+                       AND is_derived
+                       AND state <> 'complete'
+                ),
+                updated_at = now()
+          WHERE id = $1 AND attempt = $2",
+    )
+    .bind(document_id)
+    .bind(attempt)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+async fn publish_idle_finalizing_document(
+    tx: &mut Transaction<'_, Postgres>,
+    document_id: Uuid,
+    attempt: i32,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE knowledge_documents
+            SET parse_status = 'completed',
+                active_generation = $2,
+                index_ready = true,
+                enable_status = 'enabled',
+                updated_at = now()
+          WHERE id = $1
+            AND attempt = $2
+            AND parse_status = 'finalizing'
+            AND pending_subtasks_count = 0
+            AND summary_status NOT IN ('pending', 'processing', 'failed')
+            AND COALESCE(error_message, '') = ''",
+    )
+    .bind(document_id)
+    .bind(attempt)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 pub async fn begin_postprocess(
