@@ -513,6 +513,20 @@ async fn write_embedding_rows(
     Ok(())
 }
 
+/// Embeddings stored for these chunks, in map order.
+/// An embedding for any other chunk stays out of the append.
+pub(crate) fn embeddings_for_chunks(
+    embeddings: &std::collections::HashMap<Uuid, crate::ChunkEmbedding>,
+    chunks: &[crate::Chunk],
+) -> Vec<crate::ChunkEmbedding> {
+    let ids: std::collections::HashSet<_> = chunks.iter().map(|chunk| chunk.id).collect();
+    embeddings
+        .values()
+        .filter(|embedding| ids.contains(&embedding.chunk_id))
+        .cloned()
+        .collect()
+}
+
 /// Chunk upsert + artifact registration + embeddings inside `tx`.
 pub(crate) async fn append_document_chunks_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,

@@ -318,12 +318,7 @@ pub async fn persist_summary_maps(
         .filter(|c| c.document_id == document_id && c.chunk_type == "summary")
         .cloned()
         .collect();
-    let ids: std::collections::HashSet<_> = chunks.iter().map(|c| c.id).collect();
-    let embeddings: Vec<_> = embeddings
-        .values()
-        .filter(|e| ids.contains(&e.chunk_id))
-        .cloned()
-        .collect();
+    let embeddings = super::chunks::embeddings_for_chunks(embeddings, &chunks);
     append_document_chunks(pool, &chunks, &embeddings).await
 }
 
@@ -408,12 +403,7 @@ async fn append_new_question_chunks(
         })
         .cloned()
         .collect();
-    let ids: std::collections::HashSet<_> = questions.iter().map(|chunk| chunk.id).collect();
-    let embeddings: Vec<_> = embeddings
-        .values()
-        .filter(|embedding| ids.contains(&embedding.chunk_id))
-        .cloned()
-        .collect();
+    let embeddings = super::chunks::embeddings_for_chunks(embeddings, &questions);
     append_document_chunks(pool, &questions, &embeddings).await
 }
 

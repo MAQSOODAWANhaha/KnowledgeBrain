@@ -472,13 +472,7 @@ async fn chunk_commit_rows(
         .filter(|chunk| chunk_in_commit(chunk, document_id, commit))
         .cloned()
         .collect();
-    let ids: std::collections::HashSet<_> = chunks.iter().map(|chunk| chunk.id).collect();
-    let embeddings: Vec<_> = job
-        .embeddings
-        .values()
-        .filter(|embedding| ids.contains(&embedding.chunk_id))
-        .cloned()
-        .collect();
+    let embeddings = crate::catalog::chunks::embeddings_for_chunks(&job.embeddings, &chunks);
     let images = crate::catalog::chunks::prepare_image_artifacts(
         &chunks,
         crate::catalog::chunks::ArtifactMode::Strict,
