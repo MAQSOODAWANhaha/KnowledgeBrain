@@ -76,15 +76,12 @@ fn is_german_umlaut(r: char) -> bool {
 }
 
 fn has_german_words(s: &str) -> bool {
-    let sample = byte_prefix(s, 512);
-    for w in [
+    let sample = byte_prefix(s, 512).to_ascii_lowercase();
+    [
         " der ", " die ", " das ", " und ", " ist ", " nicht ", " mit ", " auf ",
-    ] {
-        if contains_lower(sample, w) {
-            return true;
-        }
-    }
-    false
+    ]
+    .iter()
+    .any(|word| sample.contains(word))
 }
 
 pub(crate) fn byte_prefix(s: &str, max_bytes: usize) -> &str {
@@ -96,31 +93,6 @@ pub(crate) fn byte_prefix(s: &str, max_bytes: usize) -> &str {
         end -= 1;
     }
     &s[..end]
-}
-
-fn contains_lower(haystack: &str, needle: &str) -> bool {
-    if haystack.len() < needle.len() {
-        return false;
-    }
-    let hbytes = haystack.as_bytes();
-    let nbytes = needle.as_bytes();
-    for i in 0..=hbytes.len().saturating_sub(nbytes.len()) {
-        let mut ok = true;
-        for j in 0..nbytes.len() {
-            let mut h = hbytes[i + j];
-            if h.is_ascii_uppercase() {
-                h += b'a' - b'A';
-            }
-            if h != nbytes[j] {
-                ok = false;
-                break;
-            }
-        }
-        if ok {
-            return true;
-        }
-    }
-    false
 }
 
 #[cfg(test)]
