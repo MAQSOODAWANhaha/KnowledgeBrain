@@ -1386,14 +1386,27 @@ fn plan_and_apply_taxonomy(store: &mut WikiJob, version_id: Uuid, slugs: &[(Stri
     if items.is_empty() {
         return;
     }
-    let model = version_wiki_model(store, version_id);
     let item_texts = items
         .iter()
         .map(|item| (item.title.clone(), item.about.clone()))
         .collect::<Vec<_>>();
     let selected = select_relevant_folders(&pool, &item_texts);
-    let tree = folder_tree_listing(&selected);
-    let block = taxonomy_subject_block(&items);
+    let mut planned = request_taxonomy_paths(store, version_id, &selected, &items);
+    for item in items {
+        place_taxonomy_item(store, version_id, item, &mut planned, &selected);
+    }
+}
+
+/// Model folder paths keyed by slug. A missing or empty reply plans nothing.
+fn request_taxonomy_paths(
+    store: &WikiJob,
+    version_id: Uuid,
+    selected: &[Vec<String>],
+    items: &[TaxonomySubject],
+) -> std::collections::HashMap<String, Vec<String>> {
+    let model = version_wiki_model(store, version_id);
+    let tree = folder_tree_listing(selected);
+    let block = taxonomy_subject_block(items);
     let raw = crate::enrichment::chat_complete(
         r#"Assign each wiki item a directory path. JSON only:
 {"assignments":[{"slug":"entity/x","path":["Entities","Hardware"]}]}
@@ -1402,19 +1415,28 @@ Reuse existing folders when they fit. Max 3 levels. Do not invent facts."#,
         &model,
     )
     .unwrap_or_default();
-    let mut planned = parse_taxonomy_assignments(&raw);
-    for item in items {
-        let path = planned
-            .remove(&item.slug)
-            .filter(|path| !path.is_empty())
-            .unwrap_or_else(|| fallback_path(&item.page_type, &item.title, &selected));
-        let folder_id = ensure_folder_path(store, version_id, &path);
-        if let Some(page) = store.wiki.get_mut(&(version_id, item.slug))
-            && (page.category_path.is_empty() || page.folder_id.is_none())
-        {
-            page.category_path = path;
-            page.folder_id = folder_id;
-        }
+    parse_taxonomy_assignments(&raw)
+}
+
+/// A non-empty planned path wins. Otherwise the page type and title pick a fallback.
+/// A page that already has both a category and a folder is left alone.
+fn place_taxonomy_item(
+    store: &mut WikiJob,
+    version_id: Uuid,
+    item: TaxonomySubject,
+    planned: &mut std::collections::HashMap<String, Vec<String>>,
+    selected: &[Vec<String>],
+) {
+    let path = planned
+        .remove(&item.slug)
+        .filter(|path| !path.is_empty())
+        .unwrap_or_else(|| fallback_path(&item.page_type, &item.title, selected));
+    let folder_id = ensure_folder_path(store, version_id, &path);
+    if let Some(page) = store.wiki.get_mut(&(version_id, item.slug))
+        && (page.category_path.is_empty() || page.folder_id.is_none())
+    {
+        page.category_path = path;
+        page.folder_id = folder_id;
     }
 }
 
