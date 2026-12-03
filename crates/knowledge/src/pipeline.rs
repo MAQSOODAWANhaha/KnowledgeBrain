@@ -393,6 +393,38 @@ async fn load_wiki_job(pool: &PgPool, version_id: Uuid) -> Result<crate::WikiJob
     Ok(job)
 }
 
+/// Mapping skips a document id that is not in the working set. A missing row is
+/// a placeholder whose id is the requested document, not a freshly generated one.
+fn ensure_wiki_document(job: &mut crate::WikiJob, version_id: Uuid, document_id: Uuid) {
+    job.documents.entry(document_id).or_insert_with(|| {
+        let mut document = crate::Document::new(
+            version_id,
+            document_id.to_string(),
+            "doc.txt".into(),
+            0,
+            String::new(),
+            String::new(),
+        );
+        document.id = document_id;
+        document
+    });
+}
+
+/// A retried ingest retracts the previous pages first. That retract writes a
+/// tombstone which would skip the new ingest, so the tombstone is removed
+/// before the caller enqueues it.
+fn retract_prior_ingest(
+    job: &mut crate::WikiJob,
+    version_id: Uuid,
+    document_id: Uuid,
+) -> Result<(), String> {
+    crate::wiki::enqueue_retract_on_job(job, version_id, document_id, "");
+    crate::wiki::process_ingest_on_job(job, version_id)?;
+    crate::wiki::process_finalize_on_job(job, version_id)?;
+    job.wiki_tombstones.remove(&(version_id, document_id));
+    Ok(())
+}
+
 async fn run_wiki_ingest_locked(
     pool: &PgPool,
     version_id: Uuid,
@@ -414,25 +446,11 @@ async fn run_wiki_ingest_locked(
         return Err("invalid closed Wiki ingest operation".into());
     }
     let mut job = load_wiki_job(pool, version_id).await?;
-    job.documents.entry(document_id).or_insert_with(|| {
-        let mut document = crate::Document::new(
-            version_id,
-            document_id.to_string(),
-            "doc.txt".into(),
-            0,
-            String::new(),
-            String::new(),
-        );
-        document.id = document_id;
-        document
-    });
+    ensure_wiki_document(&mut job, version_id, document_id);
     let before_pages = job.wiki.clone();
     let before_folders = job.wiki_folders.clone();
     if operation == crate::wiki::OP_INGEST && attempt > 1 {
-        crate::wiki::enqueue_retract_on_job(&mut job, version_id, document_id, "");
-        crate::wiki::process_ingest_on_job(&mut job, version_id)?;
-        crate::wiki::process_finalize_on_job(&mut job, version_id)?;
-        job.wiki_tombstones.remove(&(version_id, document_id));
+        retract_prior_ingest(&mut job, version_id, document_id)?;
     }
     if operation == crate::wiki::OP_RETRACT {
         crate::wiki::enqueue_retract_on_job(&mut job, version_id, document_id, "");
