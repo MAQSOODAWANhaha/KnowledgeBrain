@@ -16,41 +16,61 @@ pub fn linkify_content(content: &str, refs: &[LinkRef], self_slug: &str) -> (Str
     if content.is_empty() || refs.is_empty() {
         return (content.to_string(), false);
     }
-    let mut sorted: Vec<&LinkRef> = refs
-        .iter()
-        .filter(|r| !r.slug.is_empty() && !r.match_text.is_empty() && r.slug != self_slug)
-        .collect();
-    sorted.sort_by(|a, b| {
-        b.match_text
-            .chars()
-            .count()
-            .cmp(&a.match_text.chars().count())
-    });
     let mut out = content.to_string();
     let mut forbidden = compute_forbidden_spans(&out);
-    let mut used: Vec<String> = existing_slugs(&out);
+    let mut used = existing_slugs(&out);
     let mut changed = false;
-    for r in sorted {
-        if used.iter().any(|s| s == &r.slug) {
+    for link in links_longest_first(refs, self_slug) {
+        if used.iter().any(|slug| slug == &link.slug) {
             continue;
         }
-        let Some(pos) = find_first_safe_match(&out, &r.match_text, &forbidden) else {
+        let Some(pos) = find_first_safe_match(&out, &link.match_text, &forbidden) else {
             continue;
         };
-        let replacement = format!("[[{}|{}]]", r.slug, r.match_text);
-        let end = pos + r.match_text.len();
-        out.replace_range(pos..end, &replacement);
-        let delta = replacement.len() as isize - r.match_text.len() as isize;
-        forbidden = shift_spans_after(forbidden, pos, delta);
-        forbidden.push(Span {
-            start: pos,
-            end: pos + replacement.len(),
-        });
-        forbidden.sort_by_key(|s| s.start);
-        used.push(r.slug.clone());
+        forbidden = splice_wiki_link(&mut out, forbidden, link, pos);
+        used.push(link.slug.clone());
         changed = true;
     }
     (out, changed)
+}
+
+/// Longer mention text is linked first so a short name cannot consume part of a longer one.
+fn links_longest_first<'a>(refs: &'a [LinkRef], self_slug: &str) -> Vec<&'a LinkRef> {
+    let mut links: Vec<&LinkRef> = refs
+        .iter()
+        .filter(|link| {
+            !link.slug.is_empty() && !link.match_text.is_empty() && link.slug != self_slug
+        })
+        .collect();
+    links.sort_by(|left, right| {
+        right
+            .match_text
+            .chars()
+            .count()
+            .cmp(&left.match_text.chars().count())
+    });
+    links
+}
+
+/// Replace one mention with `[[slug|text]]`. Later forbidden spans move by the
+/// length delta, and the new link itself becomes forbidden.
+fn splice_wiki_link(
+    content: &mut String,
+    forbidden: Vec<Span>,
+    link: &LinkRef,
+    pos: usize,
+) -> Vec<Span> {
+    let replacement = format!("[[{}|{}]]", link.slug, link.match_text);
+    let end = pos + link.match_text.len();
+    content.replace_range(pos..end, &replacement);
+    let delta = replacement.len() as isize - link.match_text.len() as isize;
+    let mut forbidden = shift_spans_after(forbidden, pos, delta);
+    forbidden.push(Span {
+        start: pos,
+        end: pos + replacement.len(),
+    });
+    forbidden.sort_by_key(|span| span.start);
+    forbidden
 }
 
 fn next_char(s: &str, i: usize) -> usize {
@@ -174,21 +194,27 @@ fn find_first_safe_match(haystack: &str, needle: &str, forbidden: &[Span]) -> Op
         let rel = haystack[start..].find(needle)?;
         let pos = start + rel;
         let end = pos + needle.len();
-        if !haystack.is_char_boundary(pos) || !haystack.is_char_boundary(end) {
-            start = next_char(haystack, pos);
-            continue;
+        if mention_is_safe(haystack, forbidden, pos, end, needs_boundary) {
+            return Some(pos);
         }
-        if span_contains(forbidden, pos, end) {
-            start = next_char(haystack, pos);
-            continue;
-        }
-        if needs_boundary && !has_word_boundary(haystack, pos, end) {
-            start = next_char(haystack, pos);
-            continue;
-        }
-        return Some(pos);
+        start = next_char(haystack, pos);
     }
     None
+}
+
+/// A mention must sit on char boundaries, outside code and existing links, and
+/// on a word boundary when either edge is ASCII.
+fn mention_is_safe(
+    haystack: &str,
+    forbidden: &[Span],
+    pos: usize,
+    end: usize,
+    needs_boundary: bool,
+) -> bool {
+    haystack.is_char_boundary(pos)
+        && haystack.is_char_boundary(end)
+        && !span_contains(forbidden, pos, end)
+        && (!needs_boundary || has_word_boundary(haystack, pos, end))
 }
 
 fn has_ascii_letter_edge(s: &str) -> bool {
