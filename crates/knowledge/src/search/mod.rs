@@ -76,10 +76,13 @@ pub fn per_target_limit(match_count: usize, num_targets: usize) -> usize {
     (total / num_targets.max(1)).max(match_count.max(1))
 }
 
+/// Highest score first. `version` and `product` take turns so one group cannot
+/// fill the cap. Any other grouping keeps only the top `match_count`.
 fn apply_group_by(mut hits: Vec<Hit>, group_by: &str, match_count: usize) -> Vec<Hit> {
-    hits.sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
+    hits.sort_by(|left, right| {
+        right
+            .score
+            .partial_cmp(&left.score)
             .unwrap_or(std::cmp::Ordering::Equal)
     });
     let cap = match_count.max(1);
@@ -87,34 +90,40 @@ fn apply_group_by(mut hits: Vec<Hit>, group_by: &str, match_count: usize) -> Vec
         hits.truncate(cap);
         return hits;
     }
-    let mut buckets: std::collections::BTreeMap<Uuid, Vec<Hit>> = std::collections::BTreeMap::new();
-    for h in hits {
+    round_robin_grouped_hits(hits, group_by, cap)
+}
+
+/// Rank 0 is each group's best hit. Groups are visited in id order, then the
+/// next rank, until `cap` hits are chosen or every group is exhausted.
+fn round_robin_grouped_hits(hits: Vec<Hit>, group_by: &str, cap: usize) -> Vec<Hit> {
+    let mut groups: std::collections::BTreeMap<Uuid, Vec<Hit>> = std::collections::BTreeMap::new();
+    for hit in hits {
         let key = if group_by == "version" {
-            h.version_id
+            hit.version_id
         } else {
-            h.product_id
+            hit.product_id
         };
-        buckets.entry(key).or_default().push(h);
+        groups.entry(key).or_default().push(hit);
     }
-    let mut out = Vec::new();
-    let mut i = 0usize;
+    let mut chosen = Vec::new();
+    let mut rank = 0usize;
     loop {
         let mut added = false;
-        for bucket in buckets.values() {
-            if let Some(h) = bucket.get(i) {
-                out.push(h.clone());
+        for group in groups.values() {
+            if let Some(hit) = group.get(rank) {
+                chosen.push(hit.clone());
                 added = true;
-                if out.len() >= cap {
-                    return out;
+                if chosen.len() >= cap {
+                    return chosen;
                 }
             }
         }
         if !added {
             break;
         }
-        i += 1;
+        rank += 1;
     }
-    out
+    chosen
 }
 
 fn split_tender_lines(raw: &str) -> Vec<String> {
