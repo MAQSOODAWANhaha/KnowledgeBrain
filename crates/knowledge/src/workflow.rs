@@ -62,9 +62,28 @@ impl Work {
     }
 }
 
+/// This attempt still owns the document. A deleted, settled, or superseded
+/// generation is not live, so jobs neither observe it nor lock it.
+macro_rules! live_generation_sql {
+    ($head:literal, $tail:literal) => {
+        concat!(
+            $head,
+            "id = $1 AND attempt = $2 AND deleted_at IS NULL ",
+            "AND parse_status IN ('pending', 'processing', 'finalizing')",
+            $tail
+        )
+    };
+}
+
 pub async fn current(pool: &PgPool, document_id: Uuid, attempt: i32) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM knowledge_documents WHERE id=$1 AND attempt=$2 AND deleted_at IS NULL AND parse_status IN ('pending','processing','finalizing'))")
-        .bind(document_id).bind(attempt).fetch_one(pool).await
+    sqlx::query_scalar(live_generation_sql!(
+        "SELECT EXISTS(SELECT 1 FROM knowledge_documents WHERE ",
+        ")"
+    ))
+    .bind(document_id)
+    .bind(attempt)
+    .fetch_one(pool)
+    .await
 }
 
 pub(crate) async fn lock_current(
@@ -72,8 +91,15 @@ pub(crate) async fn lock_current(
     document_id: Uuid,
     attempt: i32,
 ) -> Result<bool, sqlx::Error> {
-    Ok(sqlx::query_scalar::<_, Uuid>("SELECT id FROM knowledge_documents WHERE id=$1 AND attempt=$2 AND deleted_at IS NULL AND parse_status IN ('pending','processing','finalizing') FOR UPDATE")
-        .bind(document_id).bind(attempt).fetch_optional(&mut **tx).await?.is_some())
+    let locked: Option<Uuid> = sqlx::query_scalar(live_generation_sql!(
+        "SELECT id FROM knowledge_documents WHERE ",
+        " FOR UPDATE"
+    ))
+    .bind(document_id)
+    .bind(attempt)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(locked.is_some())
 }
 
 pub(crate) async fn put_tx(
