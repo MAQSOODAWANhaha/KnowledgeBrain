@@ -292,6 +292,57 @@ pub async fn run_convert(
     else {
         return Ok(());
     };
+    index_converted_chunks(
+        pool,
+        ConvertedIndex {
+            document_id,
+            attempt,
+            version_id,
+            chunks: &chunks,
+            vector: opts.vector,
+            keyword: opts.keyword,
+            title,
+            file_name: &file_name,
+            markdown: &markdown,
+            image_source: &convert_image_source,
+            overrides: overrides.as_ref(),
+        },
+    )
+    .await
+}
+
+struct ConvertedIndex<'a> {
+    document_id: Uuid,
+    attempt: i32,
+    version_id: Uuid,
+    chunks: &'a [crate::Chunk],
+    vector: bool,
+    keyword: bool,
+    title: &'a str,
+    file_name: &'a str,
+    markdown: &'a str,
+    image_source: &'a str,
+    overrides: Option<&'a crate::ProcessOverrides>,
+}
+
+/// Persist embeddings under the embedding span, then fan out images.
+/// The span is marked done even when this generation was aborted. Image keys
+/// are still resolved in that case, but only a written index enqueues them.
+/// An empty parser image source falls back to the file name and markdown.
+async fn index_converted_chunks(pool: &PgPool, index: ConvertedIndex<'_>) -> Result<(), String> {
+    let ConvertedIndex {
+        document_id,
+        attempt,
+        version_id,
+        chunks,
+        vector,
+        keyword,
+        title,
+        file_name,
+        markdown,
+        image_source,
+        overrides,
+    } = index;
     let _ = crate::start_span(
         pool,
         document_id,
@@ -305,21 +356,21 @@ pub async fn run_convert(
         pool,
         document_id,
         attempt,
-        &chunks,
-        opts.vector,
-        opts.keyword,
+        chunks,
+        vector,
+        keyword,
         title,
     )
     .await
     {
-        Ok(v) => v,
-        Err(e) => {
+        Ok(indexed) => indexed,
+        Err(error) => {
             return fail_stage_retryable(
                 pool,
                 document_id,
                 attempt,
                 crate::obs::SPAN_EMBEDDING,
-                &e,
+                &error,
             )
             .await;
         }
@@ -338,14 +389,14 @@ pub async fn run_convert(
         chunks = chunks.len(),
         "parse embedding done"
     );
-    let images = multimodal_convert_images(pool, version_id, overrides.as_ref(), &markdown).await;
+    let images = multimodal_convert_images(pool, version_id, overrides, markdown).await;
     match indexed {
         PersistIndexResult::Aborted => {}
         PersistIndexResult::Written { text_count } => {
-            let image_source = if convert_image_source.is_empty() {
-                crate::enrichment::image_source_type(&file_name, &markdown)
+            let fanout_source = if image_source.is_empty() {
+                crate::enrichment::image_source_type(file_name, markdown)
             } else {
-                convert_image_source.as_str()
+                image_source
             };
             after_index_fanout(
                 pool,
@@ -354,7 +405,7 @@ pub async fn run_convert(
                 attempt,
                 text_count,
                 &images,
-                image_source,
+                fanout_source,
             )
             .await?;
         }
