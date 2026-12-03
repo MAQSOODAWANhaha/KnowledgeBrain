@@ -80,35 +80,33 @@ pub fn parse_extraction(raw: &str) -> Vec<ExtractedItem> {
     let json = extract_json_object(trimmed).unwrap_or(trimmed);
     let parsed: CombinedExtraction = serde_json::from_str(json).unwrap_or_default();
     let mut out = Vec::new();
-    for mut e in parsed.entities {
-        if e.name.is_empty() {
-            continue;
-        }
-        if e.page_type.is_empty() {
-            e.page_type = PAGE_ENTITY.into();
-        }
-        if e.slug.is_empty() {
-            e.slug = typed_slug(&e.page_type, &e.name);
-        }
-        if !junk_item_name(&e.name) {
-            out.push(e);
-        }
-    }
-    for mut c in parsed.concepts {
-        if c.name.is_empty() {
-            continue;
-        }
-        if c.page_type.is_empty() {
-            c.page_type = PAGE_CONCEPT.into();
-        }
-        if c.slug.is_empty() {
-            c.slug = typed_slug(&c.page_type, &c.name);
-        }
-        if !junk_item_name(&c.name) {
-            out.push(c);
-        }
-    }
+    accept_extracted(&mut out, parsed.entities, PAGE_ENTITY);
+    accept_extracted(&mut out, parsed.concepts, PAGE_CONCEPT);
     out
+}
+
+/// Entities and concepts use one rule. A missing type takes `default_page_type`;
+/// a missing slug is derived from that type and the name. Blank and junk names
+/// are dropped after the type is filled, so a present type still names the slug.
+fn accept_extracted(
+    out: &mut Vec<ExtractedItem>,
+    items: Vec<ExtractedItem>,
+    default_page_type: &str,
+) {
+    for mut item in items {
+        if item.name.is_empty() {
+            continue;
+        }
+        if item.page_type.is_empty() {
+            item.page_type = default_page_type.into();
+        }
+        if item.slug.is_empty() {
+            item.slug = typed_slug(&item.page_type, &item.name);
+        }
+        if !junk_item_name(&item.name) {
+            out.push(item);
+        }
+    }
 }
 
 /// Figure IDs, hashes, lone numbers — not wiki items.
