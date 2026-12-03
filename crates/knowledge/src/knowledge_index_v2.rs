@@ -1,3 +1,24 @@
+/// A live indexable chunk: not deleted, current generation, enabled, and
+/// index-ready. Image OCR counts only after its artifact link exists.
+/// `$chunk_types` is that query's chunk-type predicate.
+macro_rules! live_indexable_chunk_predicate {
+    ($chunk_types:literal) => {
+        concat!(
+            "document.deleted_at IS NULL
+     AND document.parse_status NOT IN ('deleting','deleted','cancelled')
+     AND chunk.generation=document.active_generation
+     AND document.enable_status='enabled'
+     AND document.index_ready
+     AND ",
+            $chunk_types,
+            "
+     AND (chunk.chunk_type<>'image_ocr' OR EXISTS (
+       SELECT 1 FROM public.knowledge_image_chunk_links mapping
+        WHERE mapping.chunk_id=chunk.id))"
+        )
+    };
+}
+
 pub(crate) mod storage;
 pub use storage::source_snapshot_v2;
 
@@ -748,21 +769,17 @@ async fn indexable_embedding_inputs(
     tx: &mut Transaction<'_, Postgres>,
     product_version_id: Uuid,
 ) -> Result<Vec<VectorEmbeddingInputV2>, VectorIndexErrorV2> {
-    let rows = sqlx::query(
+    let rows = sqlx::query(concat!(
         "SELECT chunk.id,chunk.context_header,chunk.content
            FROM public.knowledge_chunks chunk
            JOIN public.knowledge_documents document ON document.id=chunk.document_id
             AND document.product_version_id=chunk.product_version_id
           WHERE chunk.product_version_id=$1
-            AND document.deleted_at IS NULL AND document.parse_status NOT IN ('deleting','deleted','cancelled') AND chunk.generation=document.active_generation
-            AND document.enable_status='enabled'
-            AND document.index_ready
-            AND chunk.chunk_type=ANY($2::text[])
-            AND (chunk.chunk_type<>'image_ocr' OR EXISTS (
-              SELECT 1 FROM public.knowledge_image_chunk_links mapping
-               WHERE mapping.chunk_id=chunk.id))
-          ORDER BY chunk.id",
-    )
+            AND ",
+        live_indexable_chunk_predicate!("chunk.chunk_type=ANY($2::text[])"),
+        "
+          ORDER BY chunk.id"
+    ))
     .bind(product_version_id)
     .bind(SIGNAL_TYPES_V2.as_slice())
     .fetch_all(&mut **tx)

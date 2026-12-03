@@ -8,7 +8,8 @@ pub async fn source_snapshot_v2(
     version: Uuid,
     revision: &str,
 ) -> Result<(String, i64), sqlx::Error> {
-    sqlx::query_as(r#"SELECT encode(public.digest(convert_to(
+    sqlx::query_as(concat!(
+        r#"SELECT encode(public.digest(convert_to(
            $2||E'\n'||COALESCE(string_agg(
              chunk.id::text||':'||encode(public.digest(convert_to(
                chunk.context_header||E'\n'||chunk.content,'UTF8'),'sha256'),'hex')||E'\n',
@@ -18,17 +19,14 @@ pub async fn source_snapshot_v2(
     JOIN public.knowledge_documents document ON document.id=chunk.document_id
      AND document.product_version_id=chunk.product_version_id
    WHERE chunk.product_version_id=$1
-     AND document.deleted_at IS NULL
-     AND document.parse_status NOT IN ('deleting','deleted','cancelled')
-     AND chunk.generation=document.active_generation
-     AND document.enable_status='enabled'
-     AND document.index_ready
-     AND chunk.chunk_type=ANY(ARRAY[
-       'text','parent_text','image_ocr','question','summary','image_caption','graph_node','wiki_page'])
-     AND (chunk.chunk_type<>'image_ocr' OR EXISTS (
-       SELECT 1 FROM public.knowledge_image_chunk_links mapping
-        WHERE mapping.chunk_id=chunk.id))"#)
-        .bind(version).bind(revision).fetch_one(conn).await
+     AND "#,
+        live_indexable_chunk_predicate!("chunk.chunk_type=ANY($3::text[])"),
+    ))
+    .bind(version)
+    .bind(revision)
+    .bind(super::SIGNAL_TYPES_V2.as_slice())
+    .fetch_one(conn)
+    .await
 }
 
 pub(super) async fn pending_derived(
