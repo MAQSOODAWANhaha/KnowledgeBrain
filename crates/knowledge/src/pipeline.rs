@@ -903,6 +903,28 @@ pub async fn run_extract(
 }
 
 pub async fn run_list_delete(pool: &PgPool, document_id: Uuid) -> Result<(), String> {
+    let Some(attempt) = deleting_attempt(pool, document_id).await? else {
+        return Ok(());
+    };
+    // A broken workspace join aborts deletion. The id is not used after that.
+    let _workspace = crate::document_workspace_id(pool, document_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    retract_deleted_document(pool, document_id, attempt).await?;
+    crate::purge_document_index(pool, document_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let deletion = mark_document_deleted(pool, document_id).await?;
+    if let Some(deletion) = deletion {
+        platform::dispatch_object_deletion(pool, deletion).await?;
+    }
+    workflow::dispatch(pool).await?;
+    Ok(())
+}
+
+/// Attempt of a document already in `deleting`. A missing row is attempt 0 and
+/// is not deleting, so the caller stops before any index or object write.
+async fn deleting_attempt(pool: &PgPool, document_id: Uuid) -> Result<Option<i32>, String> {
     let attempt: i32 = sqlx::query_scalar("SELECT attempt FROM knowledge_documents WHERE id=$1")
         .bind(document_id)
         .fetch_optional(pool)
@@ -912,25 +934,43 @@ pub async fn run_list_delete(pool: &PgPool, document_id: Uuid) -> Result<(), Str
     let status = crate::document_parse_status(pool, document_id)
         .await
         .map_err(|e| e.to_string())?;
-    if status != Some(crate::ParseStatus::Deleting) {
-        return Ok(());
-    }
-    let ws = crate::document_workspace_id(pool, document_id)
-        .await
-        .map_err(|e| e.to_string())?;
-    let vid: Option<Uuid> =
+    Ok((status == Some(crate::ParseStatus::Deleting)).then_some(attempt))
+}
+
+/// Wiki pages and the optional graph projection leave before the SQL index.
+/// A document row without a version has nothing to retract.
+async fn retract_deleted_document(
+    pool: &PgPool,
+    document_id: Uuid,
+    attempt: i32,
+) -> Result<(), String> {
+    let version_id: Option<Uuid> =
         sqlx::query_scalar("SELECT product_version_id FROM knowledge_documents WHERE id = $1")
             .bind(document_id)
             .fetch_optional(pool)
             .await
             .map_err(|e| e.to_string())?;
-    if let Some(vid) = vid {
-        run_wiki_ingest(pool, vid, document_id, crate::wiki::OP_RETRACT, attempt).await?;
-        crate::graph::delete_document(vid, document_id)?;
-    }
-    crate::purge_document_index(pool, document_id)
-        .await
-        .map_err(|error| error.to_string())?;
+    let Some(version_id) = version_id else {
+        return Ok(());
+    };
+    run_wiki_ingest(
+        pool,
+        version_id,
+        document_id,
+        crate::wiki::OP_RETRACT,
+        attempt,
+    )
+    .await?;
+    crate::graph::delete_document(version_id, document_id)?;
+    Ok(())
+}
+
+/// Release the object in the same transaction that marks the row deleted.
+/// Retention is dispatched by the caller only after this commit.
+async fn mark_document_deleted(
+    pool: &PgPool,
+    document_id: Uuid,
+) -> Result<Option<platform::ObjectDeletionIdentity>, String> {
     let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
     let before = workflow::capture_document_state(&mut tx, document_id)
         .await
@@ -948,12 +988,7 @@ pub async fn run_list_delete(pool: &PgPool, document_id: Uuid) -> Result<(), Str
         .await
         .map_err(|e| e.to_string())?;
     tx.commit().await.map_err(|e| e.to_string())?;
-    if let Some(deletion) = deletion {
-        platform::dispatch_object_deletion(pool, deletion).await?;
-    }
-    let _ = ws;
-    workflow::dispatch(pool).await?;
-    Ok(())
+    Ok(deletion)
 }
 
 pub async fn run_datatable(pool: &PgPool, document_id: Uuid, attempt: i32) -> Result<(), String> {
