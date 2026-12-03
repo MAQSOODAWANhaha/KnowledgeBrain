@@ -747,41 +747,41 @@ pub async fn describe_image_bytes_once_async(
     }
     let config = platform::vlm_config().map_err(ChatTransportError::Response)?;
     let image_url = inline_image_data_url(media_type, image_bytes);
-    async fn complete(
-        config: &platform::VisionModelConfig,
-        image_url: &str,
-        prompt: &str,
-    ) -> Result<crate::models::ChatTurn, ChatTransportError> {
-        let body = vlm_request_body(config, prompt, image_url, ocr_output_token_budget())
-            .map_err(ChatTransportError::Response)?;
-        crate::models::chat_sse_turn_once_async(
-            &chat::completions_url_for_vlm(&config.base_url),
-            &config.api_key,
-            body,
-            std::time::Duration::from_secs(180),
-        )
-        .await
-    }
-    let ocr = complete(&config, &image_url, ocr_prompt(image_source_type)).await?;
-    if ocr.finish_reason != "stop" {
-        return Err(ChatTransportError::Response(format!(
-            "incomplete OCR: finish_reason={}",
-            ocr.finish_reason
-        )));
-    }
-    let caption = complete(&config, &image_url, &caption_prompt(language)).await?;
-    if caption.finish_reason != "stop" {
-        return Err(ChatTransportError::Response(format!(
-            "incomplete caption: finish_reason={}",
-            caption.finish_reason
-        )));
-    }
+    let ocr = stopped_vlm_lane(&config, &image_url, ocr_prompt(image_source_type), "OCR").await?;
+    let caption =
+        stopped_vlm_lane(&config, &image_url, &caption_prompt(language), "caption").await?;
     if ocr.content.trim().is_empty() {
         return Err(ChatTransportError::Response(
             "VLM OCR output is empty".into(),
         ));
     }
     Ok((ocr.content, caption.content))
+}
+
+/// One physical VLM turn for a lane. Anything other than `stop` is incomplete.
+async fn stopped_vlm_lane(
+    config: &platform::VisionModelConfig,
+    image_url: &str,
+    prompt: &str,
+    lane: &str,
+) -> Result<crate::models::ChatTurn, crate::models::ChatTransportError> {
+    use crate::models::ChatTransportError;
+    let body = vlm_request_body(config, prompt, image_url, ocr_output_token_budget())
+        .map_err(ChatTransportError::Response)?;
+    let turn = crate::models::chat_sse_turn_once_async(
+        &chat::completions_url_for_vlm(&config.base_url),
+        &config.api_key,
+        body,
+        std::time::Duration::from_secs(180),
+    )
+    .await?;
+    if turn.finish_reason != "stop" {
+        return Err(ChatTransportError::Response(format!(
+            "incomplete {lane}: finish_reason={}",
+            turn.finish_reason
+        )));
+    }
+    Ok(turn)
 }
 
 /// OCR + caption. Unconfigured or stub VLM is an error, never fake text.
