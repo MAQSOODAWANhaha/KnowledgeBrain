@@ -473,12 +473,50 @@ fn validate_query_embedding_values(
     Ok(())
 }
 
-pub(crate) async fn lock_supported_policy_in_snapshot(
+/// Bytes share-locked with the supported policy, embedding revision, and rerank revision.
+struct LockedPolicySnapshot {
+    registered_policy: Vec<u8>,
+    revision_payload: Vec<u8>,
+    revision_sha: String,
+    credential_ref: String,
+}
+
+impl LockedPolicySnapshot {
+    fn from_row(row: &sqlx::postgres::PgRow) -> Self {
+        Self {
+            registered_policy: row.get("canonical_policy_payload"),
+            revision_payload: row.get("canonical_revision_payload"),
+            revision_sha: row.get("embedding_revision_sha256"),
+            credential_ref: row.get("credential_ref"),
+        }
+    }
+
+    /// The locked payload must still equal the validated bytes, and its sha256
+    /// must equal the stored revision sha. A credential or revision-id change counts too.
+    fn changed_since_validation(
+        &self,
+        validated: &ValidatedSemanticPolicyV2,
+        canonical_policy: &[u8],
+    ) -> Result<bool, KnowledgeRetrievalError> {
+        let canonical_revision = validated
+            .revision
+            .canonical_bytes()
+            .map_err(|error| invalid(&format!("invalid embedding revision: {error}")))?;
+        let payload_digest = hex::encode(Sha256::digest(&self.revision_payload));
+        Ok(self.registered_policy != canonical_policy
+            || self.revision_payload != canonical_revision
+            || self.revision_sha != validated.policy.embedding.model_revision_sha256
+            || payload_digest != self.revision_sha
+            || self.credential_ref != validated.credential_ref)
+    }
+}
+
+/// Share-lock one supported policy. No row means it is unknown or already revoked.
+async fn fetch_locked_policy_row(
     tx: &mut Transaction<'_, Postgres>,
-    identity: &RetrievalPolicyIdentityV1,
-    validated: &ValidatedSemanticPolicyV2,
-) -> Result<(), KnowledgeRetrievalError> {
-    let row = sqlx::query(
+    policy_sha256: &str,
+) -> Result<Option<sqlx::postgres::PgRow>, KnowledgeRetrievalError> {
+    sqlx::query(
         "SELECT policy.canonical_policy_payload,revision.canonical_revision_payload,
                 policy.embedding_revision_sha256,revision.credential_ref
            FROM public.knowledge_retrieval_policies policy
@@ -490,11 +528,18 @@ pub(crate) async fn lock_supported_policy_in_snapshot(
             AND revision.support_state='supported' AND reranker.support_state='supported'
           FOR SHARE OF policy,revision,reranker",
     )
-    .bind(&identity.policy_sha256)
+    .bind(policy_sha256)
     .fetch_optional(&mut **tx)
     .await
-    .map_err(db)?;
-    let Some(row) = row else {
+    .map_err(db)
+}
+
+pub(crate) async fn lock_supported_policy_in_snapshot(
+    tx: &mut Transaction<'_, Postgres>,
+    identity: &RetrievalPolicyIdentityV1,
+    validated: &ValidatedSemanticPolicyV2,
+) -> Result<(), KnowledgeRetrievalError> {
+    let Some(row) = fetch_locked_policy_row(tx, &identity.policy_sha256).await? else {
         return Err(KnowledgeRetrievalError::PolicyRevoked(
             "unknown or revoked knowledge-evidence-v2 policy".into(),
         ));
@@ -503,19 +548,8 @@ pub(crate) async fn lock_supported_policy_in_snapshot(
         .policy
         .canonical_bytes()
         .map_err(|error| invalid(&format!("invalid policy artifact: {error}")))?;
-    let registered_policy = row.get::<Vec<u8>, _>("canonical_policy_payload");
-    let revision_payload = row.get::<Vec<u8>, _>("canonical_revision_payload");
-    let revision_sha = row.get::<String, _>("embedding_revision_sha256");
-    let credential_ref = row.get::<String, _>("credential_ref");
-    let canonical_revision = validated
-        .revision
-        .canonical_bytes()
-        .map_err(|error| invalid(&format!("invalid embedding revision: {error}")))?;
-    if registered_policy != canonical_policy
-        || revision_payload != canonical_revision
-        || revision_sha != validated.policy.embedding.model_revision_sha256
-        || hex::encode(Sha256::digest(&revision_payload)) != revision_sha
-        || credential_ref != validated.credential_ref
+    if LockedPolicySnapshot::from_row(&row)
+        .changed_since_validation(validated, &canonical_policy)?
     {
         return Err(KnowledgeRetrievalError::DigestMismatch(
             "policy or embedding revision changed during semantic recall".into(),
