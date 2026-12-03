@@ -309,54 +309,94 @@ pub async fn persist_summary_maps(
     append_document_chunks(pool, &chunks, &embeddings).await
 }
 
+/// Previous question rows leave before parent lists are stored and new question
+/// chunks are appended. Reversing that would delete the rows just inserted.
 pub async fn persist_question_maps(
     pool: &PgPool,
-    chunks: &std::collections::HashMap<Uuid, crate::Chunk>,
-    embeddings: &std::collections::HashMap<Uuid, crate::ChunkEmbedding>,
+    chunks: &HashMap<Uuid, crate::Chunk>,
+    embeddings: &HashMap<Uuid, crate::ChunkEmbedding>,
     document_id: Uuid,
     parent_ids: &[Uuid],
 ) -> Result<(), sqlx::Error> {
-    if !parent_ids.is_empty() {
-        sqlx::query(
-            "DELETE FROM knowledge_chunks
-             WHERE document_id = $1
-               AND (
-                    chunk_type = 'question'
-                    OR (chunk_type = 'text'
-                        AND parent_chunk_id = ANY($2)
-                        AND COALESCE(jsonb_array_length(generated_questions), 0) = 0)
-               )
-               AND parent_chunk_id = ANY($2)",
-        )
-        .bind(document_id)
-        .bind(parent_ids)
-        .execute(pool)
-        .await?;
+    delete_prior_question_rows(pool, document_id, parent_ids).await?;
+    store_parent_generated_questions(pool, chunks, parent_ids).await?;
+    append_new_question_chunks(pool, chunks, embeddings, document_id, parent_ids).await
+}
+
+/// Question rows for these parents, and child text that kept no questions of
+/// its own. An empty parent list matches nothing, so no delete is sent.
+async fn delete_prior_question_rows(
+    pool: &PgPool,
+    document_id: Uuid,
+    parent_ids: &[Uuid],
+) -> Result<(), sqlx::Error> {
+    if parent_ids.is_empty() {
+        return Ok(());
     }
-    for ch in chunks.values().filter(|c| parent_ids.contains(&c.id)) {
+    sqlx::query(
+        "DELETE FROM knowledge_chunks
+         WHERE document_id = $1
+           AND (
+                chunk_type = 'question'
+                OR (chunk_type = 'text'
+                    AND parent_chunk_id = ANY($2)
+                    AND COALESCE(jsonb_array_length(generated_questions), 0) = 0)
+           )
+           AND parent_chunk_id = ANY($2)",
+    )
+    .bind(document_id)
+    .bind(parent_ids)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Parent text rows already exist. Only the generated question list changes.
+async fn store_parent_generated_questions(
+    pool: &PgPool,
+    chunks: &HashMap<Uuid, crate::Chunk>,
+    parent_ids: &[Uuid],
+) -> Result<(), sqlx::Error> {
+    for chunk in chunks
+        .values()
+        .filter(|chunk| parent_ids.contains(&chunk.id))
+    {
         sqlx::query("UPDATE knowledge_chunks SET generated_questions = $2 WHERE id = $1")
-            .bind(ch.id)
-            .bind(serde_json::json!(ch.generated_questions))
+            .bind(chunk.id)
+            .bind(serde_json::json!(chunk.generated_questions))
             .execute(pool)
             .await?;
     }
+    Ok(())
+}
+
+/// Question chunks whose parent is in this batch, with the embeddings stored for them.
+async fn append_new_question_chunks(
+    pool: &PgPool,
+    chunks: &HashMap<Uuid, crate::Chunk>,
+    embeddings: &HashMap<Uuid, crate::ChunkEmbedding>,
+    document_id: Uuid,
+    parent_ids: &[Uuid],
+) -> Result<(), sqlx::Error> {
     let parents: std::collections::HashSet<_> = parent_ids.iter().copied().collect();
-    let kids: Vec<_> = chunks
+    let questions: Vec<_> = chunks
         .values()
-        .filter(|c| {
-            c.document_id == document_id
-                && c.chunk_type == "question"
-                && c.parent_chunk_id.is_some_and(|p| parents.contains(&p))
+        .filter(|chunk| {
+            chunk.document_id == document_id
+                && chunk.chunk_type == "question"
+                && chunk
+                    .parent_chunk_id
+                    .is_some_and(|parent| parents.contains(&parent))
         })
         .cloned()
         .collect();
-    let ids: std::collections::HashSet<_> = kids.iter().map(|c| c.id).collect();
+    let ids: std::collections::HashSet<_> = questions.iter().map(|chunk| chunk.id).collect();
     let embeddings: Vec<_> = embeddings
         .values()
-        .filter(|e| ids.contains(&e.chunk_id))
+        .filter(|embedding| ids.contains(&embedding.chunk_id))
         .cloned()
         .collect();
-    append_document_chunks(pool, &kids, &embeddings).await
+    append_document_chunks(pool, &questions, &embeddings).await
 }
 
 pub async fn set_process_overrides(
