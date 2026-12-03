@@ -150,6 +150,10 @@ function versionIdsToLoad(route: AssetRoute, open: Set<string>): string[] {
   return [...new Set(ids)];
 }
 
+function routeInLibrary(route: AssetRoute): boolean {
+  return route.kind === "company" || route.kind === "folder" || (route.kind === "doc" && "folderId" in route);
+}
+
 function assetCrumbs({
   route,
   docs,
@@ -165,32 +169,48 @@ function assetCrumbs({
   product: Product | null;
   version: Version | null;
 }): Crumb[] {
-  const items: Crumb[] = [{ label: "知识资产" }];
   const fileName = route.kind === "doc" ? (docs.find((doc) => doc.id === route.docId)?.file_name ?? "文件") : "";
-  const inLibrary =
-    route.kind === "company" || route.kind === "folder" || (route.kind === "doc" && "folderId" in route);
-  if (inLibrary) {
-    items.push({ label: "公司资料", href: route.kind === "company" ? undefined : "/library" });
-    if (route.kind === "company") return items;
-    const folderId = "folderId" in route ? route.folderId : "";
-    const folderName = folder?.name ?? "分类";
-    if (route.kind === "folder" && !route.versionId) {
-      items.push({ label: folderName });
-      return items;
-    }
-    items.push({ label: folderName, href: `/library/${folderId}` });
-    if (route.kind === "folder") {
-      items.push({ label: version?.label ?? "版本" });
-      return items;
-    }
-    items.push({
-      label: version?.label ?? "版本",
-      href: `/library/${folderId}/${route.kind === "doc" && "versionId" in route ? route.versionId : ""}`,
-    });
-    items.push({ label: fileName });
+  const tail = routeInLibrary(route)
+    ? libraryCrumbs(route, folder, version, fileName)
+    : productLineCrumbs(route, line, product, version, fileName);
+  return [{ label: "知识资产" }, ...tail];
+}
+
+function libraryCrumbs(
+  route: AssetRoute,
+  folder: Product | null,
+  version: Version | null,
+  fileName: string,
+): Crumb[] {
+  const items: Crumb[] = [{ label: "公司资料", href: route.kind === "company" ? undefined : "/library" }];
+  if (route.kind === "company") return items;
+  const folderId = "folderId" in route ? route.folderId : "";
+  const folderName = folder?.name ?? "分类";
+  if (route.kind === "folder" && !route.versionId) {
+    items.push({ label: folderName });
     return items;
   }
-  items.push({ label: "产品线", href: route.kind === "lines" ? undefined : "/products" });
+  items.push({ label: folderName, href: `/library/${folderId}` });
+  if (route.kind === "folder") {
+    items.push({ label: version?.label ?? "版本" });
+    return items;
+  }
+  items.push({
+    label: version?.label ?? "版本",
+    href: `/library/${folderId}/${route.kind === "doc" && "versionId" in route ? route.versionId : ""}`,
+  });
+  items.push({ label: fileName });
+  return items;
+}
+
+function productLineCrumbs(
+  route: AssetRoute,
+  line: Workspace | null,
+  product: Product | null,
+  version: Version | null,
+  fileName: string,
+): Crumb[] {
+  const items: Crumb[] = [{ label: "产品线", href: route.kind === "lines" ? undefined : "/products" }];
   if (route.kind === "lines") return items;
   const lineId = "lineId" in route ? route.lineId : "";
   const lineName = line?.name ?? "产品线";
