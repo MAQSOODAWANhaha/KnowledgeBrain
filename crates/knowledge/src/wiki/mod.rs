@@ -1533,47 +1533,71 @@ fn write_log_page(store: &mut WikiJob, version_id: Uuid) {
     upsert_system_page(store, version_id, PAGE_LOG, "Log", &lines.join("\n"));
 }
 
+/// Two or more published entity pages become a synthesis and a comparison.
+/// Fewer entities leave both pages unwritten.
 fn write_synthesis_pages(store: &mut WikiJob, version_id: Uuid) {
-    let entities: Vec<_> = store
-        .wiki
-        .values()
-        .filter(|p| {
-            p.product_version_id == version_id
-                && p.status == crate::WikiStatus::Published
-                && p.page_type == PAGE_ENTITY
-        })
-        .cloned()
-        .collect();
+    let entities = published_entity_pages(store, version_id);
     if entities.len() < 2 {
         return;
     }
-    let names: Vec<_> = entities.iter().map(|e| e.title.as_str()).collect();
-    let synth = format!(
-        "# Synthesis\n\nCovers {}.\n\n{}",
-        names.join(", "),
-        entities
-            .iter()
-            .map(|e| format!("## {}\n\n{}", e.title, e.summary))
-            .collect::<Vec<_>>()
-            .join("\n\n")
+    upsert_system_page(
+        store,
+        version_id,
+        PAGE_SYNTHESIS,
+        "Synthesis",
+        &entity_synthesis_markdown(&entities),
     );
-    upsert_system_page(store, version_id, PAGE_SYNTHESIS, "Synthesis", &synth);
-    if entities.len() >= 2 {
-        let cmp = format!(
-            "# Comparison\n\n| Item | Summary |\n|---|---|\n{}",
-            entities
-                .iter()
-                .map(|e| format!(
-                    "| [[{}|{}]] | {} |",
-                    e.slug,
-                    e.title,
-                    e.summary.replace('|', "/")
-                ))
-                .collect::<Vec<_>>()
-                .join("\n")
-        );
-        upsert_system_page(store, version_id, PAGE_COMPARISON, "Comparison", &cmp);
-    }
+    upsert_system_page(
+        store,
+        version_id,
+        PAGE_COMPARISON,
+        "Comparison",
+        &entity_comparison_markdown(&entities),
+    );
+}
+
+fn published_entity_pages(store: &WikiJob, version_id: Uuid) -> Vec<WikiPage> {
+    store
+        .wiki
+        .values()
+        .filter(|page| {
+            page.product_version_id == version_id
+                && page.status == crate::WikiStatus::Published
+                && page.page_type == PAGE_ENTITY
+        })
+        .cloned()
+        .collect()
+}
+
+fn entity_synthesis_markdown(entities: &[WikiPage]) -> String {
+    let names = entities
+        .iter()
+        .map(|entity| entity.title.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sections = entities
+        .iter()
+        .map(|entity| format!("## {}\n\n{}", entity.title, entity.summary))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    format!("# Synthesis\n\nCovers {names}.\n\n{sections}")
+}
+
+/// A pipe inside a summary becomes a slash so the row stays one cell.
+fn entity_comparison_markdown(entities: &[WikiPage]) -> String {
+    let rows = entities
+        .iter()
+        .map(|entity| {
+            format!(
+                "| [[{}|{}]] | {} |",
+                entity.slug,
+                entity.title,
+                entity.summary.replace('|', "/")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!("# Comparison\n\n| Item | Summary |\n|---|---|\n{rows}")
 }
 
 fn upsert_system_page(
