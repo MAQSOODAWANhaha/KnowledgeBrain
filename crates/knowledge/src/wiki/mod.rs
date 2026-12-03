@@ -1325,21 +1325,8 @@ fn index_wiki_page(
 }
 
 fn linkify_version(store: &mut WikiJob, version_id: Uuid) {
-    let refs: Vec<LinkRef> = store
-        .wiki
-        .values()
-        .filter(|p| p.product_version_id == version_id && p.status == crate::WikiStatus::Published)
-        .flat_map(|p| {
-            let mut r = vec![LinkRef {
-                slug: p.slug.clone(),
-                match_text: p.title.clone(),
-            }];
-            r.extend(p.aliases.iter().map(|a| LinkRef {
-                slug: p.slug.clone(),
-                match_text: a.clone(),
-            }));
-            r
-        })
+    let refs: Vec<LinkRef> = published_version_pages(store, version_id)
+        .flat_map(published_link_refs)
         .collect();
     if refs.is_empty() {
         return;
@@ -1361,23 +1348,61 @@ fn linkify_version(store: &mut WikiJob, version_id: Uuid) {
     }
 }
 
-fn write_index_page(store: &mut WikiJob, version_id: Uuid) {
-    let mut lines = vec!["# Wiki index".to_string(), String::new()];
-    let mut pages: Vec<_> = store
-        .wiki
-        .values()
-        .filter(|p| {
-            p.product_version_id == version_id
-                && p.status == crate::WikiStatus::Published
-                && p.page_type != PAGE_INDEX
-        })
+/// Published pages of one version, in stored map order.
+fn published_version_pages(store: &WikiJob, version_id: Uuid) -> impl Iterator<Item = &WikiPage> {
+    store.wiki.values().filter(move |page| {
+        page.product_version_id == version_id && page.status == crate::WikiStatus::Published
+    })
+}
+
+/// A published page is linked by its title, then by each alias, in stored order.
+fn published_link_refs(page: &WikiPage) -> impl Iterator<Item = LinkRef> + '_ {
+    std::iter::once(LinkRef {
+        slug: page.slug.clone(),
+        match_text: page.title.clone(),
+    })
+    .chain(page.aliases.iter().map(|alias| LinkRef {
+        slug: page.slug.clone(),
+        match_text: alias.clone(),
+    }))
+}
+
+/// Heading, a blank line, then one line per other published page.
+/// The page being written is omitted so the listing does not cite itself.
+fn system_listing_markdown(
+    store: &WikiJob,
+    version_id: Uuid,
+    excluded_page_type: &str,
+    heading: &str,
+    compare: impl Fn(&WikiPage, &WikiPage) -> std::cmp::Ordering,
+    line: impl Fn(&WikiPage) -> String,
+) -> String {
+    let mut pages: Vec<WikiPage> = published_version_pages(store, version_id)
+        .filter(|page| page.page_type != excluded_page_type)
         .cloned()
         .collect();
-    pages.sort_by(|a, b| a.page_type.cmp(&b.page_type).then(a.title.cmp(&b.title)));
-    for p in pages {
-        lines.push(format!("- [[{}|{}]] ({})", p.slug, p.title, p.page_type));
-    }
-    upsert_system_page(store, version_id, PAGE_INDEX, "Index", &lines.join("\n"));
+    pages.sort_by(compare);
+    let mut lines = vec![heading.to_string(), String::new()];
+    lines.extend(pages.iter().map(line));
+    lines.join("\n")
+}
+
+/// Index lists every other published page by type, then title.
+/// The summary is set after the page exists.
+fn write_index_page(store: &mut WikiJob, version_id: Uuid) {
+    let markdown = system_listing_markdown(
+        store,
+        version_id,
+        PAGE_INDEX,
+        "# Wiki index",
+        |left, right| {
+            left.page_type
+                .cmp(&right.page_type)
+                .then(left.title.cmp(&right.title))
+        },
+        |page| format!("- [[{}|{}]] ({})", page.slug, page.title, page.page_type),
+    );
+    upsert_system_page(store, version_id, PAGE_INDEX, "Index", &markdown);
     if let Some(page) = store.wiki.get_mut(&(version_id, PAGE_INDEX.to_string())) {
         page.summary = "Wiki index".into();
     }
@@ -1544,26 +1569,22 @@ fn prune_empty_folders(store: &mut WikiJob, version_id: Uuid) {
         .retain(|_, f| f.product_version_id != version_id || used.iter().any(|p| p == &f.path));
 }
 
+/// Log lists every other published page by title.
 fn write_log_page(store: &mut WikiJob, version_id: Uuid) {
-    let mut lines = vec!["# Wiki log".to_string(), String::new()];
-    let mut pages: Vec<_> = store
-        .wiki
-        .values()
-        .filter(|p| {
-            p.product_version_id == version_id
-                && p.status == crate::WikiStatus::Published
-                && p.page_type != PAGE_LOG
-        })
-        .cloned()
-        .collect();
-    pages.sort_by(|a, b| a.title.cmp(&b.title));
-    for p in pages {
-        lines.push(format!(
-            "- published [[{}|{}]] ({})",
-            p.slug, p.title, p.page_type
-        ));
-    }
-    upsert_system_page(store, version_id, PAGE_LOG, "Log", &lines.join("\n"));
+    let markdown = system_listing_markdown(
+        store,
+        version_id,
+        PAGE_LOG,
+        "# Wiki log",
+        |left, right| left.title.cmp(&right.title),
+        |page| {
+            format!(
+                "- published [[{}|{}]] ({})",
+                page.slug, page.title, page.page_type
+            )
+        },
+    );
+    upsert_system_page(store, version_id, PAGE_LOG, "Log", &markdown);
 }
 
 /// Two or more published entity pages become a synthesis and a comparison.
@@ -1656,11 +1677,7 @@ fn upsert_system_page(
     );
     // System pages also derive from document content. Preserve their source
     // dependencies so tombstone/reparse invalidation covers syntheses and logs.
-    for source in store.wiki.values().filter(|page| {
-        page.product_version_id == version_id
-            && page.status == crate::WikiStatus::Published
-            && page.slug != slug
-    }) {
+    for source in published_version_pages(store, version_id).filter(|source| source.slug != slug) {
         page.source_refs.extend(source.source_refs.iter().copied());
         page.chunk_refs.extend(source.chunk_refs.iter().copied());
     }
