@@ -295,6 +295,14 @@ pub struct SearchError {
     pub message: String,
 }
 
+/// A database read failed. Callers do not distinguish one SQL error from another.
+fn internal(error: sqlx::Error) -> SearchError {
+    SearchError {
+        code: "INTERNAL",
+        message: error.to_string(),
+    }
+}
+
 fn fuse_by_chunk_id(hits: Vec<Hit>) -> Vec<Hit> {
     let mut best: std::collections::HashMap<Uuid, Hit> = std::collections::HashMap::new();
     for h in hits {
@@ -349,10 +357,7 @@ async fn owned_assembly_product(
     .bind(owner_user_id)
     .fetch_one(pool)
     .await
-    .map_err(|error| SearchError {
-        code: "INTERNAL",
-        message: error.to_string(),
-    })?;
+    .map_err(internal)?;
     if !owned {
         return Err(SearchError {
             code: "NOT_FOUND",
@@ -385,10 +390,7 @@ async fn assembly_targets(
         req.include_library,
     )
     .await
-    .map_err(|error| SearchError {
-        code: "INTERNAL",
-        message: error.to_string(),
-    })?;
+    .map_err(internal)?;
     if targets.is_empty() {
         let code = if req.version_id.as_deref() == Some("current") {
             "VALIDATION"
@@ -424,20 +426,14 @@ async fn assembly_query_vector(
     for version_id in targets {
         let (vector_on, _) = crate::version_indexing_flags(pool, *version_id)
             .await
-            .map_err(|error| SearchError {
-                code: "INTERNAL",
-                message: error.to_string(),
-            })?;
+            .map_err(internal)?;
         if vector_on {
             vector_targets.push(*version_id);
         }
     }
     let models = crate::embedding_models_for_versions(pool, &vector_targets)
         .await
-        .map_err(|error| SearchError {
-            code: "INTERNAL",
-            message: error.to_string(),
-        })?;
+        .map_err(internal)?;
     let mut seen: Option<String> = None;
     for (_, model_id) in &models {
         require_same_embedding_model(&mut seen, model_id)?;
@@ -518,10 +514,7 @@ async fn collect_assembly_hits(
                         }
                         Ok::<_, SearchError>(found)
                     }
-                    Err(error) => Err(SearchError {
-                        code: "INTERNAL",
-                        message: error.to_string(),
-                    }),
+                    Err(error) => Err(internal(error)),
                 }
             }));
         }
@@ -638,10 +631,7 @@ async fn graph_hits_for_version(
 ) -> Result<Vec<Hit>, SearchError> {
     let rows = crate::graph_hits_pg(pool, version_id, query, match_count.max(1) as i64, tag_ids)
         .await
-        .map_err(|e| SearchError {
-            code: "INTERNAL",
-            message: e.to_string(),
-        })?;
+        .map_err(internal)?;
     Ok(rows
         .into_iter()
         .filter_map(|row| graph_search_hit(row, query, kth))
@@ -774,10 +764,7 @@ async fn require_owned_workspace(
     .bind(owner_user_id)
     .fetch_one(pool)
     .await
-    .map_err(|e| SearchError {
-        code: "INTERNAL",
-        message: e.to_string(),
-    })?;
+    .map_err(internal)?;
     if !owned {
         return Err(SearchError {
             code: "NOT_FOUND",
@@ -876,10 +863,7 @@ async fn matching_library_versions(
     if !library_ids.is_empty() {
         let libraries = crate::embedding_models_for_versions(pool, &library_ids)
             .await
-            .map_err(|e| SearchError {
-                code: "INTERNAL",
-                message: e.to_string(),
-            })?;
+            .map_err(internal)?;
         for (_, model_id) in libraries {
             require_same_embedding_model(seen_embedding, &model_id)?;
         }
@@ -1005,12 +989,6 @@ async fn load_matching_product_versions(
     product_ids: &[Uuid],
 ) -> Result<Vec<MatchingProductVersion>, SearchError> {
     use sqlx::Row;
-    fn internal(error: sqlx::Error) -> SearchError {
-        SearchError {
-            code: "INTERNAL",
-            message: error.to_string(),
-        }
-    }
     let rows = match scope {
         MatchingVersionScope::ProductLines {
             owner_user_id,
@@ -1188,10 +1166,7 @@ async fn check_product_line_thresholds_pg(
     .bind(owner_user_id)
     .fetch_all(pool)
     .await
-    .map_err(|e| SearchError {
-        code: "INTERNAL",
-        message: e.to_string(),
-    })?;
+    .map_err(internal)?;
     let mut seen: Option<(f64, f64)> = None;
     for r in rows {
         use sqlx::Row;
@@ -1282,10 +1257,7 @@ async fn company_library_versions(
     .bind(owner_user_id)
     .fetch_all(pool)
     .await
-    .map_err(|error| SearchError {
-        code: "INTERNAL",
-        message: error.to_string(),
-    })?;
+    .map_err(internal)?;
     let mut versions = Vec::new();
     for row in rows {
         let _: Uuid = row.get("product_id");
@@ -1407,10 +1379,7 @@ async fn pg_version_hits(
 ) -> Result<Vec<Hit>, SearchError> {
     let (vector_on, _) = crate::version_indexing_flags(pool, version_id)
         .await
-        .map_err(|e| SearchError {
-            code: "INTERNAL",
-            message: e.to_string(),
-        })?;
+        .map_err(internal)?;
     let qv = query_vector_if_enabled(vector_on, model_id, query)?;
     let rows = crate::hybrid_search_pg(
         pool,
@@ -1422,10 +1391,7 @@ async fn pg_version_hits(
         per_target_limit(req.match_count, 1) as i64,
     )
     .await
-    .map_err(|e| SearchError {
-        code: "INTERNAL",
-        message: e.to_string(),
-    })?;
+    .map_err(internal)?;
     let (vth, kth) = crate::workspace_thresholds_for_version(pool, version_id)
         .await
         .unwrap_or(crate::catalog::default_retrieval_thresholds());
