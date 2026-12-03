@@ -145,43 +145,56 @@ pub fn split_by_separators(text: &str, separators: &[&str], chunk_size: usize) -
     if chunk_size > 0 && rune_len(text) <= chunk_size {
         return vec![text.to_string()];
     }
-    for (i, sep) in separators.iter().enumerate() {
-        if sep.is_empty() {
+    for (index, separator) in separators.iter().enumerate() {
+        let Some(pieces) = pieces_keeping_separator(text, separator) else {
             continue;
-        }
-        let re = Regex::new(&format!("({})", regex::escape(sep))).expect("sep");
-        if re.find(text).is_none() {
-            continue;
-        }
-        let mut pieces = Vec::new();
-        let mut last = 0usize;
-        for m in re.find_iter(text) {
-            if m.start() > last {
-                pieces.push(text[last..m.start()].to_string());
-            }
-            if !m.as_str().is_empty() {
-                pieces.push(m.as_str().to_string());
-            }
-            last = m.end();
-        }
-        if last < text.len() {
-            pieces.push(text[last..].to_string());
-        }
-        if pieces.len() <= 1 {
-            continue;
-        }
-        let remaining = &separators[i + 1..];
-        let mut out = Vec::new();
-        for p in pieces {
-            if chunk_size > 0 && rune_len(&p) > chunk_size && !remaining.is_empty() {
-                out.extend(split_by_separators(&p, remaining, chunk_size));
-            } else {
-                out.push(p);
-            }
-        }
-        return out;
+        };
+        return resplit_oversized_pieces(pieces, &separators[index + 1..], chunk_size);
     }
     vec![text.to_string()]
+}
+
+/// Pieces split on `separator`, with the separator kept as its own piece.
+/// Empty separators and separators that do not divide the text are skipped.
+fn pieces_keeping_separator(text: &str, separator: &str) -> Option<Vec<String>> {
+    if separator.is_empty() {
+        return None;
+    }
+    let pattern = Regex::new(&format!("({})", regex::escape(separator))).expect("sep");
+    // No occurrence means this separator does not divide the text.
+    pattern.find(text)?;
+    let mut pieces = Vec::new();
+    let mut last = 0usize;
+    for found in pattern.find_iter(text) {
+        if found.start() > last {
+            pieces.push(text[last..found.start()].to_string());
+        }
+        if !found.as_str().is_empty() {
+            pieces.push(found.as_str().to_string());
+        }
+        last = found.end();
+    }
+    if last < text.len() {
+        pieces.push(text[last..].to_string());
+    }
+    (pieces.len() > 1).then_some(pieces)
+}
+
+/// A piece still over `chunk_size` is split again with the separators that follow.
+fn resplit_oversized_pieces(
+    pieces: Vec<String>,
+    remaining: &[&str],
+    chunk_size: usize,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for piece in pieces {
+        if chunk_size > 0 && rune_len(&piece) > chunk_size && !remaining.is_empty() {
+            out.extend(split_by_separators(&piece, remaining, chunk_size));
+        } else {
+            out.push(piece);
+        }
+    }
+    out
 }
 
 fn build_units_with_protection(
@@ -488,6 +501,20 @@ mod tests {
     #[test]
     fn empty_is_empty() {
         assert!(split_text("", 100, 10, &["\n\n"]).is_empty());
+    }
+
+    #[test]
+    fn separators_are_kept_and_oversized_pieces_use_the_next_one() {
+        assert_eq!(
+            split_by_separators("ab。cd", &["。"], 0),
+            ["ab", "。", "cd"]
+        );
+        assert_eq!(
+            split_by_separators("ab\ncd ef", &["\n", " "], 3),
+            ["ab", "\n", "cd", " ", "ef"]
+        );
+        assert_eq!(split_by_separators("short", &["\n"], 10), ["short"]);
+        assert_eq!(split_by_separators("ab", &[""], 0), ["ab"]);
     }
 
     #[test]
