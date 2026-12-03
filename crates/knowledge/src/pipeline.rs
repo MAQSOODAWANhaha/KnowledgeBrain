@@ -137,18 +137,37 @@ pub async fn run_post_process(
         return Ok(());
     }
     if job.document.parse_status != crate::ParseStatus::Processing {
-        if job.document.parse_status == crate::ParseStatus::Completed {
-            finish_postprocess_spans(pool, document_id, attempt).await;
-            return schedule_semantic_index_v2_if_ready(pool, product_version_id).await;
-        }
-        finish_postprocess_spans(pool, document_id, attempt).await;
-        return Ok(());
+        return close_settled_postprocess(
+            pool,
+            document_id,
+            product_version_id,
+            attempt,
+            job.document.parse_status,
+        )
+        .await;
     }
     let work = plan_derived_work(&job, clone_keep);
     workflow::begin_postprocess(pool, document_id, product_version_id, attempt, &work).await?;
     finish_postprocess_spans(pool, document_id, attempt).await;
     workflow::dispatch(pool).await?;
     schedule_semantic_index_v2_if_ready(pool, product_version_id).await
+}
+
+/// A document that is no longer processing does not plan derived work.
+/// Only a completed document still schedules the semantic index.
+async fn close_settled_postprocess(
+    pool: &PgPool,
+    document_id: Uuid,
+    product_version_id: Uuid,
+    attempt: i32,
+    status: crate::ParseStatus,
+) -> Result<(), String> {
+    finish_postprocess_spans(pool, document_id, attempt).await;
+    if status == crate::ParseStatus::Completed {
+        schedule_semantic_index_v2_if_ready(pool, product_version_id).await
+    } else {
+        Ok(())
+    }
 }
 
 /// Derived jobs for one processing document.
