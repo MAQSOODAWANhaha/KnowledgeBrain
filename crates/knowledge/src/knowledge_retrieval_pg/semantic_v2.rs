@@ -207,10 +207,11 @@ fn parse_embedding_response(
 ) -> Result<QueryEmbeddingV2, KnowledgeRetrievalError> {
     let response: EmbeddingResponseV2 = serde_json::from_slice(bytes)
         .map_err(|error| integrity(format!("invalid embedding provider JSON: {error}")))?;
-    if response.model != revision.provider_model_identifier
-        || response.model_revision_sha256 != revision.provider_model_revision_sha256
-        || response.request_config_sha256 != revision.request_config_sha256
-    {
+    if !revision.embedding_reply_names_revision(
+        &response.model,
+        &response.model_revision_sha256,
+        &response.request_config_sha256,
+    ) {
         return Err(invalid("embedding provider response identity mismatch"));
     }
     if response.data.len() != 1 || response.data[0].index != 0 {

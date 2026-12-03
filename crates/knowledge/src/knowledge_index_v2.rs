@@ -379,10 +379,11 @@ fn parse_batch_response(
     let response: EmbeddingBatchResponseV2 = serde_json::from_slice(bytes).map_err(|error| {
         VectorIndexErrorV2::Unavailable(format!("invalid embedding provider JSON: {error}"))
     })?;
-    if response.model != revision.provider_model_identifier
-        || response.model_revision_sha256 != revision.provider_model_revision_sha256
-        || response.request_config_sha256 != revision.request_config_sha256
-    {
+    if !revision.embedding_reply_names_revision(
+        &response.model,
+        &response.model_revision_sha256,
+        &response.request_config_sha256,
+    ) {
         return Err(VectorIndexErrorV2::InvalidConfiguration(
             "embedding provider response identity mismatch".into(),
         ));

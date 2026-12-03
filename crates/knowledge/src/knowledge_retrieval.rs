@@ -331,6 +331,19 @@ impl EmbeddingRevisionV2 {
     pub fn sha256(&self) -> Result<String, EmbeddingRevisionV2Error> {
         Ok(hex::encode(Sha256::digest(self.canonical_bytes()?)))
     }
+
+    /// A provider reply names this revision only when the model, its revision,
+    /// and the request config all match. Any one difference is a different model.
+    pub(crate) fn embedding_reply_names_revision(
+        &self,
+        model: &str,
+        model_revision_sha256: &str,
+        request_config_sha256: &str,
+    ) -> bool {
+        self.provider_model_identifier == model
+            && self.provider_model_revision_sha256 == model_revision_sha256
+            && self.request_config_sha256 == request_config_sha256
+    }
 }
 
 /// Immutable registry artifact for the dedicated cross-encoder reranker.
