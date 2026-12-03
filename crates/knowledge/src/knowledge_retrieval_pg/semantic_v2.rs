@@ -821,6 +821,26 @@ struct SemanticGenerationMarker {
     chunk_count: i64,
 }
 
+/// A live indexed chunk: current generation, enabled, index-ready, and not
+/// deleting, deleted, or cancelled. Image OCR counts only with a chunk link.
+/// `$chunk_types` is that query's chunk-type placeholder, such as `$3`.
+macro_rules! live_indexed_chunk_filter {
+    ($chunk_types:literal) => {
+        concat!(
+            "d.deleted_at IS NULL
+   AND d.parse_status NOT IN ('deleting', 'deleted', 'cancelled')
+   AND c.generation = d.active_generation
+   AND d.enable_status = 'enabled'
+   AND d.index_ready
+   AND c.chunk_type = ANY(",
+            $chunk_types,
+            "::text[])
+   AND (c.chunk_type <> 'image_ocr' OR EXISTS (
+        SELECT 1 FROM knowledge_image_chunk_links mapping WHERE mapping.chunk_id = c.id))"
+        )
+    };
+}
+
 /// A completed generation is usable only when every live chunk still has
 /// matching keyword and vector sidecars and the stored snapshot hash.
 async fn verify_complete_semantic_generation(
@@ -876,7 +896,7 @@ async fn verify_complete_semantic_generation(
         })
         .collect::<HashMap<_, _>>();
 
-    let sidecars = sqlx::query(
+    let sidecars = sqlx::query(concat!(
         "SELECT c.id,c.product_version_id,c.content,c.context_header,
                 k.chunk_id AS keyword_chunk_id,k.tokenizer,k.tokenizer_version,
                 k.indexed_content,k.indexed_content_sha256 AS keyword_sha,
@@ -889,11 +909,11 @@ async fn verify_complete_semantic_generation(
              AND v.product_version_id=c.product_version_id
              AND v.embedding_revision_sha256=$4
           WHERE c.product_version_id=ANY($1::uuid[]) AND d.product_version_id=c.product_version_id
-AND d.deleted_at IS NULL AND d.parse_status NOT IN ('deleting','deleted','cancelled') AND c.generation=d.active_generation AND d.enable_status='enabled' AND d.index_ready
-AND c.chunk_type=ANY($5::text[])
-AND (c.chunk_type<>'image_ocr' OR EXISTS (SELECT 1 FROM knowledge_image_chunk_links mapping WHERE mapping.chunk_id=c.id))
-ORDER BY c.id",
-    )
+            AND ",
+        live_indexed_chunk_filter!("$5"),
+        "
+          ORDER BY c.id"
+    ))
     .bind(versions)
     .bind(&policy.keyword.tokenizer)
     .bind(&policy.keyword.tokenizer_version)
@@ -966,9 +986,8 @@ ORDER BY c.id",
 
 /// Live indexed chunks for one workspace kind and version set.
 /// `$1` workspace kind, `$2` version ids, `$3` chunk types.
-/// Image OCR counts only when an image-chunk link exists.
-const LIVE_INDEXED_CHUNKS_SQL: &str = "\
-SELECT c.id, c.product_version_id, c.document_id, c.chunk_type, c.content,
+const LIVE_INDEXED_CHUNKS_SQL: &str = concat!(
+    "SELECT c.id, c.product_version_id, c.document_id, c.chunk_type, c.content,
        c.context_header, c.parent_chunk_id, p.id AS product_id, d.file_name
   FROM knowledge_chunks c
   JOIN knowledge_documents d ON d.id = c.document_id AND d.product_version_id = c.product_version_id
@@ -977,14 +996,9 @@ SELECT c.id, c.product_version_id, c.document_id, c.chunk_type, c.content,
   JOIN knowledge_workspaces w ON w.id = p.workspace_id
  WHERE w.kind = $1
    AND c.product_version_id = ANY($2::uuid[])
-   AND d.deleted_at IS NULL
-   AND d.parse_status NOT IN ('deleting', 'deleted', 'cancelled')
-   AND c.generation = d.active_generation
-   AND d.enable_status = 'enabled'
-   AND d.index_ready
-   AND c.chunk_type = ANY($3::text[])
-   AND (c.chunk_type <> 'image_ocr' OR EXISTS (
-        SELECT 1 FROM knowledge_image_chunk_links mapping WHERE mapping.chunk_id = c.id))";
+   AND ",
+    live_indexed_chunk_filter!("$3")
+);
 
 struct LiveIndexedChunk {
     id: Uuid,
@@ -1085,8 +1099,8 @@ async fn load_sources(
 }
 
 /// Keyword ranks for live indexed chunks. An empty token stream matches nothing.
-const KEYWORD_RANK_SQL: &str = "\
-WITH prepared AS (SELECT $3::text AS stream),
+const KEYWORD_RANK_SQL: &str = concat!(
+    "WITH prepared AS (SELECT $3::text AS stream),
 query_value AS (
     SELECT CASE WHEN stream = '' THEN NULL::tsquery
                 ELSE to_tsquery('simple', replace(stream, ' ', ' | '))
@@ -1108,14 +1122,9 @@ scored AS (
      WHERE q.value IS NOT NULL
        AND w.kind = $1
        AND c.product_version_id = ANY($2::uuid[])
-       AND d.deleted_at IS NULL
-       AND d.parse_status NOT IN ('deleting', 'deleted', 'cancelled')
-       AND c.generation = d.active_generation
-       AND d.enable_status = 'enabled'
-       AND d.index_ready
-       AND c.chunk_type = ANY($8::text[])
-       AND (c.chunk_type <> 'image_ocr' OR EXISTS (
-            SELECT 1 FROM knowledge_image_chunk_links mapping WHERE mapping.chunk_id = c.id))
+       AND ",
+    live_indexed_chunk_filter!("$8"),
+    "
        AND k.tsv @@ q.value
 ),
 chosen AS (
@@ -1125,11 +1134,12 @@ chosen AS (
       FROM scored
      WHERE score >= $6
 )
-SELECT id, rank FROM chosen WHERE rank <= $7 ORDER BY rank";
+SELECT id, rank FROM chosen WHERE rank <= $7 ORDER BY rank"
+);
 
 /// Counts non-finite cosine distances. Any hit fails the vector channel.
-const NON_FINITE_DISTANCE_SQL: &str = "\
-SELECT count(*)
+const NON_FINITE_DISTANCE_SQL: &str = concat!(
+    "SELECT count(*)
   FROM knowledge_chunks c
   JOIN knowledge_documents d
     ON d.id = c.document_id AND d.product_version_id = c.product_version_id
@@ -1142,19 +1152,15 @@ SELECT count(*)
    AND v.embedding_revision_sha256 = $4
  WHERE w.kind = $1
    AND c.product_version_id = ANY($2::uuid[])
-   AND d.deleted_at IS NULL
-   AND d.parse_status NOT IN ('deleting', 'deleted', 'cancelled')
-   AND c.generation = d.active_generation
-   AND d.enable_status = 'enabled'
-   AND d.index_ready
-   AND c.chunk_type = ANY($5::text[])
-   AND (c.chunk_type <> 'image_ocr' OR EXISTS (
-        SELECT 1 FROM knowledge_image_chunk_links mapping WHERE mapping.chunk_id = c.id))
-   AND ((v.embedding <=> CAST($3 AS vector))::float8)::text IN ('NaN', 'Infinity', '-Infinity')";
+   AND ",
+    live_indexed_chunk_filter!("$5"),
+    "
+   AND ((v.embedding <=> CAST($3 AS vector))::float8)::text IN ('NaN', 'Infinity', '-Infinity')"
+);
 
 /// Vector ranks for the same live chunks. Finite distances only; caller rejects NaN first.
-const VECTOR_RANK_SQL: &str = "\
-WITH distances AS (
+const VECTOR_RANK_SQL: &str = concat!(
+    "WITH distances AS (
     SELECT c.id, p.id AS product_id, c.product_version_id, c.document_id,
            (v.embedding <=> CAST($3 AS vector))::float8 AS distance
       FROM knowledge_chunks c
@@ -1169,14 +1175,9 @@ WITH distances AS (
        AND v.embedding_revision_sha256 = $4
      WHERE w.kind = $1
        AND c.product_version_id = ANY($2::uuid[])
-       AND d.deleted_at IS NULL
-       AND d.parse_status NOT IN ('deleting', 'deleted', 'cancelled')
-       AND c.generation = d.active_generation
-       AND d.enable_status = 'enabled'
-       AND d.index_ready
-       AND c.chunk_type = ANY($7::text[])
-       AND (c.chunk_type <> 'image_ocr' OR EXISTS (
-            SELECT 1 FROM knowledge_image_chunk_links mapping WHERE mapping.chunk_id = c.id))
+       AND ",
+    live_indexed_chunk_filter!("$7"),
+    "
 ),
 scored AS (
     SELECT *, floor(least(1.0::float8, greatest(0.0::float8, 1.0 - distance)) * 1000000)::bigint AS score
@@ -1190,7 +1191,8 @@ chosen AS (
       FROM scored
      WHERE score >= $5
 )
-SELECT id, rank FROM chosen WHERE rank <= $6 ORDER BY rank";
+SELECT id, rank FROM chosen WHERE rank <= $6 ORDER BY rank"
+);
 
 async fn keyword_ranks(
     tx: &mut Transaction<'_, Postgres>,
