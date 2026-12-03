@@ -1605,31 +1605,70 @@ pub async fn run_kb_delete(pool: &PgPool, product_version_id: Uuid) -> Result<()
     Ok(())
 }
 
+struct PendingReparse {
+    version_id: Uuid,
+    manual: bool,
+    passages: Vec<String>,
+}
+
+/// A still-pending live row. Completed, failed, or removed attempts are ignored
+/// so a delayed envelope cannot retract a generation that already published.
+async fn pending_reparse(
+    pool: &PgPool,
+    document_id: Uuid,
+    attempt: i32,
+) -> Result<Option<PendingReparse>, String> {
+    let row: Option<(Uuid, String, Option<serde_json::Value>)> = sqlx::query_as(
+        "SELECT product_version_id, document_kind AS type, source_passages
+           FROM knowledge_documents
+          WHERE id = $1
+            AND attempt = $2
+            AND parse_status = 'pending'
+            AND deleted_at IS NULL",
+    )
+    .bind(document_id)
+    .bind(attempt)
+    .fetch_optional(pool)
+    .await
+    .map_err(|error| error.to_string())?;
+    let Some((version_id, kind, source)) = row else {
+        return Ok(None);
+    };
+    Ok(Some(PendingReparse {
+        version_id,
+        manual: kind == "manual",
+        passages: stored_reparse_passages(source)?,
+    }))
+}
+
+/// JSON null and SQL NULL are no supplied passages. Any other non-array is an error.
+fn stored_reparse_passages(source: Option<serde_json::Value>) -> Result<Vec<String>, String> {
+    Ok(source
+        .filter(|value| !value.is_null())
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|error| error.to_string())?
+        .unwrap_or_default())
+}
+
 /// Reparse publication is owned by the fresh attempt's durable conversion
 /// obligation. A delayed reparse envelope must never retract newly built data.
 pub async fn run_reparse(pool: &PgPool, document_id: Uuid, attempt: i32) -> Result<(), String> {
-    let row:Option<(Uuid,String,Option<serde_json::Value>)>=sqlx::query_as("SELECT product_version_id,document_kind AS type,source_passages FROM knowledge_documents WHERE id=$1 AND attempt=$2 AND parse_status='pending' AND deleted_at IS NULL")
-        .bind(document_id).bind(attempt).fetch_optional(pool).await.map_err(|e|e.to_string())?;
-    if let Some((version_id, kind, source)) = row {
-        let passages = source
-            .filter(|v| !v.is_null())
-            .map(serde_json::from_value)
-            .transpose()
-            .map_err(|e| e.to_string())?
-            .unwrap_or_default();
-        crate::workflow::put(
-            pool,
-            document_id,
-            version_id,
-            attempt,
-            crate::workflow::Work::Convert {
-                passages,
-                manual: kind == "manual",
-            },
-        )
-        .await?;
-        crate::workflow::dispatch(pool).await?;
-    }
+    let Some(pending) = pending_reparse(pool, document_id, attempt).await? else {
+        return Ok(());
+    };
+    crate::workflow::put(
+        pool,
+        document_id,
+        pending.version_id,
+        attempt,
+        crate::workflow::Work::Convert {
+            passages: pending.passages,
+            manual: pending.manual,
+        },
+    )
+    .await?;
+    crate::workflow::dispatch(pool).await?;
     Ok(())
 }
 
