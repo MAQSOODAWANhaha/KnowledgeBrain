@@ -80,24 +80,27 @@ async fn begin_clone(
     .fetch_one(&mut **tx)
     .await
     .map_err(|e| e.to_string())?;
-    let src_emb: Option<String> = sqlx::query_scalar(
-        "SELECT embedding_model_id FROM knowledge_product_versions WHERE id = $1",
-    )
-    .bind(source_version_id)
-    .fetch_one(&mut **tx)
-    .await
-    .map_err(|e| e.to_string())?;
-    let dst_emb: Option<String> = sqlx::query_scalar(
-        "SELECT embedding_model_id FROM knowledge_product_versions WHERE id = $1",
-    )
-    .bind(target_version_id)
-    .fetch_one(&mut **tx)
-    .await
-    .map_err(|e| e.to_string())?;
+    let source_model = clone_embedding_model_id(&mut *tx, source_version_id).await?;
+    let target_model = clone_embedding_model_id(&mut *tx, target_version_id).await?;
     Ok(StartedClone {
         product_id,
-        keep_copy: src_emb.unwrap_or_default() == dst_emb.unwrap_or_default() && schema_ready,
+        keep_copy: source_model == target_model && schema_ready,
     })
+}
+
+/// Null is empty, so two unset embedding models still match.
+async fn clone_embedding_model_id(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    version_id: Uuid,
+) -> Result<String, String> {
+    let stored: Option<String> = sqlx::query_scalar(
+        "SELECT embedding_model_id FROM knowledge_product_versions WHERE id = $1",
+    )
+    .bind(version_id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(stored.unwrap_or_default())
 }
 
 /// Share-locks live source documents. Cancelled and deleting rows are omitted.
