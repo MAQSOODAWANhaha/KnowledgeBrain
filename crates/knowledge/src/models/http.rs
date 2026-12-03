@@ -92,6 +92,54 @@ fn with_retry<T>(mut op: impl FnMut() -> Result<T, String>) -> Result<T, String>
     Err(last)
 }
 
+/// Chat calls always stream. A non-object body is sent unchanged.
+fn force_sse(body: &mut Value) {
+    if let Some(object) = body.as_object_mut() {
+        object.insert("stream".into(), json!(true));
+    }
+}
+
+/// One authenticated JSON POST. Callers decide how to read a failed status.
+fn blocking_llm_response(
+    url: &str,
+    api_key: &str,
+    body: &Value,
+    accept: &'static str,
+    timeout: Duration,
+) -> Result<reqwest::blocking::Response, String> {
+    let mut request = client()?
+        .post(url)
+        .timeout(timeout)
+        .header(ACCEPT, accept)
+        .header(CONTENT_TYPE, "application/json")
+        .json(body);
+    if !api_key.is_empty() {
+        request = request.bearer_auth(api_key);
+    }
+    request.send().map_err(format_reqwest)
+}
+
+fn llm_http_status(status: reqwest::StatusCode, url: &str, body: &str) -> String {
+    format!("llm http {status} {}: {}", url, truncate(body, 240))
+}
+
+/// Read the whole body. A transport error while reading the body stays an error.
+fn blocking_llm_text(
+    url: &str,
+    api_key: &str,
+    body: &Value,
+    accept: &'static str,
+    timeout: Duration,
+) -> Result<String, String> {
+    let response = blocking_llm_response(url, api_key, body, accept, timeout)?;
+    let status = response.status();
+    let text = response.text().map_err(format_reqwest)?;
+    if !status.is_success() {
+        return Err(llm_http_status(status, url, &text));
+    }
+    Ok(text)
+}
+
 /// POST JSON with `Accept: text/event-stream`. LLM calls always set `stream: true`.
 pub fn post_llm(
     url: &str,
@@ -100,52 +148,12 @@ pub fn post_llm(
     _stream: bool,
     timeout: Duration,
 ) -> Result<String, String> {
-    if let Some(obj) = body.as_object_mut() {
-        obj.insert("stream".into(), json!(true));
-    }
-    let mut req = client()?
-        .post(url)
-        .timeout(timeout)
-        .header(ACCEPT, "text/event-stream")
-        .header(CONTENT_TYPE, "application/json")
-        .json(&body);
-    if !api_key.is_empty() {
-        req = req.bearer_auth(api_key);
-    }
-    let resp = req.send().map_err(format_reqwest)?;
-    let status = resp.status();
-    let text = resp.text().map_err(format_reqwest)?;
-    if !status.is_success() {
-        return Err(format!(
-            "llm http {status} {}: {}",
-            url,
-            truncate(&text, 240)
-        ));
-    }
-    Ok(text)
+    force_sse(&mut body);
+    blocking_llm_text(url, api_key, &body, "text/event-stream", timeout)
 }
 
 fn post_json(url: &str, api_key: &str, body: &Value, timeout: Duration) -> Result<String, String> {
-    let mut req = client()?
-        .post(url)
-        .timeout(timeout)
-        .header(ACCEPT, "application/json")
-        .header(CONTENT_TYPE, "application/json")
-        .json(body);
-    if !api_key.is_empty() {
-        req = req.bearer_auth(api_key);
-    }
-    let resp = req.send().map_err(format_reqwest)?;
-    let status = resp.status();
-    let text = resp.text().map_err(format_reqwest)?;
-    if !status.is_success() {
-        return Err(format!(
-            "llm http {status} {}: {}",
-            url,
-            truncate(&text, 240)
-        ));
-    }
-    Ok(text)
+    blocking_llm_text(url, api_key, body, "application/json", timeout)
 }
 
 pub fn chat_sse(url: &str, api_key: &str, body: Value) -> Result<String, String> {
@@ -181,30 +189,15 @@ fn post_llm_turn(
     mut body: Value,
     timeout: Duration,
 ) -> Result<ChatTurn, String> {
-    if let Some(obj) = body.as_object_mut() {
-        obj.insert("stream".into(), json!(true));
-    }
-    let mut req = client()?
-        .post(url)
-        .timeout(timeout)
-        .header(ACCEPT, "text/event-stream")
-        .header(CONTENT_TYPE, "application/json")
-        .json(&body);
-    if !api_key.is_empty() {
-        req = req.bearer_auth(api_key);
-    }
-    let mut resp = req.send().map_err(format_reqwest)?;
-    let status = resp.status();
+    force_sse(&mut body);
+    let mut response = blocking_llm_response(url, api_key, &body, "text/event-stream", timeout)?;
+    let status = response.status();
     if !status.is_success() {
         let mut text = String::new();
-        resp.read_to_string(&mut text).ok();
-        return Err(format!(
-            "llm http {status} {}: {}",
-            url,
-            truncate(&text, 240)
-        ));
+        response.read_to_string(&mut text).ok();
+        return Err(llm_http_status(status, url, &text));
     }
-    sse::consume_sse_read(&mut resp)
+    sse::consume_sse_read(&mut response)
 }
 
 pub fn chat_complete_text_once(
