@@ -1284,6 +1284,72 @@ fn semantic_candidate_hit_v2(
     }
 }
 
+/// Image OCR media whose chunk link, artifact revision, and available-object
+/// registry all name the same object. A mismatched row is not evidence.
+const IMAGE_OCR_EVIDENCE_MEDIA_SQL: &str = "\
+SELECT mapping.chunk_id,
+       media.id AS image_artifact_revision_id,
+       media.object_ref,
+       media.content_sha256,
+       media.media_type,
+       media.width,
+       media.height,
+       media.page_ordinal,
+       media.bounding_region
+  FROM knowledge_image_chunk_links mapping
+  JOIN knowledge_image_artifact_revisions media
+    ON media.id = mapping.image_artifact_revision_id
+   AND media.product_version_id = mapping.product_version_id
+   AND media.document_id = mapping.document_id
+   AND media.object_ref = mapping.object_ref
+   AND media.content_sha256 = mapping.content_sha256
+   AND media.media_type = mapping.media_type
+   AND media.object_state = mapping.object_state
+  JOIN platform_available_objects registry
+    ON registry.object_ref = media.object_ref
+   AND registry.content_sha256 = media.content_sha256
+   AND registry.media_type = media.media_type
+ WHERE mapping.chunk_id = ANY($1::uuid[])
+   AND media.object_state = 'available'";
+
+fn evidence_media_from_row(row: &sqlx::postgres::PgRow) -> (Uuid, KnowledgeEvidenceMediaV1) {
+    (
+        row.get("chunk_id"),
+        KnowledgeEvidenceMediaV1 {
+            image_artifact_revision_id: row.get("image_artifact_revision_id"),
+            object_ref: row.get("object_ref"),
+            sha256: row.get("content_sha256"),
+            media_type: row.get("media_type"),
+            width: u32::try_from(row.get::<i32, _>("width")).unwrap_or_default(),
+            height: u32::try_from(row.get::<i32, _>("height")).unwrap_or_default(),
+            page_ordinal: row
+                .get::<Option<i32>, _>("page_ordinal")
+                .and_then(|value| u32::try_from(value).ok()),
+            bounding_region: row.get("bounding_region"),
+            frozen_document_display_name: String::new(),
+        },
+    )
+}
+
+fn attach_image_ocr_media(
+    hit: &mut KnowledgeEvidenceHitV3,
+    media: &HashMap<Uuid, KnowledgeEvidenceMediaV1>,
+) -> Result<(), KnowledgeRetrievalError> {
+    match hit.source_type {
+        KnowledgeSourceTypeV2::ImageOcr => {
+            let mut value = media.get(&hit.source_chunk_id).cloned().ok_or_else(|| {
+                KnowledgeRetrievalError::Unavailable(
+                    "image OCR hit lacks immutable media mapping".into(),
+                )
+            })?;
+            value.frozen_document_display_name = hit.frozen_document_display_name.clone();
+            hit.media = Some(value);
+        }
+        _ => hit.media = None,
+    }
+    Ok(())
+}
+
 async fn hydrate_evidence_media_v3(
     tx: &mut Transaction<'_, Postgres>,
     hits: &mut [KnowledgeEvidenceHitV3],
@@ -1296,50 +1362,14 @@ async fn hydrate_evidence_media_v3(
     if ids.is_empty() {
         return Ok(());
     }
-    let rows=sqlx::query("SELECT mapping.chunk_id,media.id image_artifact_revision_id,media.object_ref,
-        media.content_sha256,media.media_type,media.width,media.height,media.page_ordinal,media.bounding_region
-      FROM knowledge_image_chunk_links mapping
-      JOIN knowledge_image_artifact_revisions media ON media.id=mapping.image_artifact_revision_id
-        AND media.product_version_id=mapping.product_version_id AND media.document_id=mapping.document_id
-        AND media.object_ref=mapping.object_ref AND media.content_sha256=mapping.content_sha256
-        AND media.media_type=mapping.media_type AND media.object_state=mapping.object_state
-    JOIN platform_available_objects registry ON registry.object_ref=media.object_ref AND registry.content_sha256=media.content_sha256
-    AND registry.media_type=media.media_type
-    WHERE mapping.chunk_id=ANY($1::uuid[]) AND media.object_state='available'")
-        .bind(&ids).fetch_all(&mut **tx).await.map_err(database_unavailable)?;
-    let media = rows
-        .into_iter()
-        .map(|row| {
-            let chunk_id: Uuid = row.get("chunk_id");
-            let value = KnowledgeEvidenceMediaV1 {
-                image_artifact_revision_id: row.get("image_artifact_revision_id"),
-                object_ref: row.get("object_ref"),
-                sha256: row.get("content_sha256"),
-                media_type: row.get("media_type"),
-                width: u32::try_from(row.get::<i32, _>("width")).unwrap_or_default(),
-                height: u32::try_from(row.get::<i32, _>("height")).unwrap_or_default(),
-                page_ordinal: row
-                    .get::<Option<i32>, _>("page_ordinal")
-                    .and_then(|value| u32::try_from(value).ok()),
-                bounding_region: row.get("bounding_region"),
-                frozen_document_display_name: String::new(),
-            };
-            (chunk_id, value)
-        })
-        .collect::<HashMap<_, _>>();
-    for hit in hits {
-        match hit.source_type {
-            KnowledgeSourceTypeV2::ImageOcr => {
-                let mut value = media.get(&hit.source_chunk_id).cloned().ok_or_else(|| {
-                    KnowledgeRetrievalError::Unavailable(
-                        "image OCR hit lacks immutable media mapping".into(),
-                    )
-                })?;
-                value.frozen_document_display_name = hit.frozen_document_display_name.clone();
-                hit.media = Some(value);
-            }
-            _ => hit.media = None,
-        }
+    let rows = sqlx::query(IMAGE_OCR_EVIDENCE_MEDIA_SQL)
+        .bind(&ids)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(database_unavailable)?;
+    let media = rows.iter().map(evidence_media_from_row).collect();
+    for hit in hits.iter_mut() {
+        attach_image_ocr_media(hit, &media)?;
     }
     Ok(())
 }
