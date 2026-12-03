@@ -642,37 +642,10 @@ async fn persist_wiki_job(
         removed_folder_ids,
         changed_slugs,
     } = wiki_publication_delta(version, snapshots);
-    let mut wiki_chunks = job
-        .chunks
-        .values()
-        .filter(|chunk| {
-            chunk.product_version_id == version_id
-                && chunk.chunk_type == "wiki_page"
-                && changed_slugs.contains(&chunk.context_header)
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    for chunk in &mut wiki_chunks {
-        if chunk.document_id.is_nil() {
-            // D5: version-level wiki chunks have no owning document; document_id is
-            // only a storage host to satisfy the NOT NULL FK. Their lifecycle is
-            // owned by the wiki retract path (retracted pages are removed from
-            // job.wiki, their slugs flow into changed_slugs, and
-            // persist_wiki_changes_atomic deletes the matching wiki_page chunks),
-            // and purge_document_index explicitly spares chunk_type = 'wiki_page'.
-            chunk.document_id = document_id;
-        }
-    }
-    let wiki_embeddings = wiki_chunks
-        .iter()
-        .filter_map(|chunk| {
-            let mut embedding = job.embeddings.get(&chunk.id).cloned()?;
-            if embedding.document_id.is_nil() {
-                embedding.document_id = chunk.document_id;
-            }
-            Some(embedding)
-        })
-        .collect::<Vec<_>>();
+    let WikiPublicationRows {
+        chunks: wiki_chunks,
+        embeddings: wiki_embeddings,
+    } = wiki_publication_rows(job, version_id, &changed_slugs, document_id);
     let changed_slugs = changed_slugs.into_iter().collect::<Vec<_>>();
     let source_generations = job
         .documents
@@ -696,6 +669,50 @@ async fn persist_wiki_job(
     )
     .await
     .map_err(|error| error.to_string())
+}
+
+struct WikiPublicationRows {
+    chunks: Vec<crate::Chunk>,
+    embeddings: Vec<crate::ChunkEmbedding>,
+}
+
+/// Changed `wiki_page` chunks for this version, plus embeddings stored on those
+/// chunks. A nil document id is only a storage host for the NOT NULL foreign
+/// key: version-level pages have no owning document. Retract removes those
+/// pages from the job, their slugs stay in `changed_slugs`, and publication
+/// deletes the matching chunks. `purge_document_index` spares `wiki_page`.
+fn wiki_publication_rows(
+    job: &crate::WikiJob,
+    version_id: Uuid,
+    changed_slugs: &std::collections::HashSet<String>,
+    host_document_id: Uuid,
+) -> WikiPublicationRows {
+    let mut chunks = job
+        .chunks
+        .values()
+        .filter(|chunk| {
+            chunk.product_version_id == version_id
+                && chunk.chunk_type == "wiki_page"
+                && changed_slugs.contains(&chunk.context_header)
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    for chunk in &mut chunks {
+        if chunk.document_id.is_nil() {
+            chunk.document_id = host_document_id;
+        }
+    }
+    let embeddings = chunks
+        .iter()
+        .filter_map(|chunk| {
+            let mut embedding = job.embeddings.get(&chunk.id).cloned()?;
+            if embedding.document_id.is_nil() {
+                embedding.document_id = chunk.document_id;
+            }
+            Some(embedding)
+        })
+        .collect();
+    WikiPublicationRows { chunks, embeddings }
 }
 
 async fn schedule_semantic_index_for_document_v2(
