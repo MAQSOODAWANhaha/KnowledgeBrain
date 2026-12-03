@@ -157,42 +157,43 @@ fn find_heading_boundaries(text: &str, primary_level: usize) -> Vec<HeadingBound
     bounds
 }
 
-fn observe_sub_headings(runes: &[char], primary_level: usize, h: &mut HeadingHierarchy) {
+/// Headings strictly below the section's primary level, in source order.
+/// A fence line is not a heading. The rune offset is within `runes`.
+fn deeper_heading_lines(runes: &[char], primary_level: usize) -> Vec<(usize, String)> {
     if runes.is_empty() {
-        return;
+        return Vec::new();
     }
     let text: String = runes.iter().collect();
-    for line in markdown_lines(&text) {
-        let Some(level) = open_heading_level(&line) else {
-            continue;
-        };
-        if level > primary_level {
-            h.observe(line.line);
-        }
+    markdown_lines(&text)
+        .into_iter()
+        .filter_map(|line| {
+            let level = open_heading_level(&line)?;
+            (level > primary_level).then(|| (line.rune_start, line.line.to_string()))
+        })
+        .collect()
+}
+
+fn observe_sub_headings(runes: &[char], primary_level: usize, hierarchy: &mut HeadingHierarchy) {
+    for (_, line) in deeper_heading_lines(runes, primary_level) {
+        hierarchy.observe(&line);
     }
 }
 
 fn section_breadcrumbs(
     section_runes: &[char],
     primary_level: usize,
-    mut h: HeadingHierarchy,
+    mut hierarchy: HeadingHierarchy,
 ) -> Vec<SectionBreadcrumb> {
     let mut result = vec![SectionBreadcrumb {
         rune_start: 0,
-        breadcrumb: h.breadcrumb_with_hashes(),
+        breadcrumb: hierarchy.breadcrumb_with_hashes(),
     }];
-    let text: String = section_runes.iter().collect();
-    for line in markdown_lines(&text) {
-        let Some(level) = open_heading_level(&line) else {
-            continue;
-        };
-        if level > primary_level {
-            h.observe(line.line);
-            result.push(SectionBreadcrumb {
-                rune_start: line.rune_start,
-                breadcrumb: h.breadcrumb_with_hashes(),
-            });
-        }
+    for (rune_start, line) in deeper_heading_lines(section_runes, primary_level) {
+        hierarchy.observe(&line);
+        result.push(SectionBreadcrumb {
+            rune_start,
+            breadcrumb: hierarchy.breadcrumb_with_hashes(),
+        });
     }
     result
 }
