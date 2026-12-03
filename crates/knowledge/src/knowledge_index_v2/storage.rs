@@ -523,7 +523,10 @@ pub(crate) async fn rebuild_keywords(
     Ok(rows.len() as i64)
 }
 
-pub(crate) async fn rebuild_semantic_keywords(
+/// Lock the version, its documents, and its chunks, then return the chunk count.
+/// The revision must still be the supported binding and the snapshot must still match.
+/// Pending derived work is not a keyword rebuild.
+async fn lock_current_semantic_source(
     conn: &mut PgConnection,
     version: Uuid,
     revision: &str,
@@ -553,6 +556,17 @@ pub(crate) async fn rebuild_semantic_keywords(
             "semantic source snapshot changed".into(),
         ));
     }
+    Ok(count)
+}
+
+pub(crate) async fn rebuild_semantic_keywords(
+    conn: &mut PgConnection,
+    version: Uuid,
+    revision: &str,
+    snapshot: &str,
+) -> Result<i64, VectorIndexErrorV2> {
+    use VectorIndexErrorV2::Database;
+    let count = lock_current_semantic_source(conn, version, revision, snapshot).await?;
     rebuild_keywords(conn, version).await.map_err(Database)?;
     sqlx::query("INSERT INTO knowledge_product_version_keyword_generations(product_version_id,embedding_revision_sha256,source_snapshot_sha256,chunk_count,completed_at)
         VALUES($1,$2,$3,$4,clock_timestamp()) ON CONFLICT(product_version_id) DO UPDATE SET
