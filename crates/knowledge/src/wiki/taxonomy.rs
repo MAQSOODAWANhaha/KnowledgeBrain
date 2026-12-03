@@ -428,41 +428,62 @@ fn classify_one_batch(
     language: &str,
 ) -> (HashMap<String, Vec<Uuid>>, Vec<Candidate>) {
     let (chunks_xml, alias_map) = render_chunks_xml(batch);
-    let user = format!(
-        "<instructions>\nWrite any new_slugs names/descriptions/details in {language}. For each candidate slug, list chunk ids from <chunks> that substantively discuss it (a concrete fact, not a passing mention). Use the id attribute verbatim (c000). Omit candidates with no hits. A chunk may be cited by several slugs. If a significant item is missing from <candidate_slugs>, add it under new_slugs.\nOutput ONLY JSON: {{\"citations\":{{\"entity/x\":[\"c000\"]}},\"new_slugs\":[{{\"type\":\"entity\",\"name\":\"\",\"slug\":\"\",\"aliases\":[],\"description\":\"\",\"details\":\"\",\"source_chunks\":[\"c000\"]}}]}}\n</instructions>\n\n<candidate_slugs>\n{slugs_xml}\n</candidate_slugs>\n\n<chunks>\n{chunks_xml}\n</chunks>"
-    );
+    // A chat failure is no citations for this batch, not a failed map.
     let raw = crate::enrichment::chat_complete_wiki(
-        &format!("You are a precise citation system. Output JSON only. Never invent chunk ids. Write new_slugs text in {language}."),
-        &user,
+        &citation_system_prompt(language),
+        &citation_user_prompt(language, slugs_xml, &chunks_xml),
         model,
     )
     .unwrap_or_default();
     let parsed = parse_citation_json(&raw);
-    let mut citations: HashMap<String, Vec<Uuid>> = HashMap::new();
-    let mut news: Vec<Candidate> = Vec::new();
+    let mut citations = HashMap::new();
+    let mut news = Vec::new();
     for (slug, aliases) in parsed.citations {
         citations.insert(slug, resolve_aliases(&aliases, &alias_map));
     }
     for (item, aliases) in parsed.new_slugs {
-        if junk_item_name(&item.name) {
-            continue;
+        if let Some(candidate) = candidate_from_new_slug(item, &aliases, &alias_map) {
+            news.push(candidate);
         }
-        let page_type = if ALL_PAGE_TYPES.contains(&item.page_type.as_str()) {
-            item.page_type
-        } else {
-            PAGE_ENTITY.into()
-        };
-        news.push(Candidate {
-            title: item.name,
-            slug: item.slug,
-            page_type,
-            aliases: item.aliases,
-            about: item.description,
-            details: item.details,
-            source_refs: resolve_aliases(&aliases, &alias_map),
-        });
     }
     (citations, news)
+}
+
+fn citation_system_prompt(language: &str) -> String {
+    format!(
+        "You are a precise citation system. Output JSON only. Never invent chunk ids. Write new_slugs text in {language}."
+    )
+}
+
+fn citation_user_prompt(language: &str, slugs_xml: &str, chunks_xml: &str) -> String {
+    format!(
+        "<instructions>\nWrite any new_slugs names/descriptions/details in {language}. For each candidate slug, list chunk ids from <chunks> that substantively discuss it (a concrete fact, not a passing mention). Use the id attribute verbatim (c000). Omit candidates with no hits. A chunk may be cited by several slugs. If a significant item is missing from <candidate_slugs>, add it under new_slugs.\nOutput ONLY JSON: {{\"citations\":{{\"entity/x\":[\"c000\"]}},\"new_slugs\":[{{\"type\":\"entity\",\"name\":\"\",\"slug\":\"\",\"aliases\":[],\"description\":\"\",\"details\":\"\",\"source_chunks\":[\"c000\"]}}]}}\n</instructions>\n\n<candidate_slugs>\n{slugs_xml}\n</candidate_slugs>\n\n<chunks>\n{chunks_xml}\n</chunks>"
+    )
+}
+
+/// A junk name is not a page. A type outside the wiki set becomes `entity`.
+fn candidate_from_new_slug(
+    item: ExtractedItem,
+    chunk_aliases: &[String],
+    alias_map: &[(String, Uuid)],
+) -> Option<Candidate> {
+    if junk_item_name(&item.name) {
+        return None;
+    }
+    let page_type = if ALL_PAGE_TYPES.contains(&item.page_type.as_str()) {
+        item.page_type
+    } else {
+        PAGE_ENTITY.into()
+    };
+    Some(Candidate {
+        title: item.name,
+        slug: item.slug,
+        page_type,
+        aliases: item.aliases,
+        about: item.description,
+        details: item.details,
+        source_refs: resolve_aliases(chunk_aliases, alias_map),
+    })
 }
 
 /// Brain Pass 1..N: `classifyChunkCitations`. No HTTP → empty (caller uses substring).
