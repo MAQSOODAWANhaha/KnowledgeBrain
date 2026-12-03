@@ -557,6 +557,32 @@ fn format_faq_content(question: &str, answer: &str) -> String {
     format!("Q: {}\nA: {}", question.trim(), answer.trim())
 }
 
+/// Insert the embedding for a chunk that has no row yet.
+/// Revision refresh updates an existing row and must not use this statement.
+async fn insert_new_chunk_embedding(
+    conn: &mut sqlx::PgConnection,
+    chunk_id: Uuid,
+    version_id: Uuid,
+    document_id: Uuid,
+    vector: &[f32],
+    index_text: &str,
+) -> Result<(), MaintenanceError> {
+    let lit = vector_literal(vector);
+    sqlx::query(
+        "INSERT INTO knowledge_chunk_embeddings
+            (chunk_id, product_version_id, document_id, embedding, tsv, content)
+         VALUES ($1,$2,$3,CAST($4 AS vector),to_tsvector('simple',$5),$5)",
+    )
+    .bind(chunk_id)
+    .bind(version_id)
+    .bind(document_id)
+    .bind(&lit)
+    .bind(index_text)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
 async fn require_owned_version(pool: &PgPool, scope: VersionScope) -> Result<(), MaintenanceError> {
     let ok: bool = sqlx::query_scalar(
         "SELECT EXISTS(
@@ -674,19 +700,8 @@ pub async fn create_faq_entry(
     .await?;
 
     if vector_on || keyword_on {
-        let lit = vector_literal(&vector);
-        sqlx::query(
-            "INSERT INTO knowledge_chunk_embeddings
-                (chunk_id, product_version_id, document_id, embedding, tsv, content)
-             VALUES ($1,$2,$3,CAST($4 AS vector),to_tsvector('simple',$5),$5)",
-        )
-        .bind(chunk_id)
-        .bind(version_id)
-        .bind(doc_id)
-        .bind(&lit)
-        .bind(&index_text)
-        .execute(&mut *tx)
-        .await?;
+        insert_new_chunk_embedding(&mut tx, chunk_id, version_id, doc_id, &vector, &index_text)
+            .await?;
     }
 
     let citations_json = serde_json::json!(standard_citations);
@@ -1298,19 +1313,8 @@ async fn apply_sync_upserts(
         .await?;
 
         if vector_on || keyword_on {
-            let lit = vector_literal(&vector);
-            sqlx::query(
-                "INSERT INTO knowledge_chunk_embeddings
-                    (chunk_id, product_version_id, document_id, embedding, tsv, content)
-                 VALUES ($1,$2,$3,CAST($4 AS vector),to_tsvector('simple',$5),$5)",
-            )
-            .bind(chunk_id)
-            .bind(version_id)
-            .bind(doc_id)
-            .bind(&lit)
-            .bind(&index_text)
-            .execute(&mut *tx)
-            .await?;
+            insert_new_chunk_embedding(&mut tx, chunk_id, version_id, doc_id, &vector, &index_text)
+                .await?;
         }
 
         let is_replace = previous_document_id.is_some();
