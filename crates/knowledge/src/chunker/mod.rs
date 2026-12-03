@@ -256,32 +256,58 @@ pub fn annotate_source_locators(
     units: &[docparser::StructuredSourceUnit],
     contract: Option<&docparser::SourceContract>,
 ) {
-    let mut char_bytes: Vec<_> = markdown.char_indices().map(|(i, _)| i).collect();
+    let mut char_bytes: Vec<_> = markdown.char_indices().map(|(index, _)| index).collect();
     char_bytes.push(markdown.len());
     for (chunk_index, chunk) in chunks.iter_mut().enumerate() {
-        let start = char_offset_byte(&char_bytes, markdown.len(), chunk.start_at);
-        let end = char_offset_byte(&char_bytes, markdown.len(), chunk.end_at);
-        let mut hits = Vec::new();
-        for unit in units {
-            let identity = matching_unit_identity(contract, unit);
-            let mapped = identity.is_some_and(|identity| !identity.rendered_spans.is_empty());
-            let intersects =
-                identity.is_some_and(|identity| spans_overlap_window(identity, start, end));
-            if !chunk_keeps_source_unit(chunk_index, mapped, intersects) {
-                continue;
-            }
-            let locations = match (contract, identity) {
-                (Some(contract), Some(identity)) => {
-                    physical_evidence_locations(markdown, start..end, unit, identity, contract)
-                }
-                _ => Vec::new(),
-            };
-            hits.push(source_unit_record(unit, identity, locations, intersects));
-        }
+        let window = ChunkSourceWindow {
+            markdown,
+            chunk_index,
+            start: char_offset_byte(&char_bytes, markdown.len(), chunk.start_at),
+            end: char_offset_byte(&char_bytes, markdown.len(), chunk.end_at),
+        };
+        let hits: Vec<_> = units
+            .iter()
+            .filter_map(|unit| kept_source_unit(&window, unit, contract))
+            .collect();
         if !hits.is_empty() {
             chunk.source_locator = Some(serde_json::Value::Array(hits));
         }
     }
+}
+
+/// Byte window of one chunk. Source units are tested against this span.
+struct ChunkSourceWindow<'a> {
+    markdown: &'a str,
+    chunk_index: usize,
+    start: usize,
+    end: usize,
+}
+
+/// The record for a unit this chunk keeps, in source order.
+/// An overlap is resolved evidence. An unmapped unit stays only on the first chunk.
+fn kept_source_unit(
+    window: &ChunkSourceWindow<'_>,
+    unit: &docparser::StructuredSourceUnit,
+    contract: Option<&docparser::SourceContract>,
+) -> Option<serde_json::Value> {
+    let identity = matching_unit_identity(contract, unit);
+    let mapped = identity.is_some_and(|identity| !identity.rendered_spans.is_empty());
+    let intersects =
+        identity.is_some_and(|identity| spans_overlap_window(identity, window.start, window.end));
+    if !chunk_keeps_source_unit(window.chunk_index, mapped, intersects) {
+        return None;
+    }
+    let locations = match (contract, identity) {
+        (Some(contract), Some(identity)) => physical_evidence_locations(
+            window.markdown,
+            window.start..window.end,
+            unit,
+            identity,
+            contract,
+        ),
+        _ => Vec::new(),
+    };
+    Some(source_unit_record(unit, identity, locations, intersects))
 }
 
 /// `start_at` / `end_at` count chars. The table is one byte index per char, plus the end.
