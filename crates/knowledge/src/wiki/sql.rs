@@ -186,11 +186,6 @@ async fn write_wiki_pages_and_folders(
         .await?;
     }
     for page in changes.pages {
-        let source_refs = page
-            .source_refs
-            .iter()
-            .map(Uuid::to_string)
-            .collect::<Vec<_>>();
         sqlx::query(
             "INSERT INTO knowledge_wiki_pages
               (id,product_version_id,slug,title,content,page_type,status,summary,aliases,
@@ -211,13 +206,8 @@ async fn write_wiki_pages_and_folders(
         .bind(page.status)
         .bind(&page.summary)
         .bind(serde_json::json!(page.aliases))
-        .bind(serde_json::json!(source_refs))
-        .bind(serde_json::json!(
-            page.chunk_refs
-                .iter()
-                .map(Uuid::to_string)
-                .collect::<Vec<_>>()
-        ))
+        .bind(json_uuid_list(&page.source_refs))
+        .bind(json_uuid_list(&page.chunk_refs))
         .bind(serde_json::json!(page.category_path))
         .bind(page.folder_id)
         .execute(&mut **tx)
@@ -291,7 +281,6 @@ pub async fn upsert_wiki_page(
     page: &crate::WikiPage,
     _source_document_id: Option<Uuid>,
 ) -> Result<(), sqlx::Error> {
-    let refs: Vec<String> = page.source_refs.iter().map(|id| id.to_string()).collect();
     sqlx::query(
         "INSERT INTO knowledge_wiki_pages
             (id, product_version_id, slug, title, content, page_type, status,
@@ -320,18 +309,19 @@ pub async fn upsert_wiki_page(
     .bind(page.status)
     .bind(&page.summary)
     .bind(serde_json::json!(page.aliases))
-    .bind(serde_json::json!(refs))
-    .bind(serde_json::json!(
-        page.chunk_refs
-            .iter()
-            .map(|id| id.to_string())
-            .collect::<Vec<_>>()
-    ))
+    .bind(json_uuid_list(&page.source_refs))
+    .bind(json_uuid_list(&page.chunk_refs))
     .bind(serde_json::json!(page.category_path))
     .bind(page.folder_id)
     .execute(pool)
     .await?;
     Ok(())
+}
+
+/// Wiki pages store document and chunk ids as a JSON array of strings.
+/// Both writers share this encoding so either column reads back the same way.
+fn json_uuid_list(ids: &[Uuid]) -> serde_json::Value {
+    serde_json::json!(ids.iter().map(Uuid::to_string).collect::<Vec<_>>())
 }
 
 pub async fn upsert_wiki_folder(
