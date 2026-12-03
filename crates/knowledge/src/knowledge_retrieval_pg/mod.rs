@@ -30,6 +30,15 @@ macro_rules! workspace_product_kind_sql {
     };
 }
 
+/// Document `d` is not deleted, not cancelled, enabled, and index-ready.
+/// Lexical recall and the exact scope both use it, so a version with no such
+/// document stays eligible instead of disappearing from the result.
+macro_rules! live_enabled_document_sql {
+    () => {
+        "d.deleted_at IS NULL AND d.parse_status NOT IN ('deleting','deleted','cancelled') AND d.enable_status='enabled' AND d.index_ready"
+    };
+}
+
 pub(crate) mod http_v2;
 pub(crate) mod rerank_v2;
 mod semantic_v2;
@@ -254,7 +263,9 @@ async fn load_lexical_rows(
            JOIN knowledge_products p ON p.workspace_id=w.id
            JOIN knowledge_product_versions pv ON pv.product_id=p.id AND p.current_version_id=pv.id
            LEFT JOIN knowledge_documents d ON d.product_version_id=pv.id
-            AND d.deleted_at IS NULL AND d.parse_status NOT IN ('deleting','deleted','cancelled') AND d.enable_status='enabled' AND d.index_ready
+            AND ",
+        live_enabled_document_sql!(),
+        "
            LEFT JOIN knowledge_chunks c ON c.document_id=d.id AND c.product_version_id=pv.id AND c.generation=d.active_generation
             AND octet_length(convert_to(c.content,'UTF8')) <= $3
           WHERE w.kind=$1 AND pv.status='active' AND pv.deleted_at IS NULL
@@ -734,7 +745,9 @@ impl PostgresKnowledgeRetrievalAdapter {
                JOIN knowledge_products p ON p.workspace_id=w.id
                JOIN knowledge_product_versions pv ON pv.product_id=p.id
                LEFT JOIN knowledge_documents d ON d.product_version_id=pv.id
-                AND d.deleted_at IS NULL AND d.parse_status NOT IN ('deleting','deleted','cancelled') AND d.enable_status='enabled' AND d.index_ready
+                AND ",
+            live_enabled_document_sql!(),
+            "
                LEFT JOIN knowledge_chunks c ON c.document_id=d.id AND c.product_version_id=pv.id AND c.generation=d.active_generation
                 AND c.chunk_type=ANY($3::text[])
                 AND (c.chunk_type<>'image_ocr' OR EXISTS (SELECT 1 FROM knowledge_image_chunk_links mapping WHERE mapping.chunk_id=c.id))
