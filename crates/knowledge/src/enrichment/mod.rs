@@ -310,8 +310,8 @@ fn question_neighbor_context(
     prev_id: Option<Uuid>,
     next_id: Option<Uuid>,
 ) -> String {
-    let prev = neighbor_content_in(chunks, prev_id, chunk, true);
-    let next = neighbor_content_in(chunks, next_id, chunk, false);
+    let prev = neighbor_content_in(chunks, prev_id, chunk, NeighborSide::Previous);
+    let next = neighbor_content_in(chunks, next_id, chunk, NeighborSide::Next);
     surrounding_context(&prev, &next)
 }
 
@@ -388,34 +388,44 @@ fn write_question_chunks(
     Ok(())
 }
 
+/// Which side of a text chunk supplies question context.
+enum NeighborSide {
+    /// Latest root text that ends at or before this chunk.
+    Previous,
+    /// Earliest root text that starts at or after this chunk.
+    Next,
+}
+
+/// Hinted text wins, whatever its chunk type. Without a hint, only another root
+/// text chunk on this side is used. A missing side is an empty string.
 fn neighbor_content_in(
     chunks: &std::collections::HashMap<Uuid, Chunk>,
     hinted: Option<Uuid>,
-    ch: &Chunk,
-    prev: bool,
+    chunk: &Chunk,
+    side: NeighborSide,
 ) -> String {
     if let Some(id) = hinted
-        && let Some(n) = chunks.get(&id)
+        && let Some(neighbor) = chunks.get(&id)
     {
-        return n.content.clone();
+        return neighbor.content.clone();
     }
-    let cand = chunks.values().filter(|o| {
-        o.document_id == ch.document_id
-            && o.chunk_type == "text"
-            && o.parent_chunk_id.is_none()
-            && o.id != ch.id
+    let candidates = chunks.values().filter(|other| {
+        other.document_id == chunk.document_id
+            && other.chunk_type == "text"
+            && other.parent_chunk_id.is_none()
+            && other.id != chunk.id
     });
-    if prev {
-        cand.filter(|o| o.end_at <= ch.start_at)
-            .max_by_key(|o| o.end_at)
-            .map(|o| o.content.clone())
-            .unwrap_or_default()
-    } else {
-        cand.filter(|o| o.start_at >= ch.end_at)
-            .min_by_key(|o| o.start_at)
-            .map(|o| o.content.clone())
-            .unwrap_or_default()
-    }
+    let chosen = match side {
+        NeighborSide::Previous => candidates
+            .filter(|other| other.end_at <= chunk.start_at)
+            .max_by_key(|other| other.end_at),
+        NeighborSide::Next => candidates
+            .filter(|other| other.start_at >= chunk.end_at)
+            .min_by_key(|other| other.start_at),
+    };
+    chosen
+        .map(|other| other.content.clone())
+        .unwrap_or_default()
 }
 
 fn drop_prior_question_chunks_job(job: &mut DocJob, parent_ids: &[Uuid]) {
@@ -1567,8 +1577,18 @@ mod tests {
                 },
             );
         }
-        let hinted_prev = neighbor_content_in(&job.chunks, Some(prev), &job.chunks[&mid], true);
-        let hinted_next = neighbor_content_in(&job.chunks, Some(next), &job.chunks[&mid], false);
+        let hinted_prev = neighbor_content_in(
+            &job.chunks,
+            Some(prev),
+            &job.chunks[&mid],
+            NeighborSide::Previous,
+        );
+        let hinted_next = neighbor_content_in(
+            &job.chunks,
+            Some(next),
+            &job.chunks[&mid],
+            NeighborSide::Next,
+        );
         assert!(hinted_prev.contains("fabric topology"));
         assert!(hinted_next.contains("power verification"));
         generate_questions_on_job(&mut job, &[mid], &[Some(prev)], &[Some(next)], 0).unwrap();
