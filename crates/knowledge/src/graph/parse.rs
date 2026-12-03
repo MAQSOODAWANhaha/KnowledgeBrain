@@ -51,48 +51,59 @@ pub fn parse_graph(text: &str) -> Result<GraphData, String> {
     if content.trim().is_empty() {
         return Err("empty or invalid input string".into());
     }
-    let parsed: Value =
-        serde_json::from_str(&content).map_err(|e| format!("failed to parse JSON content: {e}"))?;
-    let items: Vec<Value> = match parsed {
-        Value::Array(a) => a,
+    let mut data = graph_from_json(&content)?;
+    rebuild_graph(&mut data);
+    Ok(data)
+}
+
+/// A JSON array, or one object treated as a single-item list.
+fn graph_from_json(content: &str) -> Result<GraphData, String> {
+    let parsed: Value = serde_json::from_str(content)
+        .map_err(|error| format!("failed to parse JSON content: {error}"))?;
+    let items = match parsed {
+        Value::Array(items) => items,
         Value::Object(_) => vec![parsed],
         _ => return Err("expected list or dict".into()),
     };
     let mut data = GraphData::default();
-    for group in items {
-        let Some(obj) = group.as_object() else {
+    for item in items {
+        let Some(fields) = item.as_object() else {
             return Err("each item in the sequence must be a mapping".into());
         };
-        if let Some(name) = obj.get(NODE_PREFIX) {
-            let attributes = obj
-                .get(&format!("{NODE_PREFIX}{ATTR_SUFFIX}"))
-                .and_then(|v| v.as_array())
-                .map(|a| {
-                    a.iter()
-                        .map(|x| match x {
-                            Value::String(s) => s.clone(),
-                            other => other.to_string(),
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            data.nodes.push(ExtractedNode {
-                name: value_as_string(name),
-                attributes,
-            });
-        } else if let (Some(src), Some(dst)) = (obj.get(REL_SOURCE), obj.get(REL_TARGET)) {
-            data.relations.push(ExtractedRel {
-                node1: value_as_string(src),
-                node2: value_as_string(dst),
-                rel_type: obj
-                    .get(REL_PREFIX)
-                    .map(value_as_string)
-                    .unwrap_or_else(|| "RELATES_TO".into()),
-            });
-        }
+        push_graph_item(&mut data, fields);
     }
-    rebuild_graph(&mut data);
     Ok(data)
+}
+
+/// An `entity` field is a node. Otherwise `entity1` and `entity2` are a relation.
+/// A mapping with neither is ignored. A missing relation type is `RELATES_TO`.
+fn push_graph_item(data: &mut GraphData, fields: &serde_json::Map<String, Value>) {
+    if let Some(name) = fields.get(NODE_PREFIX) {
+        let attribute_key = format!("{NODE_PREFIX}{ATTR_SUFFIX}");
+        data.nodes.push(ExtractedNode {
+            name: value_as_string(name),
+            attributes: attribute_strings(fields.get(&attribute_key)),
+        });
+        return;
+    }
+    let (Some(source), Some(target)) = (fields.get(REL_SOURCE), fields.get(REL_TARGET)) else {
+        return;
+    };
+    data.relations.push(ExtractedRel {
+        node1: value_as_string(source),
+        node2: value_as_string(target),
+        rel_type: fields
+            .get(REL_PREFIX)
+            .map(value_as_string)
+            .unwrap_or_else(|| "RELATES_TO".into()),
+    });
+}
+
+fn attribute_strings(value: Option<&Value>) -> Vec<String> {
+    value
+        .and_then(Value::as_array)
+        .map(|items| items.iter().map(value_as_string).collect())
+        .unwrap_or_default()
 }
 
 fn rebuild_graph(graph: &mut GraphData) {
