@@ -483,27 +483,47 @@ pub fn cite_with_llm(
     if batches.is_empty() {
         return (HashMap::new(), Vec::new());
     }
-    type BatchOut = (HashMap<String, Vec<Uuid>>, Vec<Candidate>);
-    let collected = std::sync::Mutex::new(Vec::<BatchOut>::new());
+    merge_citation_batches(classify_citation_batches(
+        model, &slugs_xml, &batches, language,
+    ))
+}
+
+type CitationBatch = (HashMap<String, Vec<Uuid>>, Vec<Candidate>);
+
+/// Workers take the next batch index until none remain. Merge order is finish order.
+fn classify_citation_batches(
+    model: &str,
+    slugs_xml: &str,
+    batches: &[Vec<&Chunk>],
+    language: &str,
+) -> Vec<CitationBatch> {
+    let collected = std::sync::Mutex::new(Vec::new());
     let next = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|scope| {
         let workers = MAX_CITATION_BATCH_CONCURRENCY.min(batches.len()).max(1);
         for _ in 0..workers {
             scope.spawn(|| {
                 loop {
-                    let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    if i >= batches.len() {
+                    let index = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if index >= batches.len() {
                         break;
                     }
-                    let one = classify_one_batch(model, &slugs_xml, &batches[i], language);
+                    let one = classify_one_batch(model, slugs_xml, &batches[index], language);
                     collected.lock().expect("cite batch mutex").push(one);
                 }
             });
         }
     });
+    collected.into_inner().expect("cite batch mutex")
+}
+
+/// Union chunk ids for each slug, then sort and drop duplicates. New pages stay in finish order.
+fn merge_citation_batches(
+    batches: Vec<CitationBatch>,
+) -> (HashMap<String, Vec<Uuid>>, Vec<Candidate>) {
     let mut citations: HashMap<String, Vec<Uuid>> = HashMap::new();
-    let mut news: Vec<Candidate> = Vec::new();
-    for (part, extra) in collected.into_inner().expect("cite batch mutex") {
+    let mut news = Vec::new();
+    for (part, extra) in batches {
         for (slug, ids) in part {
             citations.entry(slug).or_default().extend(ids);
         }
