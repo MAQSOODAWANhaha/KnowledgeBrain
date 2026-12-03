@@ -909,17 +909,43 @@ fn ocr_output_token_budget() -> u32 {
 // admission estimate, not a promise about an unknown provider's image tokenizer.
 const OCR_IMAGE_TOKEN_RESERVE: usize = 16_384;
 
+/// Requested output, or at most a quarter of a known chat context.
+/// A known context never yields zero tokens.
+fn capped_ocr_output_tokens(context: Option<usize>, requested_output: u32) -> usize {
+    let requested = requested_output as usize;
+    context.map_or(requested, |context| requested.min((context / 4).max(1)))
+}
+
+/// Text-envelope bytes, a fixed margin, the image reserve, output, and a
+/// safety slice must fit. The image URL is still empty, so its base64 is not
+/// charged as text.
+fn ocr_admission_fits(
+    context: usize,
+    text_envelope_bytes: usize,
+    output_tokens: usize,
+) -> Result<(), String> {
+    let safety = (context / 16).clamp(1, 4096);
+    let required = text_envelope_bytes
+        .checked_add(40)
+        .and_then(|tokens| tokens.checked_add(OCR_IMAGE_TOKEN_RESERVE))
+        .and_then(|tokens| tokens.checked_add(output_tokens))
+        .and_then(|tokens| tokens.checked_add(safety))
+        .ok_or("OCR request budget overflow")?;
+    if required > context {
+        return Err(format!(
+            "OCR request exceeds Chat context budget: conservative input/image/output/safety estimate {required} > {context}; use a larger Chat context supported by the provider or an independent OCR model"
+        ));
+    }
+    Ok(())
+}
+
 fn vlm_request_body(
     config: &platform::VisionModelConfig,
     prompt: &str,
     image_url: &str,
     requested_output: u32,
 ) -> Result<serde_json::Value, String> {
-    let output = config
-        .chat_context_tokens
-        .map_or(requested_output as usize, |context| {
-            (requested_output as usize).min((context / 4).max(1))
-        });
+    let output = capped_ocr_output_tokens(config.chat_context_tokens, requested_output);
     let mut body = serde_json::json!({
         "model": config.model, "stream": true, "max_tokens": output,
         "messages": [{"role":"user", "content":[
@@ -928,21 +954,8 @@ fn vlm_request_body(
         ]}]
     });
     if let Some(context) = config.chat_context_tokens {
-        // UTF-8 bytes conservatively account for the complete serialized text
-        // envelope; image bytes are charged separately, never as base64 text.
-        let text = serde_json::to_vec(&body).map_err(|e| e.to_string())?.len();
-        let safety = (context / 16).clamp(1, 4096);
-        let required = text
-            .checked_add(40)
-            .and_then(|n| n.checked_add(OCR_IMAGE_TOKEN_RESERVE))
-            .and_then(|n| n.checked_add(output))
-            .and_then(|n| n.checked_add(safety))
-            .ok_or("OCR request budget overflow")?;
-        if required > context {
-            return Err(format!(
-                "OCR request exceeds Chat context budget: conservative input/image/output/safety estimate {required} > {context}; use a larger Chat context supported by the provider or an independent OCR model"
-            ));
-        }
+        let text_envelope_bytes = serde_json::to_vec(&body).map_err(|e| e.to_string())?.len();
+        ocr_admission_fits(context, text_envelope_bytes, output)?;
     }
     body["messages"][0]["content"][1]["image_url"]["url"] = image_url.into();
     Ok(body)
