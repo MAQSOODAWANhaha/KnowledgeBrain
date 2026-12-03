@@ -1670,19 +1670,35 @@ pub async fn fail_now(
 
 pub async fn run_kb_delete(pool: &PgPool, product_version_id: Uuid) -> Result<(), String> {
     let _ = crate::cancel_active_docs_for_versions(pool, &[product_version_id]).await;
-    let docs: Vec<Uuid> = sqlx::query_scalar(
+    for document_id in live_version_documents(pool, product_version_id).await? {
+        crate::set_parse_status(pool, document_id, crate::ParseStatus::Deleting, "")
+            .await
+            .map_err(|e| e.to_string())?;
+        crate::pipeline::run_list_delete(pool, document_id).await?;
+    }
+    archive_deleted_version(pool, product_version_id).await?;
+    if let Some(product_id) = version_product_id(pool, product_version_id).await? {
+        let _ = crate::delete_empty_product(pool, product_id).await;
+    }
+    Ok(())
+}
+
+/// Documents still attached to the version, including ones not yet marked deleting.
+async fn live_version_documents(
+    pool: &PgPool,
+    product_version_id: Uuid,
+) -> Result<Vec<Uuid>, String> {
+    sqlx::query_scalar(
         "SELECT id FROM knowledge_documents WHERE product_version_id = $1 AND deleted_at IS NULL",
     )
     .bind(product_version_id)
     .fetch_all(pool)
     .await
-    .map_err(|e| e.to_string())?;
-    for did in docs {
-        crate::set_parse_status(pool, did, crate::ParseStatus::Deleting, "")
-            .await
-            .map_err(|e| e.to_string())?;
-        crate::pipeline::run_list_delete(pool, did).await?;
-    }
+    .map_err(|e| e.to_string())
+}
+
+/// Archive the version and stop it being any product's current version.
+async fn archive_deleted_version(pool: &PgPool, product_version_id: Uuid) -> Result<(), String> {
     sqlx::query(
         "UPDATE knowledge_product_versions SET status = 'archived', deleted_at = now(), updated_at = now()
          WHERE id = $1",
@@ -1698,16 +1714,18 @@ pub async fn run_kb_delete(pool: &PgPool, product_version_id: Uuid) -> Result<()
     .execute(pool)
     .await
     .map_err(|e| e.to_string())?;
-    let pid: Option<Uuid> =
-        sqlx::query_scalar("SELECT product_id FROM knowledge_product_versions WHERE id = $1")
-            .bind(product_version_id)
-            .fetch_optional(pool)
-            .await
-            .map_err(|e| e.to_string())?;
-    if let Some(pid) = pid {
-        let _ = crate::delete_empty_product(pool, pid).await;
-    }
     Ok(())
+}
+
+async fn version_product_id(
+    pool: &PgPool,
+    product_version_id: Uuid,
+) -> Result<Option<Uuid>, String> {
+    sqlx::query_scalar("SELECT product_id FROM knowledge_product_versions WHERE id = $1")
+        .bind(product_version_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 struct PendingReparse {
