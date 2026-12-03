@@ -76,28 +76,11 @@ impl CompletionResult {
 pub fn collect_completion(body: &str) -> Result<CompletionResult, String> {
     let streaming = looks_like_sse(body);
     let turn = collect_chat_turn(body)?;
-    let mut request_id = None;
-    let done_seen = if streaming {
-        let normalized = body.replace("\r\n", "\n");
-        let complete_terminal = normalized
-            .split_inclusive("\n\n")
-            .any(|event| event.ends_with("\n\n") && event.trim() == "data: [DONE]");
-        let mut done = false;
-        for data in sse_data_payloads(body) {
-            if data == "[DONE]" {
-                done = true;
-                break;
-            }
-            let value: Value = serde_json::from_str(&data).map_err(|e| e.to_string())?;
-            if let Some(id) = value["id"].as_str() {
-                request_id = Some(id.to_owned());
-            }
-        }
-        done && complete_terminal
+    let (done_seen, request_id) = if streaming {
+        finished_sse_stream(body)?
     } else {
         let value: Value = serde_json::from_str(body).map_err(|e| e.to_string())?;
-        request_id = value["id"].as_str().map(str::to_owned);
-        true
+        (true, value["id"].as_str().map(str::to_owned))
     };
     Ok(CompletionResult {
         content: turn.content,
@@ -107,6 +90,29 @@ pub fn collect_completion(body: &str) -> Result<CompletionResult, String> {
         usage: turn.usage,
         provider_request_id: request_id,
     })
+}
+
+/// A stream is finished only when `[DONE]` is a data payload and that payload
+/// is a closed event (`data: [DONE]` followed by a blank line). The provider
+/// id is the last JSON `id` before that payload.
+fn finished_sse_stream(body: &str) -> Result<(bool, Option<String>), String> {
+    let normalized = body.replace("\r\n", "\n");
+    let closed_done = normalized
+        .split_inclusive("\n\n")
+        .any(|event| event.ends_with("\n\n") && event.trim() == "data: [DONE]");
+    let mut request_id = None;
+    let mut done = false;
+    for data in sse_data_payloads(body) {
+        if data == "[DONE]" {
+            done = true;
+            break;
+        }
+        let value: Value = serde_json::from_str(&data).map_err(|e| e.to_string())?;
+        if let Some(id) = value["id"].as_str() {
+            request_id = Some(id.to_owned());
+        }
+    }
+    Ok((done && closed_done, request_id))
 }
 
 pub fn collect_chat_content(body: &str) -> Result<String, String> {
