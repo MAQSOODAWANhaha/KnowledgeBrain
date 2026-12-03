@@ -1642,20 +1642,30 @@ fn lexical_score(requirement: &str, content: &str) -> Decimal {
     Decimal::from(matched as u64) / Decimal::from(required.len() as u64)
 }
 
+/// Two or more whitespace words stay those words. One word, or none, becomes
+/// overlapping character pairs so text without spaces, including CJK, still matches.
 fn lexical_terms(value: &str) -> HashSet<String> {
-    let words: Vec<String> = value
+    let words = whitespace_words(value);
+    if words.len() > 1 {
+        return words.into_iter().collect();
+    }
+    character_bigrams(value)
+}
+
+fn whitespace_words(value: &str) -> Vec<String> {
+    value
         .split_whitespace()
         .map(str::trim)
         .filter(|part| !part.is_empty())
         .map(ToOwned::to_owned)
-        .collect();
-    if words.len() > 1 {
-        return words.into_iter().collect();
-    }
+        .collect()
+}
+
+fn character_bigrams(value: &str) -> HashSet<String> {
     let chars: Vec<char> = value.chars().filter(|ch| !ch.is_whitespace()).collect();
     chars
         .windows(2)
-        .map(|window| window.iter().collect::<String>())
+        .map(|window| window.iter().collect())
         .collect()
 }
 
