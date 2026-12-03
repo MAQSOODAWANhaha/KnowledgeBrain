@@ -998,36 +998,42 @@ async fn literal_ocr_with_config(
     .await
 }
 
+/// Subdivide one persisted object. Each crop is one stopped PNG OCR call.
 fn recognize_image_regions(image_key: &str, prompt: &str) -> Result<regions::Recognition, String> {
+    let image = decoded_object_image(image_key)?;
+    let budget = ocr_region_budget();
+    Ok(tokio::task::block_in_place(|| {
+        regions::recognize(&image, budget.depth, budget.calls, |png| {
+            stopped_png_ocr(prompt, png)
+        })
+    }))
+}
+
+/// `objects/{sha256}` pixels in display orientation. A missing prefix is not a blob key.
+fn decoded_object_image(image_key: &str) -> Result<image::DynamicImage, String> {
     let hash = image_key
         .strip_prefix("objects/")
         .ok_or("required OCR image is not a persisted object")?;
     let bytes = platform::read_blob(hash).map_err(|e| e.to_string())?;
-    let image = oriented_image::decode(&bytes, image::Limits::default())
-        .map_err(|e| format!("decode OCR image: {e}"))?;
-    let budget = ocr_region_budget();
-    tokio::task::block_in_place(|| {
-        Ok(regions::recognize(
-            &image,
-            budget.depth,
-            budget.calls,
-            |bytes| {
-                let config = platform::vlm_config()?;
-                let url = inline_image_data_url("image/png", bytes);
-                let body = vlm_request_body(&config, prompt, &url, ocr_output_token_budget())?;
-                let turn = crate::models::chat_complete_text_once(
-                    &chat::completions_url_for_vlm(&config.base_url),
-                    &config.api_key,
-                    body,
-                    std::time::Duration::from_secs(180),
-                )?;
-                if turn.finish_reason != "stop" || !turn.tool_calls.is_empty() {
-                    return Err(format!("incomplete OCR: {}", turn.finish_reason));
-                }
-                Ok(turn.content)
-            },
-        ))
-    })
+    oriented_image::decode(&bytes, image::Limits::default())
+        .map_err(|e| format!("decode OCR image: {e}"))
+}
+
+/// One blocking PNG crop. A non-stop finish or any tool call is incomplete.
+fn stopped_png_ocr(prompt: &str, png: &[u8]) -> Result<String, String> {
+    let config = platform::vlm_config()?;
+    let url = inline_image_data_url("image/png", png);
+    let body = vlm_request_body(&config, prompt, &url, ocr_output_token_budget())?;
+    let turn = crate::models::chat_complete_text_once(
+        &chat::completions_url_for_vlm(&config.base_url),
+        &config.api_key,
+        body,
+        std::time::Duration::from_secs(180),
+    )?;
+    if turn.finish_reason != "stop" || !turn.tool_calls.is_empty() {
+        return Err(format!("incomplete OCR: {}", turn.finish_reason));
+    }
+    Ok(turn.content)
 }
 
 pub use regions::{Fragment as OcrFragment, Recognition as OcrRecognition};
