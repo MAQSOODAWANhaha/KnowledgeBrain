@@ -1369,6 +1369,24 @@ impl SyncBasis {
         }
         Ok(())
     }
+
+    /// Cursor moves only after the item writes. A changed `updated_at` conflicts
+    /// instead of publishing a cursor for a source this batch did not see.
+    async fn record_cursor(&self, pool: &PgPool, cursor: &str) -> Result<(), MaintenanceError> {
+        let mut tx = pool.begin().await?;
+        self.lock(&mut tx).await?;
+        sqlx::query(
+            "UPDATE knowledge_sync_sources
+             SET cursor = $2, last_synced_at = clock_timestamp(), updated_at = clock_timestamp()
+             WHERE id = $1",
+        )
+        .bind(self.source_id)
+        .bind(cursor)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
 }
 
 type SyncItemSnapshot = (Uuid, String, Option<Uuid>, String);
@@ -1398,22 +1416,7 @@ pub async fn apply_sync_batch(
 ) -> Result<SyncBatchReceipt, MaintenanceError> {
     require_owned_version(pool, scope).await?;
     let version_id = scope.version_id;
-    let src_row = sqlx::query(
-        "SELECT source_key, delete_policy, updated_at
-         FROM knowledge_sync_sources
-         WHERE id = $1 AND product_version_id = $2",
-    )
-    .bind(source_id)
-    .bind(version_id)
-    .fetch_optional(pool)
-    .await?
-    .ok_or_else(|| MaintenanceError::not_found("sync source not found"))?;
-    let source_key: String = src_row.try_get("source_key")?;
-    let delete_policy: String = src_row.try_get("delete_policy")?;
-    let basis = SyncBasis {
-        source_id,
-        updated_at: src_row.try_get("updated_at")?,
-    };
+    let source = load_sync_source(pool, version_id, source_id).await?;
     let (vector_on, keyword_on) = version_indexing_flags(pool, version_id).await?;
 
     if vector_on && !upserts.is_empty() && index::embedding_http_configured() {
@@ -1424,9 +1427,9 @@ pub async fn apply_sync_batch(
 
     let mut receipt = SyncBatchReceipt {
         source_id,
-        source_key,
+        source_key: source.source_key,
         cursor: cursor.to_string(),
-        delete_policy,
+        delete_policy: source.delete_policy,
         created: 0,
         unchanged: 0,
         replaced: 0,
@@ -1439,26 +1442,47 @@ pub async fn apply_sync_batch(
         upserts,
         vector_on,
         keyword_on,
-        &basis,
+        &source.basis,
         &mut receipt,
     )
     .await?;
-    apply_sync_deletions(pool, deletes, &basis, &mut receipt).await?;
-    let mut tx = pool.begin().await?;
-    basis.lock(&mut tx).await?;
+    apply_sync_deletions(pool, deletes, &source.basis, &mut receipt).await?;
+    source.basis.record_cursor(pool, cursor).await?;
+    Ok(receipt)
+}
 
-    sqlx::query(
-        "UPDATE knowledge_sync_sources
-         SET cursor = $2, last_synced_at = clock_timestamp(), updated_at = clock_timestamp()
-         WHERE id = $1",
+/// Source identity captured before any item in this batch is written.
+struct LoadedSyncSource {
+    source_key: String,
+    delete_policy: String,
+    basis: SyncBasis,
+}
+
+/// A source that is not on this version is not found. `updated_at` is the basis
+/// rechecked before the cursor moves.
+async fn load_sync_source(
+    pool: &PgPool,
+    version_id: Uuid,
+    source_id: Uuid,
+) -> Result<LoadedSyncSource, MaintenanceError> {
+    let row = sqlx::query(
+        "SELECT source_key, delete_policy, updated_at
+         FROM knowledge_sync_sources
+         WHERE id = $1 AND product_version_id = $2",
     )
     .bind(source_id)
-    .bind(cursor)
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
-
-    Ok(receipt)
+    .bind(version_id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| MaintenanceError::not_found("sync source not found"))?;
+    Ok(LoadedSyncSource {
+        source_key: row.try_get("source_key")?,
+        delete_policy: row.try_get("delete_policy")?,
+        basis: SyncBasis {
+            source_id,
+            updated_at: row.try_get("updated_at")?,
+        },
+    })
 }
 
 /// Indexing flags and cursor captured before any item in this batch is written.
