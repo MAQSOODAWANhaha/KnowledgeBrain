@@ -22,6 +22,14 @@ use sqlx::{PgPool, Postgres, Row, Transaction};
 use std::{collections::BTreeMap, collections::HashMap, collections::HashSet, sync::Arc};
 use uuid::Uuid;
 
+/// `$1` is the workspace kind. A product line only sees products.
+/// A company workspace only sees libraries.
+macro_rules! workspace_product_kind_sql {
+    () => {
+        "(($1='product_line' AND p.kind='product') OR ($1='company' AND p.kind='library'))"
+    };
+}
+
 pub(crate) mod http_v2;
 pub(crate) mod rerank_v2;
 mod semantic_v2;
@@ -239,7 +247,7 @@ async fn load_lexical_rows(
     selected_versions: &[Uuid],
     max_chunk_bytes: u32,
 ) -> Result<Vec<sqlx::postgres::PgRow>, KnowledgeRetrievalError> {
-    sqlx::query(
+    sqlx::query(concat!(
         "SELECT c.id AS source_chunk_id,c.content,d.id AS document_id,d.file_name,
                 p.id AS product_id,pv.id AS product_version_id,w.kind AS workspace_kind
            FROM knowledge_workspaces w
@@ -250,10 +258,12 @@ async fn load_lexical_rows(
            LEFT JOIN knowledge_chunks c ON c.document_id=d.id AND c.product_version_id=pv.id AND c.generation=d.active_generation
             AND octet_length(convert_to(c.content,'UTF8')) <= $3
           WHERE w.kind=$1 AND pv.status='active' AND pv.deleted_at IS NULL
-            AND (($1='product_line' AND p.kind='product') OR ($1='company' AND p.kind='library'))
+            AND ",
+        workspace_product_kind_sql!(),
+        "
             AND (cardinality($2::uuid[])=0 OR pv.id=ANY($2::uuid[]))
-          ORDER BY p.id,pv.id,d.id,c.id",
-    )
+          ORDER BY p.id,pv.id,d.id,c.id"
+    ))
     .bind(workspace_kind)
     .bind(selected_versions)
     .bind(i64::from(max_chunk_bytes))
@@ -716,7 +726,7 @@ impl PostgresKnowledgeRetrievalAdapter {
             selected_versions,
             requirement_text,
         } = scope;
-        let rows = sqlx::query(
+        let rows = sqlx::query(concat!(
             "SELECT c.id AS source_chunk_id,c.content,c.chunk_type,
                     d.id AS document_id,d.file_name,
                     p.id AS product_id,pv.id AS product_version_id,w.kind AS workspace_kind
@@ -729,10 +739,12 @@ impl PostgresKnowledgeRetrievalAdapter {
                 AND c.chunk_type=ANY($3::text[])
                 AND (c.chunk_type<>'image_ocr' OR EXISTS (SELECT 1 FROM knowledge_image_chunk_links mapping WHERE mapping.chunk_id=c.id))
               WHERE w.kind=$1
-                AND (($1='product_line' AND p.kind='product') OR ($1='company' AND p.kind='library'))
+                AND ",
+            workspace_product_kind_sql!(),
+            "
                 AND pv.id=ANY($2::uuid[])
-              ORDER BY p.id,pv.id,d.id,c.id",
-        )
+              ORDER BY p.id,pv.id,d.id,c.id"
+        ))
         .bind(workspace_kind)
         .bind(selected_versions)
         .bind(RETRIEVAL_TRUSTED_SOURCE_TYPES_V2)

@@ -596,15 +596,17 @@ async fn eligible_snapshot_versions(
     workspace_kind: &str,
     selected_versions: &[Uuid],
 ) -> Result<Vec<Uuid>, KnowledgeRetrievalError> {
-    let eligible_rows = sqlx::query(
+    let eligible_rows = sqlx::query(concat!(
         "SELECT p.id AS product_id,pv.id AS version_id
            FROM knowledge_workspaces w JOIN knowledge_products p ON p.workspace_id=w.id
            JOIN knowledge_product_versions pv ON pv.product_id=p.id
           WHERE w.kind=$1
-            AND (($1='product_line' AND p.kind='product') OR ($1='company' AND p.kind='library'))
+            AND ",
+        workspace_product_kind_sql!(),
+        "
             AND pv.id=ANY($2::uuid[])
-          ORDER BY p.id,pv.id",
-    )
+          ORDER BY p.id,pv.id"
+    ))
     .bind(workspace_kind)
     .bind(selected_versions)
     .fetch_all(&mut **tx)
