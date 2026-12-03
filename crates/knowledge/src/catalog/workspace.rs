@@ -306,16 +306,27 @@ pub async fn set_retrieval_config(
     Ok(())
 }
 
+/// Vector then keyword. Same numbers as `RetrievalConfig::default`.
+/// A missing workspace row uses this pair instead of a second copy.
+pub(crate) fn default_retrieval_thresholds() -> (f64, f64) {
+    let defaults = crate::RetrievalConfig::default();
+    (defaults.vector_threshold, defaults.keyword_threshold)
+}
+
+fn retrieval_number(cfg: Option<&serde_json::Value>, field: &str, default: f64) -> f64 {
+    cfg.and_then(|config| config.get(field))
+        .and_then(|value| value.as_f64())
+        .unwrap_or(default)
+}
+
+/// `vector_threshold` then `keyword_threshold`.
+/// A missing config or a non-numeric field uses [`default_retrieval_thresholds`].
 pub(crate) fn thresholds_from_cfg(cfg: Option<&serde_json::Value>) -> (f64, f64) {
-    let vth = cfg
-        .and_then(|c| c.get("vector_threshold"))
-        .and_then(|x| x.as_f64())
-        .unwrap_or(0.15);
-    let kth = cfg
-        .and_then(|c| c.get("keyword_threshold"))
-        .and_then(|x| x.as_f64())
-        .unwrap_or(0.3);
-    (vth, kth)
+    let (vector_threshold, keyword_threshold) = default_retrieval_thresholds();
+    (
+        retrieval_number(cfg, "vector_threshold", vector_threshold),
+        retrieval_number(cfg, "keyword_threshold", keyword_threshold),
+    )
 }
 
 pub async fn workspace_top_k_for_version(

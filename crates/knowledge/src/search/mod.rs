@@ -474,7 +474,7 @@ async fn collect_assembly_hits(
     let (vector_threshold, keyword_threshold) =
         crate::workspace_thresholds_for_product(pool, product_id)
             .await
-            .unwrap_or((0.15, 0.3));
+            .unwrap_or(crate::catalog::default_retrieval_thresholds());
     let mut hits = Vec::new();
     let mut warnings = Vec::new();
     let mut failed = 0usize;
@@ -1196,17 +1196,10 @@ async fn check_product_line_thresholds_pg(
     for r in rows {
         use sqlx::Row;
         let cfg: serde_json::Value = r.try_get("retrieval_config").unwrap_or_default();
-        let v = cfg
-            .get("vector_threshold")
-            .and_then(|x| x.as_f64())
-            .unwrap_or(0.15);
-        let k = cfg
-            .get("keyword_threshold")
-            .and_then(|x| x.as_f64())
-            .unwrap_or(0.3);
+        let thresholds = crate::catalog::thresholds_from_cfg(Some(&cfg));
         match seen {
-            None => seen = Some((v, k)),
-            Some(prev) if prev != (v, k) => {
+            None => seen = Some(thresholds),
+            Some(prev) if prev != thresholds => {
                 return Err(SearchError {
                     code: "EMBEDDING_MISMATCH",
                     message: "product_line retrieval thresholds differ".into(),
@@ -1435,7 +1428,7 @@ async fn pg_version_hits(
     })?;
     let (vth, kth) = crate::workspace_thresholds_for_version(pool, version_id)
         .await
-        .unwrap_or((0.15, 0.3));
+        .unwrap_or(crate::catalog::default_retrieval_thresholds());
     let mut hits = hits_from_pg_rows(rows, vth, kth);
     if req.expand_graph {
         hits.extend(
