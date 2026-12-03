@@ -1037,45 +1037,72 @@ pub async fn run_datatable(pool: &PgPool, document_id: Uuid, attempt: i32) -> Re
     Ok(())
 }
 
+fn table_file_extension(name: &str) -> Option<String> {
+    let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    matches!(ext.as_str(), "csv" | "xlsx" | "xls").then_some(ext)
+}
+
 fn is_table_file(name: &str) -> bool {
-    matches!(
-        name.rsplit('.')
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase()
-            .as_str(),
-        "csv" | "xlsx" | "xls"
-    )
+    table_file_extension(name).is_some()
+}
+
+struct TableSample {
+    headers: Vec<String>,
+    rows: Vec<Vec<String>>,
+}
+
+/// CSV is sampled from the blob. Spreadsheets use converted markdown.
+/// Empty spreadsheet markdown is still waiting on DocReader, not an empty table.
+fn table_sample(ext: &str, bytes: &[u8], markdown: &str) -> Result<Option<TableSample>, String> {
+    let (headers, rows) = if ext == "csv" {
+        parse_csv_sample(bytes)
+    } else {
+        sample_from_converted_markdown(markdown)
+    };
+    if !headers.is_empty() {
+        return Ok(Some(TableSample { headers, rows }));
+    }
+    if matches!(ext, "xlsx" | "xls") && markdown.trim().is_empty() {
+        return Err("datatable waiting for docreader convert markdown".into());
+    }
+    Ok(None)
 }
 
 fn datatable_chunks(
     doc: &crate::Document,
     version: &crate::ProductVersion,
 ) -> Result<(Vec<crate::Chunk>, Vec<crate::ChunkEmbedding>), String> {
-    if !is_table_file(&doc.file_name) {
+    let Some(ext) = table_file_extension(&doc.file_name) else {
         return Ok((Vec::new(), Vec::new()));
-    }
-    let ext = doc
-        .file_name
-        .rsplit('.')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    };
     let bytes = platform::read_blob(&doc.file_hash).unwrap_or_default();
     let markdown = converted_markdown(doc);
-    let (headers, rows) = if ext == "csv" {
-        parse_csv_sample(&bytes)
-    } else {
-        sample_from_converted_markdown(&markdown)
-    };
-    if headers.is_empty() {
-        if matches!(ext.as_str(), "xlsx" | "xls") && markdown.trim().is_empty() {
-            return Err("datatable waiting for docreader convert markdown".into());
-        }
+    let Some(sample) = table_sample(&ext, &bytes, &markdown)? else {
         return Ok((Vec::new(), Vec::new()));
+    };
+    let (summary, column) = table_summary_and_columns(doc, version, &sample)?;
+    let mut embeddings = std::collections::HashMap::new();
+    for chunk in [&summary, &column] {
+        crate::index::index_one_in(
+            &mut embeddings,
+            chunk,
+            &doc.title,
+            version.vector_enabled,
+            version.keyword_enabled,
+        )?;
     }
-    let schema = column_schema(&headers);
-    let sample = sample_rows_json(&headers, &rows);
+    Ok((vec![summary, column], embeddings.into_values().collect()))
+}
+
+/// The column chunk's parent is the summary. Both share one spreadsheet locator.
+fn table_summary_and_columns(
+    doc: &crate::Document,
+    version: &crate::ProductVersion,
+    sample: &TableSample,
+) -> Result<(crate::Chunk, crate::Chunk), String> {
+    let TableSample { headers, rows } = sample;
+    let schema = column_schema(headers);
+    let rows_json = sample_rows_json(headers, rows);
     let table_name = doc
         .file_name
         .rsplit('/')
@@ -1085,7 +1112,7 @@ fn datatable_chunks(
         crate::enrichment::TABLE_DESCRIPTION_PROMPT,
         table_name,
         &schema,
-        &sample,
+        &rows_json,
         &version.table_metadata_instructions,
         &version.summary_model_id,
         || {
@@ -1099,7 +1126,7 @@ fn datatable_chunks(
         crate::enrichment::COLUMN_DESCRIPTIONS_PROMPT,
         table_name,
         &schema,
-        &sample,
+        &rows_json,
         &version.table_metadata_instructions,
         &version.summary_model_id,
         || headers.join(", "),
@@ -1117,18 +1144,7 @@ fn datatable_chunks(
         Some(summary.id),
         locator,
     );
-    let mut embeddings = std::collections::HashMap::new();
-    for ch in [&summary, &column] {
-        crate::index::index_one_in(
-            &mut embeddings,
-            ch,
-            &doc.title,
-            version.vector_enabled,
-            version.keyword_enabled,
-        )?;
-    }
-    let embeds = embeddings.into_values().collect();
-    Ok((vec![summary, column], embeds))
+    Ok((summary, column))
 }
 
 fn column_schema(headers: &[String]) -> String {
