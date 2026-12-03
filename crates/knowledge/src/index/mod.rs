@@ -147,63 +147,71 @@ fn is_cjk_ideograph_v2(character: char) -> bool {
     )
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeywordRun {
+    Ascii,
+    Cjk,
+}
+
 /// Tokenizes the fixed V2 keyword policy without changing the legacy tokenizer.
+/// Latin and digits stay one lowercased word. CJK ideographs become overlapping
+/// bigrams, and a single ideograph stays one token. Anything else breaks the run.
 pub fn keyword_tokens_v2(text: &str) -> Vec<String> {
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum RunKind {
-        Ascii,
-        Cjk,
-    }
-
-    fn flush(tokens: &mut Vec<String>, kind: &mut Option<RunKind>, run: &mut String) {
-        match *kind {
-            Some(RunKind::Ascii) => tokens.push(std::mem::take(run)),
-            Some(RunKind::Cjk) => {
-                let characters: Vec<char> = run.chars().collect();
-                if characters.len() == 1 {
-                    tokens.push(std::mem::take(run));
-                } else {
-                    tokens.extend(
-                        characters
-                            .windows(2)
-                            .map(|pair| pair.iter().collect::<String>()),
-                    );
-                    run.clear();
-                }
-            }
-            None => {}
-        }
-        *kind = None;
-    }
-
     let mut tokens = Vec::new();
     let mut kind = None;
     let mut run = String::new();
     for character in text.chars() {
-        let next_kind = if character.is_ascii_alphanumeric() {
-            Some(RunKind::Ascii)
-        } else if is_cjk_ideograph_v2(character) {
-            Some(RunKind::Cjk)
-        } else {
-            None
-        };
+        let next_kind = keyword_run_kind(character);
         if next_kind != kind {
-            flush(&mut tokens, &mut kind, &mut run);
+            flush_keyword_run(&mut tokens, &mut kind, &mut run);
         }
-        match next_kind {
-            Some(RunKind::Ascii) => {
-                kind = next_kind;
-                run.push(character.to_ascii_lowercase());
-            }
-            Some(RunKind::Cjk) => {
-                kind = next_kind;
-                run.push(character);
-            }
-            None => {}
+        if let Some(next_kind) = next_kind {
+            kind = Some(next_kind);
+            run.push(keyword_run_char(next_kind, character));
         }
     }
-    flush(&mut tokens, &mut kind, &mut run);
+    flush_keyword_run(&mut tokens, &mut kind, &mut run);
     tokens
+}
+
+fn keyword_run_kind(character: char) -> Option<KeywordRun> {
+    if character.is_ascii_alphanumeric() {
+        Some(KeywordRun::Ascii)
+    } else if is_cjk_ideograph_v2(character) {
+        Some(KeywordRun::Cjk)
+    } else {
+        None
+    }
+}
+
+fn keyword_run_char(kind: KeywordRun, character: char) -> char {
+    match kind {
+        KeywordRun::Ascii => character.to_ascii_lowercase(),
+        KeywordRun::Cjk => character,
+    }
+}
+
+fn flush_keyword_run(tokens: &mut Vec<String>, kind: &mut Option<KeywordRun>, run: &mut String) {
+    match kind.take() {
+        Some(KeywordRun::Ascii) => tokens.push(std::mem::take(run)),
+        Some(KeywordRun::Cjk) => append_cjk_keyword_tokens(tokens, run),
+        None => {}
+    }
+}
+
+/// One ideograph is itself. A longer run is every adjacent pair, in order.
+fn append_cjk_keyword_tokens(tokens: &mut Vec<String>, run: &mut String) {
+    let characters: Vec<char> = run.chars().collect();
+    if characters.len() == 1 {
+        tokens.push(std::mem::take(run));
+    } else {
+        tokens.extend(
+            characters
+                .windows(2)
+                .map(|pair| pair.iter().collect::<String>()),
+        );
+        run.clear();
+    }
 }
 
 pub fn keyword_token_stream_v2(text: &str) -> String {
