@@ -124,10 +124,7 @@ impl StrictRerankClientV2 {
         if !revision.endpoint_identity.starts_with("https://") {
             return Err(invalid("rerank endpoint must use https"));
         }
-        if revision.sha256().ok().as_deref() != Some(policy.rerank.revision_sha256.as_str())
-            || revision.provider_model_revision_sha256 != policy.rerank.model_revision_sha256
-            || revision.config_revision_sha256 != policy.rerank.config_revision_sha256
-        {
+        if !revision.matches_rerank_policy(&policy.rerank) {
             return Err(invalid("rerank revision does not match policy"));
         }
         let credential = self.credentials.resolve(credential_ref).await?;
@@ -201,11 +198,8 @@ fn apply_response(
 ) -> Result<Vec<RerankedSemanticCandidateV2>, KnowledgeRetrievalError> {
     let response: RerankResponseV2 = serde_json::from_slice(bytes)
         .map_err(|error| unavailable(&format!("invalid rerank provider JSON: {error}")))?;
-    if revision.sha256().ok().as_deref() != Some(policy.rerank.revision_sha256.as_str())
-        || response.model_revision_sha256 != policy.rerank.model_revision_sha256
-        || response.model_revision_sha256 != revision.provider_model_revision_sha256
-        || response.config_revision_sha256 != policy.rerank.config_revision_sha256
-        || response.config_revision_sha256 != revision.config_revision_sha256
+    if !revision.matches_rerank_policy(&policy.rerank)
+        || !provider_reply_names_revision(&response, revision)
     {
         return Err(invalid("rerank provider identity mismatch"));
     }
@@ -236,6 +230,12 @@ fn apply_response(
         .collect::<Vec<_>>();
     output.sort_by(compare_reranked);
     Ok(output)
+}
+
+/// The provider echo names this revision. Policy identity is checked separately.
+fn provider_reply_names_revision(response: &RerankResponseV2, revision: &RerankRevisionV2) -> bool {
+    response.model_revision_sha256 == revision.provider_model_revision_sha256
+        && response.config_revision_sha256 == revision.config_revision_sha256
 }
 
 fn score_millionths(value: &Value) -> Result<u32, KnowledgeRetrievalError> {

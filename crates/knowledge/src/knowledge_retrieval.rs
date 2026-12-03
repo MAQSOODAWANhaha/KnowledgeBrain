@@ -411,6 +411,14 @@ impl RerankRevisionV2 {
     pub fn sha256(&self) -> Result<String, RerankRevisionV2Error> {
         Ok(hex::encode(Sha256::digest(self.canonical_bytes()?)))
     }
+
+    /// The artifact digest, model revision, and config revision name this policy.
+    /// A digest that cannot be computed does not match.
+    pub(crate) fn matches_rerank_policy(&self, rerank: &RetrievalRerankPolicyV2) -> bool {
+        self.sha256().ok().as_deref() == Some(rerank.revision_sha256.as_str())
+            && self.provider_model_revision_sha256 == rerank.model_revision_sha256
+            && self.config_revision_sha256 == rerank.config_revision_sha256
+    }
 }
 
 /// Canonical A/B/C ordering and quota semantics for v2 retrieval.

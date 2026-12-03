@@ -1052,10 +1052,8 @@ fn policy_and_rerank_matching_row(
     if canonical_bytes != canonical_policy_payload
         || embedding_revision_sha256 != artifact.embedding.model_revision_sha256
         || rerank_revision_sha256 != artifact.rerank.revision_sha256
-        || rerank_revision.sha256().ok().as_deref() != Some(rerank_revision_sha256.as_str())
         || rerank_revision.canonical_bytes().ok().as_deref() != Some(rerank_payload.as_slice())
-        || rerank_revision.provider_model_revision_sha256 != artifact.rerank.model_revision_sha256
-        || rerank_revision.config_revision_sha256 != artifact.rerank.config_revision_sha256
+        || !rerank_revision.matches_rerank_policy(&artifact.rerank)
     {
         return Err(KnowledgeRetrievalError::DigestMismatch(
             "frozen policy/rerank bytes or sidecars differ".into(),
@@ -1391,30 +1389,24 @@ async fn lock_rerank_revision_v2(
         KnowledgeRetrievalError::InvalidRequest("unknown or revoked rerank revision v2".into())
     })?;
     let payload = row.get::<Vec<u8>, _>("canonical_revision_payload");
-    let revision = serde_json::from_slice::<RerankRevisionV2>(&payload).map_err(|error| {
-        KnowledgeRetrievalError::InvalidRequest(format!(
-            "invalid rerank revision v2 artifact: {error}"
-        ))
-    })?;
-    revision.validate().map_err(|error| {
-        KnowledgeRetrievalError::InvalidRequest(format!(
-            "invalid rerank revision v2 artifact: {error}"
-        ))
-    })?;
-    if revision.canonical_bytes().map_err(|error| {
-        KnowledgeRetrievalError::InvalidRequest(format!(
-            "invalid rerank revision v2 artifact: {error}"
-        ))
-    })? != payload
-        || revision.sha256().ok().as_deref() != Some(policy.rerank.revision_sha256.as_str())
-        || revision.provider_model_revision_sha256 != policy.rerank.model_revision_sha256
-        || revision.config_revision_sha256 != policy.rerank.config_revision_sha256
+    let revision =
+        serde_json::from_slice::<RerankRevisionV2>(&payload).map_err(invalid_rerank_artifact)?;
+    revision.validate().map_err(invalid_rerank_artifact)?;
+    if revision
+        .canonical_bytes()
+        .map_err(invalid_rerank_artifact)?
+        != payload
+        || !revision.matches_rerank_policy(&policy.rerank)
     {
         return Err(KnowledgeRetrievalError::InvalidRequest(
             "non-canonical or mismatched rerank revision v2 artifact".into(),
         ));
     }
     Ok((revision, row.get("credential_ref")))
+}
+
+fn invalid_rerank_artifact(error: impl std::fmt::Display) -> KnowledgeRetrievalError {
+    KnowledgeRetrievalError::InvalidRequest(format!("invalid rerank revision v2 artifact: {error}"))
 }
 
 fn database_unavailable(error: sqlx::Error) -> KnowledgeRetrievalError {
