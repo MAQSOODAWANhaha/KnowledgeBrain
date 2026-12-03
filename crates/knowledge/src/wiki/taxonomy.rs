@@ -1,6 +1,6 @@
 //! Candidate slugs + source citations. LLM JSON when available, else graph/heuristic.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::{Chunk, GraphNode};
 use serde::Deserialize;
@@ -564,35 +564,48 @@ pub fn attach_citations(
     news: Vec<Candidate>,
     chunks: &[Chunk],
 ) -> Vec<Candidate> {
-    for it in &mut items {
-        if let Some(ids) = citations.get(&it.slug) {
-            it.source_refs = ids.clone();
+    for item in &mut items {
+        if let Some(ids) = citations.get(&item.slug) {
+            item.source_refs = ids.clone();
         }
-        if it.source_refs.is_empty() {
-            it.source_refs = cite_chunks(chunks, &it.title, &it.aliases);
-        }
-        drop_cover_refs(&mut it.source_refs, chunks);
+        fill_uncited_refs(item, chunks);
     }
-    let existing: std::collections::HashSet<String> =
-        items.iter().map(|c| c.slug.clone()).collect();
-    for mut n in news {
-        if existing.contains(&n.slug) {
-            if let Some(it) = items.iter_mut().find(|c| c.slug == n.slug) {
-                for r in n.source_refs {
-                    if !it.source_refs.contains(&r) {
-                        it.source_refs.push(r);
-                    }
-                }
-            }
+    merge_new_slug_citations(&mut items, news, chunks);
+    items
+}
+
+/// An empty ref list uses title and alias mentions.
+/// Cover pages leave unless they are the only refs left.
+fn fill_uncited_refs(item: &mut Candidate, chunks: &[Chunk]) {
+    if item.source_refs.is_empty() {
+        item.source_refs = cite_chunks(chunks, &item.title, &item.aliases);
+    }
+    drop_cover_refs(&mut item.source_refs, chunks);
+}
+
+/// A slug this pass already mapped absorbs the new page's chunk ids.
+/// The mapped set is fixed first, so two new pages that share a slug both stay.
+fn merge_new_slug_citations(items: &mut Vec<Candidate>, news: Vec<Candidate>, chunks: &[Chunk]) {
+    let already_mapped: HashSet<String> = items.iter().map(|item| item.slug.clone()).collect();
+    for mut candidate in news {
+        if already_mapped.contains(&candidate.slug) {
+            append_missing_chunk_ids(items, &candidate.slug, candidate.source_refs);
             continue;
         }
-        if n.source_refs.is_empty() {
-            n.source_refs = cite_chunks(chunks, &n.title, &n.aliases);
-        }
-        drop_cover_refs(&mut n.source_refs, chunks);
-        items.push(n);
+        fill_uncited_refs(&mut candidate, chunks);
+        items.push(candidate);
     }
-    items
+}
+
+fn append_missing_chunk_ids(items: &mut [Candidate], slug: &str, refs: Vec<Uuid>) {
+    let Some(item) = items.iter_mut().find(|item| item.slug == slug) else {
+        return;
+    };
+    for id in refs {
+        if !item.source_refs.contains(&id) {
+            item.source_refs.push(id);
+        }
+    }
 }
 
 /// Brain `collectCitedChunkContent`: verbatim cited text, cover blocks dropped.
