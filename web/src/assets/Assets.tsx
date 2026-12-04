@@ -323,6 +323,57 @@ function versionNodes(
   }));
 }
 
+function libraryFolderNode(
+  folder: Product,
+  versions: Version[],
+  route: AssetRoute,
+  open: Set<string>,
+  selected: string,
+  endContent: ReactNode,
+): TreeListItemData {
+  return {
+    id: `folder:${folder.id}`,
+    label: folder.name,
+    href: `#/library/${folder.id}`,
+    isSelected: selected === `folder:${folder.id}`,
+    isExpanded: open.has(`folder:${folder.id}`),
+    endContent,
+    children: versions.length > 1
+      ? versionNodes(
+          versions,
+          (version) => `/library/${folder.id}/${version.id}`,
+          (version) => route.kind === "folder" && route.versionId === version.id,
+        )
+      : undefined,
+  };
+}
+
+function lineProductNode(
+  lineId: string,
+  product: Product,
+  versions: Version[],
+  route: AssetRoute,
+  open: Set<string>,
+  selected: string,
+  endContent: ReactNode,
+): TreeListItemData {
+  return {
+    id: `product:${product.id}`,
+    label: product.name,
+    href: `#/products/${lineId}/${product.id}`,
+    isSelected: selected === `product:${product.id}`,
+    isExpanded: open.has(`product:${product.id}`),
+    endContent,
+    children: versions.length
+      ? versionNodes(
+          versions,
+          (version) => `/products/${lineId}/${product.id}/${version.id}`,
+          (version) => route.kind === "version" && route.versionId === version.id,
+        )
+      : undefined,
+  };
+}
+
 function assetCatalog({
   route,
   open,
@@ -362,24 +413,14 @@ function assetCatalog({
       isSelected: selected === "company",
       isExpanded: open.has("company"),
       endContent: add("新建分类", "folder"),
-      children: folders.map((folder) => {
-        const versions = versionsByProduct[folder.id] ?? [];
-        return {
-          id: `folder:${folder.id}`,
-          label: folder.name,
-          href: `#/library/${folder.id}`,
-          isSelected: selected === `folder:${folder.id}`,
-          isExpanded: open.has(`folder:${folder.id}`),
-          endContent: add("新建版本", "version", folder.id),
-          children: versions.length > 1
-            ? versionNodes(
-                versions,
-                (version) => `/library/${folder.id}/${version.id}`,
-                (version) => route.kind === "folder" && route.versionId === version.id,
-              )
-            : undefined,
-        };
-      }),
+      children: folders.map((folder) => libraryFolderNode(
+        folder,
+        versionsByProduct[folder.id] ?? [],
+        route,
+        open,
+        selected,
+        add("新建版本", "version", folder.id),
+      )),
     },
     {
       id: "lines",
@@ -402,24 +443,15 @@ function assetCatalog({
               {add("新建产品", "product", line.id)}
             </HStack>
           ),
-          children: products.map((product) => {
-            const versions = versionsByProduct[product.id] ?? [];
-            return {
-              id: `product:${product.id}`,
-              label: product.name,
-              href: `#/products/${line.id}/${product.id}`,
-              isSelected: selected === `product:${product.id}`,
-              isExpanded: open.has(`product:${product.id}`),
-              endContent: add("新建版本", "version", product.id),
-              children: versions.length
-                ? versionNodes(
-                    versions,
-                    (version) => `/products/${line.id}/${product.id}/${version.id}`,
-                    (version) => route.kind === "version" && route.versionId === version.id,
-                  )
-                : undefined,
-            };
-          }),
+          children: products.map((product) => lineProductNode(
+            line.id,
+            product,
+            versionsByProduct[product.id] ?? [],
+            route,
+            open,
+            selected,
+            add("新建版本", "version", product.id),
+          )),
         };
       }),
     },
