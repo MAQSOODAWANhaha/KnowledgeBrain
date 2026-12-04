@@ -26,14 +26,6 @@ async fn begin_span_document(
     }
 }
 
-pub(crate) fn span_kind(name: &str) -> &'static str {
-    match name {
-        "document_processing" => "root",
-        "docreader" | "chunking" | "embedding" | "multimodal" | "postprocess" => "stage",
-        _ => "subspan",
-    }
-}
-
 pub(crate) async fn lookup_span_id(
     pool: &PgPool,
     document_id: Uuid,
@@ -116,7 +108,7 @@ pub async fn start_span(
     let Some(mut tx) = begin_span_document(pool, document_id, attempt).await? else {
         return Ok(());
     };
-    let kind = span_kind(name);
+    let kind = crate::obs::kind_of(name);
     sqlx::query(
         "INSERT INTO knowledge_document_processing_spans
             (document_id, attempt, name, span_id, parent_span_id, kind, status, input,
@@ -241,12 +233,7 @@ pub async fn cancel_dependent_stages(
     attempt: i32,
     failed_stage: &str,
 ) -> Result<(), sqlx::Error> {
-    let deps: &[&str] = match failed_stage {
-        "docreader" => &["chunking", "embedding", "multimodal", "postprocess"],
-        "chunking" => &["embedding", "multimodal", "postprocess"],
-        "embedding" | "multimodal" => &["postprocess"],
-        _ => &[],
-    };
+    let deps = crate::obs::dependents_of(failed_stage);
     if deps.is_empty() {
         return Ok(());
     }
