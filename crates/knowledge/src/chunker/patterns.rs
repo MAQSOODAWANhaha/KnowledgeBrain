@@ -52,23 +52,31 @@ pub static CHINESE_CHAPTER: LazyLock<Regex> = LazyLock::new(|| {
         .expect("zh-chapter")
 });
 
+/// Known languages keep their chapter marker, in request order.
+/// An empty list, or one with no known language, uses every marker.
 pub fn chapter_patterns_for_langs(langs: &[String]) -> Vec<&'static Regex> {
-    if langs.is_empty() {
-        return vec![&GERMAN_CHAPTER, &ENGLISH_CHAPTER, &CHINESE_CHAPTER];
+    let matched: Vec<_> = langs
+        .iter()
+        .filter_map(|lang| chapter_pattern(lang))
+        .collect();
+    if matched.is_empty() {
+        every_chapter_pattern()
+    } else {
+        matched
     }
-    let mut out = Vec::new();
-    for l in langs {
-        match l.as_str() {
-            LANG_GERMAN => out.push(&*GERMAN_CHAPTER),
-            LANG_ENGLISH => out.push(&*ENGLISH_CHAPTER),
-            LANG_CHINESE => out.push(&*CHINESE_CHAPTER),
-            _ => {}
-        }
+}
+
+fn chapter_pattern(lang: &str) -> Option<&'static Regex> {
+    match lang {
+        LANG_GERMAN => Some(&GERMAN_CHAPTER),
+        LANG_ENGLISH => Some(&ENGLISH_CHAPTER),
+        LANG_CHINESE => Some(&CHINESE_CHAPTER),
+        _ => None,
     }
-    if out.is_empty() {
-        out = vec![&GERMAN_CHAPTER, &ENGLISH_CHAPTER, &CHINESE_CHAPTER];
-    }
-    out
+}
+
+fn every_chapter_pattern() -> Vec<&'static Regex> {
+    vec![&GERMAN_CHAPTER, &ENGLISH_CHAPTER, &CHINESE_CHAPTER]
 }
 
 #[cfg(test)]
