@@ -246,6 +246,10 @@ fn append_oversize(
     }
 }
 
+/// Where the next chunk resumes after a full block closes.
+/// A structural boundary inside the two-overlap window wins. Otherwise the
+/// character after the nearest newline walking back from the raw overlap,
+/// still inside that window. No snap keeps the raw overlap offset.
 fn apply_overlap_aligned(
     runes: &[char],
     cur_end: usize,
@@ -257,23 +261,34 @@ fn apply_overlap_aligned(
     }
     let target = cur_end.saturating_sub(overlap);
     let window_start = cur_end.saturating_sub(2 * overlap);
-    let mut best = None;
-    for b in bounds {
-        if b.rune_start >= window_start && b.rune_start < cur_end {
-            best = Some(best.map_or(b.rune_start, |cur: usize| cur.max(b.rune_start)));
+    latest_boundary_in_window(bounds, window_start, cur_end)
+        .or_else(|| newline_after_lookback(runes, target, window_start))
+        .unwrap_or(target)
+}
+
+/// Latest structural boundary in `[window_start, end)`.
+fn latest_boundary_in_window(
+    bounds: &[Boundary],
+    window_start: usize,
+    end: usize,
+) -> Option<usize> {
+    bounds
+        .iter()
+        .map(|bound| bound.rune_start)
+        .filter(|start| *start >= window_start && *start < end)
+        .max()
+}
+
+/// Index just after the nearest newline at or before `target`, strictly after `window_start`.
+fn newline_after_lookback(runes: &[char], target: usize, window_start: usize) -> Option<usize> {
+    let mut index = target;
+    while index > window_start && index < runes.len() {
+        if runes[index] == '\n' {
+            return Some(index + 1);
         }
+        index -= 1;
     }
-    if let Some(b) = best {
-        return b;
-    }
-    let mut i = target;
-    while i > window_start && i < runes.len() {
-        if runes[i] == '\n' {
-            return i + 1;
-        }
-        i -= 1;
-    }
-    target
+    None
 }
 
 #[cfg(test)]
