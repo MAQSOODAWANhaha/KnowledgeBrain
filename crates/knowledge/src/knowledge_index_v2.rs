@@ -482,10 +482,7 @@ fn validate_vector(vector: &[f32]) -> Result<(), VectorIndexErrorV2> {
 
 fn provider_status_error(status: reqwest::StatusCode) -> VectorIndexErrorV2 {
     let message = format!("embedding provider returned status {status}");
-    if status == reqwest::StatusCode::REQUEST_TIMEOUT
-        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
-        || status.is_server_error()
-    {
+    if crate::knowledge_retrieval_pg::http_v2::provider_status_is_retryable(status) {
         VectorIndexErrorV2::Unavailable(message)
     } else {
         VectorIndexErrorV2::InvalidConfiguration(message)

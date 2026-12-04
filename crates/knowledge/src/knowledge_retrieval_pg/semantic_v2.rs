@@ -186,10 +186,7 @@ struct EmbeddingDataV2 {
 
 fn embedding_status_error(status: reqwest::StatusCode) -> KnowledgeRetrievalError {
     let message = format!("embedding provider returned status {status}");
-    if status == reqwest::StatusCode::REQUEST_TIMEOUT
-        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
-        || status.is_server_error()
-    {
+    if super::http_v2::provider_status_is_retryable(status) {
         integrity(&message)
     } else {
         invalid(&message)

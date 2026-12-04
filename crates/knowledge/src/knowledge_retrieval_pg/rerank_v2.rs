@@ -281,10 +281,7 @@ fn compare_reranked(
 
 fn status_error(status: reqwest::StatusCode) -> KnowledgeRetrievalError {
     let message = format!("rerank provider returned status {status}");
-    if status == reqwest::StatusCode::REQUEST_TIMEOUT
-        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
-        || status.is_server_error()
-    {
+    if super::http_v2::provider_status_is_retryable(status) {
         unavailable(&message)
     } else {
         invalid(&message)
