@@ -219,13 +219,8 @@ fn coalesce_tiny_chunks(input: Vec<TextChunk>, chunk_size: usize) -> Vec<TextChu
     let mut cur_len = cur.content.chars().count();
     for next in input.into_iter().skip(1) {
         let next_len = next.content.chars().count();
-        let shared = common_heading_prefix(&cur.context_header, &next.context_header);
-        if !shared.is_empty()
-            && cur.end == next.start
-            // A repeated table header would become synthetic text in the middle of the source span.
-            && next_len == next.end - next.start
-            && cur_len < target
-            && cur_len + next_len <= chunk_size
+        if let Some(shared) =
+            shared_heading_to_merge(&cur, &next, cur_len, next_len, target, chunk_size)
         {
             cur.content.push_str(&next.content);
             cur.context_header = shared;
@@ -242,6 +237,30 @@ fn coalesce_tiny_chunks(input: Vec<TextChunk>, chunk_size: usize) -> Vec<TextChu
         c.seq = i;
     }
     out
+}
+
+/// Shared heading kept when two sections merge.
+/// They must be adjacent, share a heading, stay under the coalesce target and
+/// the chunk budget, and the next section must be only its source span.
+/// A copied table header is longer than that span, so it does not merge.
+fn shared_heading_to_merge(
+    current: &TextChunk,
+    next: &TextChunk,
+    current_len: usize,
+    next_len: usize,
+    target: usize,
+    chunk_size: usize,
+) -> Option<String> {
+    let shared = common_heading_prefix(&current.context_header, &next.context_header);
+    if shared.is_empty()
+        || current.end != next.start
+        || next_len != next.end - next.start
+        || current_len >= target
+        || current_len + next_len > chunk_size
+    {
+        return None;
+    }
+    Some(shared)
 }
 
 pub fn common_heading_prefix(a: &str, b: &str) -> String {
