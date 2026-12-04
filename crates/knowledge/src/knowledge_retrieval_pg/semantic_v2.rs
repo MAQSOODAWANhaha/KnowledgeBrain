@@ -4,7 +4,7 @@ use super::{
 };
 use crate::knowledge_retrieval::{
     EmbeddingRevisionV2, KnowledgeRetrievalError, KnowledgeSourceTypeV2,
-    RETRIEVAL_TRUSTED_SOURCE_TYPES_V2,
+    RETRIEVAL_TRUSTED_SOURCE_TYPES_V2, accepted_credential_env_name,
 };
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -52,12 +52,7 @@ impl EmbeddingCredentialResolverV2 for EnvironmentEmbeddingCredentialResolverV2 
         let variable = credential_ref.strip_prefix("env:").ok_or_else(|| {
             invalid("embedding/rerank credential reference must use env:<VARIABLE_NAME>")
         })?;
-        if variable.is_empty()
-            || variable.len() > 128
-            || !variable
-                .bytes()
-                .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
-        {
+        if !accepted_credential_env_name(variable) {
             return Err(invalid(
                 "embedding/rerank credential environment name is invalid",
             ));

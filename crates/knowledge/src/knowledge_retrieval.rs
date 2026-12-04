@@ -848,6 +848,16 @@ fn validate_endpoint_identity(value: &str) -> Result<(), EmbeddingRevisionV2Erro
     Ok(())
 }
 
+/// The name after `env:` on an embedding or rerank credential reference.
+/// One to 128 characters, each an uppercase letter, a digit, or `_`.
+pub(crate) fn accepted_credential_env_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
+}
+
 fn canonical_dns_label(label: &str) -> bool {
     let bytes = label.as_bytes();
     !bytes.is_empty()

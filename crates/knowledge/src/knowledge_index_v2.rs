@@ -22,7 +22,7 @@ macro_rules! live_indexable_chunk_predicate {
 pub(crate) mod storage;
 pub use storage::source_snapshot_v2;
 
-use crate::knowledge_retrieval::EmbeddingRevisionV2;
+use crate::knowledge_retrieval::{EmbeddingRevisionV2, accepted_credential_env_name};
 use async_trait::async_trait;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -105,12 +105,7 @@ impl EmbeddingCredentialResolverV2 for EnvironmentEmbeddingCredentialResolverV2 
                 "embedding credential reference must use env:<VARIABLE_NAME>".into(),
             ));
         };
-        if variable.is_empty()
-            || variable.len() > 128
-            || !variable
-                .bytes()
-                .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
-        {
+        if !accepted_credential_env_name(variable) {
             return Err(VectorIndexErrorV2::InvalidConfiguration(
                 "embedding credential environment reference is invalid".into(),
             ));
