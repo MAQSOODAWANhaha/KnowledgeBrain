@@ -1197,22 +1197,27 @@ pub fn nearest_folder(title: &str, about: &str, candidates: &[Vec<String>]) -> O
     })
 }
 
+/// Default folder root for a page type. Index and log pages have none.
+fn default_category_root(page_type: &str) -> Option<&'static str> {
+    match page_type {
+        PAGE_ENTITY => Some("Entities"),
+        PAGE_CONCEPT => Some("Concepts"),
+        PAGE_SUMMARY => Some("Summaries"),
+        PAGE_SYNTHESIS => Some("Synthesis"),
+        PAGE_COMPARISON => Some("Comparisons"),
+        _ => None,
+    }
+}
+
 pub fn fallback_path(page_type: &str, title: &str, existing: &[Vec<String>]) -> Vec<String> {
     if let Some(near) = nearest_folder(title, title, existing) {
         return near;
     }
-    let want = match page_type {
-        PAGE_ENTITY => "Entities",
-        PAGE_CONCEPT => "Concepts",
-        PAGE_SUMMARY => "Summaries",
-        PAGE_SYNTHESIS => "Synthesis",
-        PAGE_COMPARISON => "Comparisons",
-        _ => "",
-    };
-    if !want.is_empty()
-        && let Some(hit) = existing
-            .iter()
-            .find(|p| p.first().is_some_and(|s| s.eq_ignore_ascii_case(want)))
+    if let Some(root) = default_category_root(page_type)
+        && let Some(hit) = existing.iter().find(|path| {
+            path.first()
+                .is_some_and(|name| name.eq_ignore_ascii_case(root))
+        })
     {
         return hit.clone();
     }
@@ -1220,13 +1225,13 @@ pub fn fallback_path(page_type: &str, title: &str, existing: &[Vec<String>]) -> 
 }
 
 pub fn category_for(page_type: &str, title: &str) -> Vec<String> {
-    match page_type {
-        PAGE_ENTITY => vec!["Entities".into(), title.chars().take(1).collect()],
-        PAGE_CONCEPT => vec!["Concepts".into()],
-        PAGE_SUMMARY => vec!["Summaries".into()],
-        PAGE_SYNTHESIS => vec!["Synthesis".into()],
-        PAGE_COMPARISON => vec!["Comparisons".into()],
-        _ => Vec::new(),
+    let Some(root) = default_category_root(page_type) else {
+        return Vec::new();
+    };
+    if page_type == PAGE_ENTITY {
+        vec![root.into(), title.chars().take(1).collect()]
+    } else {
+        vec![root.into()]
     }
 }
 
